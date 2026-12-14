@@ -9,10 +9,11 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit
 
+from firomm.key_dialog import KeyDialog
 from firomm.model import TEMPLATES, Table, View, preset
 from firomm.ui import Window
 from firomm.worker import Worker
@@ -140,8 +141,112 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(w.sheets["Venues"].rowCount(), 0)
             self.assertFalse(w.depth.isVisible())
             self.assertFalse(w.emergency.isEnabled())
+            self.assertFalse(w.keys.isEnabled())
             w.emergency_stop()
             failed.send.assert_not_called()
+
+    def test_local_key_storage_is_separate_from_paper_session(self):
+        w = self.window
+        self.start("Observe")
+        recording = self.profile / "book.jsonl"
+        export = self.profile / "export.csv"
+        with (
+            patch.object(w, "save_path", return_value=str(recording)),
+            patch.object(w, "confirm", return_value=True),
+        ):
+            w.record.click()
+        self.wait(lambda: w.view.recording)
+        phrase, key, secret = (os.urandom(24).hex() for _ in range(3))
+
+        def create_entry():
+            dialog = self.app.activeModalWidget()
+            try:
+                self.assertIsInstance(dialog, KeyDialog)
+                self.assertTrue(dialog.creating)
+                dialog.phrase.setText(phrase)
+                dialog.confirm.setText(phrase)
+                dialog.unlock.click()
+                self.assertTrue(dialog.vault.unlocked)
+                self.assertFalse(dialog.phrase.text() or dialog.confirm.text())
+                dialog.key.setText(key)
+                dialog.secret.setText(secret)
+                dialog.save.click()
+                self.assertFalse(dialog.vault.unlocked)
+                self.assertFalse(dialog.key.text() or dialog.secret.text())
+                self.assertFalse(dialog.creating)
+            finally:
+                dialog.reject()
+
+        def reopen_entry():
+            dialog = self.app.activeModalWidget()
+            try:
+                dialog.phrase.setText(phrase)
+                dialog.unlock.click()
+                self.assertTrue(dialog.key.text() == key and dialog.secret.text() == secret)
+                QTest.keyClick(dialog.key, Qt.Key_F12)
+                self.assertFalse(dialog.vault.unlocked)
+                self.assertFalse(dialog.key.text() or dialog.secret.text())
+            finally:
+                dialog.reject()
+
+        for action in (create_entry, reopen_entry):
+            QTimer.singleShot(0, action)
+            w.keys.click()
+            self.errors.assert_not_called()
+        self.wait(lambda: w.status.text() == "Stopped")
+        with patch.object(w, "save_path", return_value=str(export)):
+            w.export.click()
+        self.wait(lambda: export.exists() and export.stat().st_size)
+        self.assertTrue((self.profile / "keys.firovault").exists())
+        self.assertTrue(recording.stat().st_size)
+        for path in self.profile.iterdir():
+            data = path.read_bytes()
+            for text in (key, secret, phrase):
+                self.assertFalse(text.encode() in data, path.name)
+                self.assertFalse(text in repr(w.view))
+
+    def test_locked_dialog_masks_and_requires_confirmation(self):
+        w = self.window
+        dialog = KeyDialog(w, self.profile, w.view.config.venue, w.view.mode)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        phrase = os.urandom(24).hex()
+        dialog.phrase.setText(phrase)
+        dialog.unlock.click()
+        self.assertFalse(dialog.vault.unlocked)
+        dialog.phrase.setText(phrase)
+        dialog.confirm.setText(phrase)
+        dialog.unlock.click()
+        dialog.key.setText(os.urandom(24).hex())
+        dialog.save.click()
+        saved = dialog.vault.path.read_bytes()
+        dialog.phrase.setText(phrase)
+        dialog.unlock.click()
+        for field in (dialog.phrase, dialog.confirm, dialog.key, dialog.secret):
+            self.assertEqual(field.echoMode(), QLineEdit.Password)
+        QTest.mousePress(dialog.show_values, Qt.LeftButton)
+        self.assertEqual(dialog.key.echoMode(), QLineEdit.Normal)
+        self.assertFalse(dialog.key.isEnabled())
+        QTest.mouseRelease(dialog.show_values, Qt.LeftButton)
+        self.assertEqual(dialog.key.echoMode(), QLineEdit.Password)
+        dialog.mask(False)
+        QApplication.sendEvent(dialog, QEvent(QEvent.WindowDeactivate))
+        self.assertEqual(dialog.secret.echoMode(), QLineEdit.Password)
+        dialog.remove.click()
+        dialog.key.setText(os.urandom(24).hex())
+        dialog.save.click()
+        self.assertEqual(dialog.vault.path.read_bytes(), saved)
+        self.assertTrue(dialog.timeout.isActive())
+        self.assertEqual(dialog.timeout.interval(), 60_000)
+        dialog.timeout.start(10)
+        self.wait(lambda: not dialog.vault.unlocked)
+        self.assertFalse(dialog.key.text())
+        dialog.phrase.setText(phrase)
+        dialog.unlock.click()
+        dialog.authorize.setChecked(True)
+        dialog.remove.click()
+        self.assertFalse(dialog.vault.path.exists())
+        self.assertFalse(dialog.vault.unlocked)
 
     def test_offline_lifecycle(self):
         w = self.window

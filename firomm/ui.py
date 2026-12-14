@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .key_dialog import KeyDialog
 from .model import TEMPLATES, VENUES, Command, Config, Table, preset
 from .venues import CAPABILITIES
 from .worker import Worker
@@ -666,6 +667,8 @@ class Window(QMainWindow):
             self.tabs.addTab(sheet, name)
         self.export = button("Export CSV", self.export_csv, "Ctrl+E")
         self.record = button("Record locally", self.record_local)
+        self.keys = button("API keys", self.manage_keys)
+        self.keys.setEnabled(False)
         self.export.setEnabled(False)
         self.record.setEnabled(False)
         layout.addLayout(
@@ -673,6 +676,7 @@ class Window(QMainWindow):
                 label("Offline only   /   Virtual funds", "muted"),
                 None,
                 button("Help", self.help, "F1"),
+                self.keys,
                 self.record,
                 self.export,
             )
@@ -752,6 +756,7 @@ class Window(QMainWindow):
             view.recording or (not view.at_end and view.status in ("Running", "Paused"))
         )
         self.export.setEnabled(view.status != "Error")
+        self.keys.setEnabled(view.status != "Error")
         if (
             previous
             and view.status != previous.status
@@ -760,6 +765,8 @@ class Window(QMainWindow):
             QApplication.beep()
             QApplication.alert(self)
         if view.status == "Error":
+            if dialog := self.findChild(KeyDialog):
+                dialog.reject()
             self.timer.stop()
             self.beat.stop()
             self.emergency.setEnabled(False)
@@ -824,6 +831,13 @@ class Window(QMainWindow):
             )
         if self.confirm(message):
             self.worker.send(Command("review"))
+
+    def manage_keys(self):
+        dialog = KeyDialog(self, self.worker.profile, self.view.config.venue, self.view.mode)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def loss_dialog(self):
         dialog = QDialog(self)

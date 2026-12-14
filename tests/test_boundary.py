@@ -38,7 +38,7 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
         subprocess.run([sys.executable, "-c", code], check=True)
 
     def test_desktop_imports(self):
-        # No network libraries, web views, credential or signature handling on the shipped path.
+        # No network libraries, web views or signing. Only the local vault needs crypto.
         permitted = {
             "sys",
             "os",
@@ -69,6 +69,13 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
 
         def check_module(name, path):
+            if path.name == "vault.py" and name in {
+                "tempfile",
+                "cryptography.exceptions",
+                "cryptography.hazmat.primitives.ciphers.aead",
+                "cryptography.hazmat.primitives.kdf.argon2",
+            }:
+                return
             root = name.split(".")[0]
             self.assertIn(root, permitted, path)
             if root == "PySide6":
@@ -77,6 +84,14 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
         for path in Path(firomm.__file__).parent.rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf8"))
             for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    modules = {item.name.rsplit(".", 1)[-1] for item in node.names}
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        modules.add(node.module.rsplit(".", 1)[-1])
+                    if "vault" in modules:
+                        self.assertEqual(path.name, "key_dialog.py")
+                    if "key_dialog" in modules:
+                        self.assertEqual(path.name, "ui.py")
                 if isinstance(node, ast.Import):
                     for item in node.names:
                         check_module(item.name, path)

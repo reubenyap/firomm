@@ -30,6 +30,16 @@ A 10 FIRO buy at 0.55 with 0.2% USDT fees costs 5.5110. Earning at least 0.5% ne
 * The cross scanner shows volume-weighted prices and deductions. Confirmations must be within 2 seconds with at most 500 ms skew. IOC cancels an unfilled remainder immediately. FOK needs the full size at arrival. The legs settle independently. Inventory can reverse through a later favorable trade. A transfer cost is an economic hurdle only. No blockchain movement is assumed. A mismatch freezes the route and holds the signed residual.
 * **Loss exit lab** is separate from the presets. Pause and reconcile, then enter a maximum cumulative quantity, minimum price and maximum cumulative loss. Confirm the simulated IOC sale explicitly. A cross hedge can only reduce a positive residual from the affected buy lots, with arrival within five seconds. Other mismatches stay frozen. No stop or rebalance invokes this experiment.
 
+## Encrypted API keys
+
+The paper desk works with an empty vault. If you want local storage, open **API keys** at the bottom of the desk. Create a unique passphrase of 15 to 1,024 characters and repeat it. A long, randomly generated passphrase is preferable. Keep it separately. **There is no passphrase recovery.**
+
+Choose an exchange, enter its API key and optional paired secret, then choose **Save encrypted**. The first save creates `keys.firovault` in this profile and locks it. The desk never tests the keys, sends them anywhere or uses them to place orders. The journal, SQLite backups, market recordings and CSV exports exclude them.
+
+To inspect an entry, unlock the vault and select its exchange. Hold **Hold to reveal** to view the fields privately. Check the confirmation box before replacing or deleting an existing entry. Switching exchanges discards unsaved edits. Saving, deleting, closing the window or 60 seconds of inactivity clears the fields and locks the vault. **Lock** does this immediately. Deleting the last entry removes the local file. Deleting a local copy does not revoke a key at the exchange or remove older backups.
+
+If you need a backup, close the desk and keep a separate copy of the encrypted file. Store the passphrase elsewhere. To restore, copy the file into a fresh local profile while the app is closed. Encryption protects the saved contents. Anyone with the file can try passphrases offline. It cannot protect an unlocked session on a compromised computer, clipboard history, screenshots, memory dumps or previous backups. Python and Qt cannot guarantee erasure of every in-memory copy.
+
 ## Files and recovery
 
 During a running simulation, **Record locally** asks for explicit permission and a new local `.jsonl` file. Stop recording before replay. Choose **Local replay**, select the file and confirm usage rights. A single-book file needs the advanced one-book setting and halves order budgets. See the [file format](capabilities.md#local-replay-format-v1). Keep recordings and CSV files private. Each book carries a full external ladder. A trade consumes queue ahead only through executed volume. A touch or canceled external size is insufficient.

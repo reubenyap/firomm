@@ -9,6 +9,8 @@ build/
 *.db*
 *.jsonl
 *.csv
+*.firovault
+.firomm-vault-*.tmp
 backup.tmp
 writer.lock*
 .DS_Store

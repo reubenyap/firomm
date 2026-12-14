@@ -17,6 +17,8 @@ To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in Pow
 2. Choose **Stop and cancel bot orders**, then **New simulation** and **Protected range** to see simulated partial fills. A new simulation starts a separate virtual portfolio and retains the old journal.
 3. Press **F12** to stop all bot orders across the current profile. Check the Orders tab until reconciliation finishes. No stop sells your inventory.
 
+The **API keys** button opens an optional [encrypted local vault](docs/operator.md#encrypted-api-keys). It uses a separate passphrase. The paper simulator cannot access, validate or send the stored entries. Leave the vault empty for practice.
+
 Read the [operator guide](docs/operator.md) for replay, safeguards, accounting and recovery. The [capability matrix](docs/capabilities.md) distinguishes venue documentation from fixture assumptions. See the [synthetic comparison](docs/simulation.md) and [decision log](docs/decisions.md) for evidence and limits.
 
 ## Validation

@@ -1,6 +1,6 @@
 # FIRO/USDT venue capabilities
 
-Reviewed 14 December 2026. The application permits **zero outbound requests** and has no credential, private endpoint, subscription or order transport. All three books, trades, balances, network flags and fees in the demo are synthetic. Local replay accepts only normalized book snapshots and anonymous trade prints that the operator has permission to use. Keep recordings and profile databases private.
+Reviewed 14 December 2026. The application permits **zero outbound requests** and has no private endpoint, subscription or order transport. Optional [encrypted API key storage](operator.md#encrypted-api-keys) is local to the profile. No venue receives or checks the keys. All three books, trades, balances, network flags and fees in the demo are synthetic. Local replay accepts only normalized book snapshots and anonymous trade prints that the operator has permission to use. Keep recordings, vaults and profile databases private.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
