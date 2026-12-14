@@ -1,0 +1,55 @@
+{
+  "MEXC": {
+    "networks": {"FIRO": {"withdraw": true, "deposit": true, "feeFIRO": "0.01"}},
+    "defaultSymbols": {"code": 200, "data": ["FIROUSDT"]},
+    "exchangeInfo": {"symbols": [{
+      "symbol": "FIROUSDT", "status": "1", "isSpotTradingAllowed": true,
+      "baseAssetPrecision": 2, "quotePrecision": 4, "baseSizePrecision": "0.1",
+      "quoteAmountPrecision": "1", "orderTypes": ["LIMIT", "LIMIT_MAKER"],
+      "makerCommission": "0.002", "takerCommission": "0.002"
+    }]},
+    "depth": {
+      "lastUpdateId": 10,
+      "bids": [["0.5499","100"],["0.5496","180"],["0.5490","200"],["0.5480","250"],["0.5460","270"]],
+      "asks": [["0.5501","100"],["0.5504","180"],["0.5510","200"],["0.5520","250"],["0.5540","270"]]
+    },
+    "decoded": {
+      "channel": "spot@public.aggre.depth.v3.api.pb@100ms@FIROUSDT",
+      "symbol": "FIROUSDT", "sendTime": "1796083200000",
+      "publicAggreDepths": {
+        "bids": [{"price": "0.5499", "quantity": "110"}],
+        "asks": [{"price": "0.5501", "quantity": "110"}],
+        "fromVersion": "9", "toVersion": "11"
+      }
+    }
+  },
+  "Biconomy": {
+    "networks": {"FIRO": {"withdraw": true, "deposit": true, "feeFIRO": "0.03"}},
+    "symbols": {"code": 0, "message": "Success", "data": [{
+      "symbol": "FIRO_USDT", "status": 1, "tickSize": "0.0001", "quantityPrecision": 4,
+      "minQuantity": "1", "minQuantityBase": "1", "minQuantityQuote": "1",
+      "limitMakerFee": "0.002", "limitTakerFee": "0.002"
+    }]},
+    "depth": {"code": 0, "message": "Success", "data": {
+      "bids": [["0.5499","120"],["0.5496","160"],["0.5490","200"],["0.5480","250"],["0.5460","270"]],
+      "asks": [["0.5501","120"],["0.5504","160"],["0.5510","200"],["0.5520","250"],["0.5540","270"]]
+    }}
+  },
+  "NonKYC": {
+    "market": {
+      "symbol": "FIRO/USDT", "active": true, "priceDecimals": 5, "quantityDecimals": 4,
+      "minimumQuantity": "0.1", "minimumValue": "1", "feePercent": "0.2"
+    },
+    "networks": {
+      "FIRO": {"withdraw": true, "deposit": true, "feeFIRO": "0.02"},
+      "Spark": {"withdraw": false, "deposit": false, "feeFIRO": null}
+    },
+    "snapshot": {
+      "method": "snapshotOrderbook", "params": {
+        "symbol": "FIRO/USDT", "sequence": "333", "timestamp": 1796083200000,
+        "bid": [{"price":"0.54990","size":"125"},{"price":"0.54960","size":"155"},{"price":"0.54900","size":"200"},{"price":"0.54800","size":"250"},{"price":"0.54600","size":"270"}],
+        "ask": [{"price":"0.55010","size":"125"},{"price":"0.55040","size":"155"},{"price":"0.55100","size":"200"},{"price":"0.55200","size":"250"},{"price":"0.55400","size":"270"}]
+      }
+    }
+  }
+}

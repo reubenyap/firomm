@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+dist/
+build/
+*.spec
+*.sqlite*
+*.db*
+*.jsonl
+*.csv
+backup.tmp
+writer.lock*
+.DS_Store

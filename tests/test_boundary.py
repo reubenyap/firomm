@@ -1,0 +1,324 @@
+"""A network request must fail before resolution, including in a fresh process."""
+
+import ast
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from decimal import Decimal
+from itertools import islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from unittest.mock import Mock, patch
+
+import firomm
+from firomm.dashboard import snapshot
+from firomm.engine import Engine
+from firomm.model import Command, preset
+from firomm.store import Store
+from firomm.venues import demo, record
+from firomm.worker import Worker
+
+
+class BoundaryTests(unittest.TestCase):
+    def test_transport_denied(self):
+        code = """
+from firomm.offline import enforce
+import socket
+enforce()
+for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
+    try:
+        attempt()
+    except PermissionError:
+        continue
+    raise AssertionError('socket operation escaped the policy')
+"""
+        subprocess.run([sys.executable, "-c", code], check=True)
+
+    def test_desktop_imports(self):
+        # No network libraries, web views, credential or signature handling on the shipped path.
+        permitted = {
+            "sys",
+            "os",
+            "time",
+            "argparse",
+            "re",
+            "math",
+            "statistics",
+            "pathlib",
+            "sqlite3",
+            "contextlib",
+            "csv",
+            "json",
+            "hashlib",
+            "dataclasses",
+            "decimal",
+            "datetime",
+            "typing",
+            "itertools",
+            "functools",
+            "collections",
+            "threading",
+            "queue",
+            "ctypes",
+            "firomm",
+            "PySide6",
+        }
+        qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
+
+        def check_module(name, path):
+            root = name.split(".")[0]
+            self.assertIn(root, permitted, path)
+            if root == "PySide6":
+                self.assertIn(name, qt, path)
+
+        for path in Path(firomm.__file__).parent.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for item in node.names:
+                        check_module(item.name, path)
+                if isinstance(node, ast.ImportFrom) and node.level == 0:
+                    check_module(node.module, path)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertFalse(
+                        node.value.startswith(("https://", "http://", "ws://", "wss://")), path
+                    )
+
+    def test_recording_attaches_only_after_opening_books_flush(self):
+        with TemporaryDirectory() as tmp:
+            worker = Worker(Path(tmp))
+            e = worker.engine = Engine(preset("Observe"))
+            e.start()
+            for operation in ("write", "flush"):
+                with self.subTest(operation=operation), patch.object(Path, "open") as opened:
+                    file = opened.return_value
+                    getattr(file, operation).side_effect = OSError("disk full")
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        worker.recording(str(Path(tmp) / "market.jsonl"))
+                    file.close.assert_called_once()
+                    self.assertIsNone(e.tape.file)
+
+    def test_recording_rejects_unusable_opening_books_and_eof(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "market.jsonl"
+            worker = Worker(Path(tmp))
+            e = worker.engine = Engine(preset("Observe"))
+            e.start()
+            e.advance(e.now + 90_000)  # NonKYC disconnected, MEXC still healthy
+            self.assertEqual(e.status, "Running")
+            with self.assertRaisesRegex(ValueError, "NonKYC"):
+                worker.recording(str(path))
+            e = worker.engine = Engine(replace(preset("Observe"), venue="NonKYC"))
+            e.start()
+            e.advance(e.now + 90_000)
+            with self.assertRaisesRegex(ValueError, "healthy"):
+                worker.recording(str(path))
+            e = worker.engine = Engine(preset("Observe"), events=islice(demo(), 6))
+            e.start()
+            e.advance(e.now + 1000)
+            with self.assertRaisesRegex(ValueError, "ended"):
+                worker.recording(str(path))
+            self.assertFalse(path.exists())
+
+    def test_recording_failure_replaces_success_banner(self):
+        with TemporaryDirectory() as tmp:
+            clock = Mock(side_effect=[0, 1, 1])
+            worker = Worker(Path(tmp), clock=clock, wall=Mock(side_effect=[0, 1, 1]))
+            e = worker.engine = Engine(preset("Observe"))
+            e.start()
+            worker.recording(str(Path(tmp) / "market.jsonl"))
+            e.tape.file.close()
+            worker.send(Command("heartbeat"))
+            worker.send(Command("close"))
+            worker.loop()
+            view = worker.poll()
+            self.assertFalse(view.recording)
+            self.assertIn("Recording stopped", view.message)
+            self.assertNotIn("Recording normalized", view.message)
+
+    def test_cleanup_releases_profile_after_recording_failure(self):
+        with TemporaryDirectory() as tmp:
+            worker = Worker(Path(tmp))
+
+            def fail_on_close():
+                worker.engine.tape.file = Mock()
+                worker.engine.tape.file.close.side_effect = OSError("disk full")
+
+            with patch.object(worker, "loop", side_effect=fail_on_close):
+                worker.run()
+            self.assertIn("disk full", worker.poll().message)
+            with closing(Store(Path(tmp))) as reopened:
+                self.assertIsNone(reopened.read())
+
+    def test_stale_preview_and_failed_start_preserve_engine(self):
+        with TemporaryDirectory() as tmp, closing(Store(Path(tmp))) as store:
+            worker = Worker(Path(tmp))
+            worker.store = store
+            original = worker.engine = Engine(preset("Observe"))
+            path = Path(tmp) / "book.jsonl"
+            events = list(islice(demo(), 6))
+            record(path, events, permitted=True)
+            c = replace(preset("Protected range"), replay=str(path))
+            worker.handle(Command("preview", c, request_id=1))
+            path.unlink()
+            record(path, (replace(b, at=b.at + 1000) for b in events), permitted=True)
+            worker.handle(Command("preview", c, request_id=2))
+            with self.assertRaisesRegex(ValueError, "Preview"):
+                worker.handle(Command("start", c, request_id=1))
+            with (
+                patch.object(store, "commit", side_effect=OSError("disk full")),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                worker.handle(Command("start", c, request_id=2))
+            self.assertIs(worker.engine, original)
+            self.assertEqual(worker.engine.status, "Ready")
+            self.assertIsNone(store.read())
+
+    def test_recording_failure_cannot_suppress_stop(self):
+        for action in ("stop", "emergency"):
+            with (
+                self.subTest(action=action),
+                TemporaryDirectory() as tmp,
+                closing(Store(Path(tmp))) as store,
+            ):
+                worker = Worker(Path(tmp))
+                e = worker.engine = Engine(preset("Protected range"), store)
+                e.start()
+                e.tape.file = Mock()
+                e.tape.file.close.side_effect = OSError("disk full")
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    worker.handle(Command(action))
+                self.assertIsNone(e.tape.file)
+                self.assertEqual(e.status, "Stopping")
+                self.assertEqual(store.read()["control"], "Stopped")
+                e.advance(e.now + 1000)
+                self.assertEqual(e.status, "Stopped")
+
+    def test_eligible_sell_and_missing_benchmark(self):
+        c = replace(preset("Protected range"), basis=Decimal(".1"))
+        e = Engine(c)
+        e.account.benchmark_missing = Decimal(1)
+        metrics = dict(snapshot(e).metrics)
+        self.assertGreaterEqual(Decimal(metrics["Next eligible sell"]), c.lower)
+        self.assertNotEqual(metrics["Equity (USDT)"], "Unpriced")
+        self.assertEqual(metrics["vs holding"], "Unpriced")
+        self.assertEqual(metrics["Return vs holding"], "Unpriced")
+        e = Engine(replace(c, inventory=Decimal(".01")))
+        self.assertEqual(dict(snapshot(e).metrics)["Next eligible sell"], "No eligible ask")
+
+    def test_cross_recovery_matches_caution_notice(self):
+        e = Engine(preset("Cross-venue lab"))
+        e.caution = True
+        view = snapshot(e)
+        self.assertIn("Probes suspended", view.message)
+        self.assertEqual(dict(view.metrics)["Recovery"], view.message)
+
+    def test_unpriced_final_loss_can_only_be_acknowledged_after_stop_and_reconciliation(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "loss.jsonl"
+            first = list(islice(demo(), 3))
+            crash = [
+                replace(
+                    book,
+                    bids=tuple((p - Decimal(".10"), q) for p, q in book.bids),
+                    asks=tuple((p - Decimal(".10"), q) for p, q in book.asks),
+                    at=book.at + 1000,
+                    seq=book.seq + 1,
+                )
+                for book in first
+            ]
+            outage = [
+                replace(book, at=book.at + 100, seq=book.seq + 1, healthy=False, reason="gap")
+                for book in crash
+            ]
+            record(path, first + crash + outage, permitted=True)
+            worker = Worker(Path(tmp))
+            worker.store = Mock()
+            cfg = replace(preset("Protected range"), replay=str(path))
+            e = worker.engine = Engine(cfg, worker.store)
+            with closing(e.tape):
+                e.start()
+                e.advance(e.now + 1100)
+                self.assertTrue(e.account.latch)
+                self.assertTrue(e.account.stale)
+                self.assertIsNone(e.tape.next)
+                with self.assertRaisesRegex(ValueError, "reconcile"):
+                    worker.handle(Command("review"))
+                e.advance(e.now + 500)
+                with self.assertRaisesRegex(ValueError, "complete executable mark"):
+                    worker.handle(Command("review"))
+                worker.handle(Command("stop"))
+                self.assertEqual(e.status, "Stopped")
+                fresh = preset("Observe")
+                worker.handle(Command("preview", fresh))
+                self.assertIsNone(worker.preview_digest)
+                peak, opening = e.account.peak, e.account.opening
+                basis = e.ledgers[cfg.venue].lots[0].cost
+                loss = e.account.latch
+                worker.handle(Command("review"))
+                self.assertFalse(e.account.latch)
+                self.assertEqual((e.account.peak, e.account.opening), (peak, opening))
+                self.assertEqual(e.ledgers[cfg.venue].lots[0].cost, basis)
+                self.assertTrue(
+                    any(k == "loss acknowledgement" and loss in s for _, k, s in e.activity)
+                )
+                with self.assertRaises(ValueError):
+                    worker.handle(Command("resume"))
+                worker.handle(Command("preview", fresh))
+                worker.handle(Command("start", fresh))
+                self.assertEqual(worker.engine.session, e.session + 1)
+                self.assertEqual(e.status, "Stopped")
+                worker.engine.tape.close()
+
+    def test_clock_jump_and_missing_heartbeat(self):
+        with TemporaryDirectory() as tmp:
+            clock = [0.0]
+            worker = Worker(Path(tmp), clock=lambda: clock[0], wall=lambda: clock[0])
+            worker.start()
+
+            def wait(status, valid=False):
+                limit = monotonic() + 3
+                while monotonic() < limit:
+                    view = worker.poll()
+                    if view and view.status == status and view.valid == valid:
+                        return view
+                    sleep(0.01)
+                self.fail(f"Expected {status}")
+
+            try:
+                wait("Ready")
+                c = preset("Protected range")
+                worker.send(Command("preview", c))
+                wait("Ready", True)
+                clock[0] = 10
+                worker.send(Command("start", c))
+                self.assertIn("interrupted", wait("Ready", True).message)
+                for _ in range(6):
+                    clock[0] += 1
+                    worker.send(Command("heartbeat"))
+                    worker.send(Command("preview", c))
+                    wait("Ready", True)
+                worker.send(Command("start", c))
+                wait("Running")
+                clock[0] = 30
+                self.assertIn("interrupted", wait("Paused").message)
+                clock[0] += 1
+                worker.send(Command("heartbeat"))
+                view = wait("Paused")
+                self.assertNotIn("Reconciling", view.message)
+                worker.send(Command("resume"))
+                wait("Suspended")
+                for _ in range(3):
+                    clock[0] += 1
+                    wait("Suspended")
+                clock[0] += 1
+                self.assertIn("interrupted", wait("Paused").message)
+                worker.send(Command("resume"))
+                self.assertIn("heartbeat", wait("Paused").message)
+                worker.send(Command("emergency"))
+                wait("Stopped")
+            finally:
+                worker.close()

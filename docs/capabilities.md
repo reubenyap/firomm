@@ -1,0 +1,54 @@
+# FIRO/USDT venue capabilities
+
+Reviewed 14 December 2026. The application permits **zero outbound requests** and has no credential, private endpoint, subscription or order transport. All three books, trades, balances, network flags and fees in the demo are synthetic. Local replay accepts only normalized book snapshots and anonymous trade prints that the operator has permission to use. Keep recordings and profile databases private.
+
+| Spot venue | Advertised or reported | Tested here | Permitted in this release |
+|---|---|---|---|
+| MEXC · `FIROUSDT` | [Spot pair listed](https://www.mexc.com/exchange/FIRO_USDT). The supplied December observation included LIMIT_MAKER and omitted IOC and FOK. Current API eligibility unverified. | Synthetic default symbols, exchange metadata, decoded Protobuf depth, REST bridge and gap recovery | Fixtures and permitted local files. No connection, including in Malaysia. No cross-market execution. |
+| Biconomy.com · `FIRO_USDT` | [V3](https://biconomy.zendesk.com/hc/en-us/articles/57902268201497-Biconomy-com-API-Documentation-Update-Announcement) describes LIMIT and MARKET. Current pair status unverified. | V3 metadata, base and quote minimums and full REST depth responses | Fixtures and permitted local files. No API approval supplied. |
+| NonKYC.io · `FIRO/USDT` | [REST](https://api.nonkyc.io/index.html) and [WebSocket](https://api.nonkyc.io/ws.html) advertise public market data. The [exchange's Python client](https://github.com/NonKYCExchange/NonKycPythonApiClient-master/blob/main/nonkyc.py) references REST V2, snapshots, updates and limit and market orders. Current pair status unverified. | Normalized fixture metadata, absolute depth updates, zero removals, gap handling, percent conversion and network-specific costs | Fixtures and permitted local files. The [terms](https://nonkyc.io/legal/terms) were only partially accessible. Permission for this application's collection, retention and reuse remains unresolved. |
+
+No live product or account state was queried. Public documentation and indexed exchange listings informed the checks. API access, data redistribution and strategy permission are independent questions. The simulator can model post-only, ordinary limits, IOC and FOK. No venue guarantee about these instructions, self-trade prevention or automatic cancellation on disconnect is assumed.
+
+## Synthetic rules
+
+The [version 1 fixture](../firomm/fixtures/spot.v1.json) defines these values. They are experiment inputs, unsuitable for funded trading. Starting fee assumptions are 20 bp per side in USDT. For MEXC and Biconomy the fixture represents that rate as a fraction of 0.002. NonKYC's example 0.2 is a percent and divides by 100. The strategy uses the operator's simulated ceiling.
+
+| Venue | Price tick (USDT) | Step (FIRO) | Minimum (FIRO) | Minimum (USDT) | Simulated native FIRO withdrawal cost (FIRO) |
+|---|---:|---:|---:|---:|---:|
+| MEXC | 0.0001 | 0.01 | 0.1 | 1 | 0.01 |
+| Biconomy | 0.0001 | 0.0001 | 1 | 1 | 0.03 |
+| NonKYC | 0.00001 | 0.0001 | 0.1 | 1 | 0.02 |
+
+For a prefunded route, the simulated manual restoration allowance covers at least the source network's FIRO charge valued at the source ask. The same named network must allow withdrawal at the buy venue and deposit at the sell venue. A missing network, unknown fee or disabled status blocks the route. Spark is unavailable. Native FIRO metadata supplies no evidence of Spark compatibility. The scanner deducts this allowance once from projected surplus. No transfer takes place.
+
+## Rules and gaps
+
+**MEXC.** The [User Agreement](https://www.mexc.com/terms) lists Malaysia among prohibited jurisdictions and restricts copying, storage and commercial reuse. [Automation restrictions](https://www.mexc.com/announcements/article/why-mexc-restricts-automated-trading-17827791531135) cover unauthorized bots and arbitrage. Written clearance for cross-market strategies is absent. Eligibility and the actual FIRO filters would need verification in an authorized environment. The official [default symbols](https://www.mexc.com/api-docs/spot-v3/market-data-endpoints/api-default-symbol), [exchange information](https://www.mexc.com/api-docs/spot-v3/market-data-endpoints/exchange-information) and [depth](https://www.mexc.com/api-docs/spot-v3/market-data-endpoints/order-book) pages give IP weights of 1, 25 and 3 respectively. We use their schemas offline. The fixture checks pair membership, active status and the spot flag. Base precision sets the fixture increment separately from the minimum quantity in `baseSizePrecision`. The minimum value comes from `quoteAmountPrecision`.
+
+The adapter consumes the [decoded public aggregate depth fields](https://www.mexc.com/api-docs/spot-v3/websocket-market-streams/diffdepth-stream). No binary wire decoder or venue connection ships. Following the [MEXC sequencing guide](https://www.mexc.com/api-docs/spot-v3/websocket-market-streams/how-to-properly-maintain-a-local-copy-of-the-order-book), it buffers updates, waits for a sufficiently recent snapshot, discards versions already included and bridges the first overlapping range. Further ranges must start exactly one after the previous end. A gap invalidates the local book until rebuilt.
+
+**Biconomy.com.** The [2 December 2026 agreement](https://biconomy.zendesk.com/hc/en-us/articles/64969285301017-Biconomy-com-API-Key-Usage-Agreement) requires approval and excludes regular users. No shared key may substitute for approval. The [V3 reference](https://github.com/BiconomyOfficial/APIDocs) gives 20 requests per second per IP for each of symbols, depth and recent trades. Separate `minQuantityBase` and `minQuantityQuote` fields constrain both dimensions. The synthetic model also honors `minQuantity`. Incremental messages lack a verified continuity contract here, so only complete snapshots are accepted. Price protection, transaction ID uniqueness and stability, and settlement fee currency remain unverified. A missing cancellation ID can target every order for a symbol. No such message can be constructed by the simulator.
+
+**NonKYC.io.** A snapshot starts a sequence. An update must advance it by one. The fixture normalizes string sequence numbers, prices and quantities, replaces each named level and deletes zero quantities. A gap requires another snapshot. Pools never count as order book liquidity. The public rate ceiling, pair-specific instructions, exact wire fields, network compatibility and actual fee currency remain unverified. The adapter contract is tested against fixtures only.
+
+Feed clocks track confirmations in monotonic seconds. A heartbeat can indicate connectivity without extending a depth confirmation. A quiet trade tape does not stale a fresh book. Throttling invalidates only that feed and applies exponential waits from 1 to 60 seconds or a longer supplied delay. Event timestamps use UTC milliseconds. Replays use advancing simulation time for freshness.
+
+## Local replay format v1
+
+Use UTF-8 JSON Lines, one object per line up to 64 KiB. The following two records illustrate a single-book file. Start all desired venues with full snapshots at the same instant for a multi-book experiment.
+
+```jsonl
+{"v":1,"kind":"book","venue":"MEXC","at":1796083200000,"seq":1,"healthy":true,"reason":"","bids":[["0.5499","1000"]],"asks":[["0.5501","1000"]]}
+{"v":1,"kind":"trade","venue":"MEXC","at":1796083201000,"side":"sell","price":"0.5410","qty":"4"}
+```
+
+Venue names are `MEXC`, `Biconomy` or `NonKYC`. All prices and quantities are positive decimal strings on the fixture increments. Time may tie but never regress. Supply at most one snapshot per venue per millisecond. Each book is a complete external snapshot with a strictly increasing per-venue sequence, independent of underlying exchange delta numbers. An unhealthy snapshot has a ladder unavailable for pricing, `healthy: false` and one of `disconnect`, `gap` or `throttled`. Trade side names the aggressor. Other event types, duplicate fields and extra fields are rejected. Use local files on a local volume, away from cloud-sync and network mounts.
+
+The following command creates 500 synthetic events at a new local path, with explicit permission for these fixtures. It refuses to overwrite an existing file.
+
+```sh
+python -c "from itertools import islice; from firomm.venues import demo, record; record('paper.jsonl', islice(demo(), 500), permitted=True)"
+```
+
+The demo starts at 0.5500 USDT, publishes three snapshots per second and supplies periodic aggressive prints. These sparse prints deliberately stress fills between snapshots. They do not model the entire intervening order flow. The cross-venue price difference appears at seconds 20 and 50 of each 120-second cycle, with opposite directions. NonKYC disconnects from seconds 90 through 93. Profit and execution statistics on this tape carry no forecast value.
