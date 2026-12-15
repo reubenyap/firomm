@@ -1,6 +1,6 @@
 # FIRO Paper Desk
 
-A FIRO/USDT paper trading app for Windows and macOS. It opens offline with three synthetic books and the Observe template. Eligible users can opt into MEXC prices or inspect a read-only account snapshot. All strategy orders, fills and funds are simulated.
+A FIRO/USDT paper trading app for Windows and macOS. It opens offline with three synthetic books and the Observe template. Eligible users can opt into MEXC or NonKYC prices, inspect a read-only account snapshot or compare the two markets. All strategy orders, fills and funds are simulated.
 
 ## Run from source
 
@@ -18,7 +18,7 @@ To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in Pow
 3. To simulate a gradual sale or purchase, choose [Liquidation or Buyback](docs/operator.md#liquidation-and-buyback). Set the amount, duration, price limit and maximum share of visible depth. These strategies can finish with some or all of the target unfilled.
 4. Press **F12** to stop all bot orders across the current profile. Check the Orders tab until reconciliation finishes. No stop sells your inventory.
 
-For live paper trading, read the [eligibility and connection instructions](docs/operator.md#live-mexc-prices) first. **Connect MEXC** requests public prices without a key. Only **Read account** can use a MEXC key from the optional [encrypted local vault](docs/operator.md#encrypted-api-keys). This build has been tested with simulated exchange responses. Exchange compatibility is unverified.
+For [live paper trading](docs/operator.md#live-prices), choose **MEXC** or **NonKYC**, then **Connect**. Public prices need no key. Choose **Compare** to monitor both books in Scanner without starting a strategy. **Read account** uses a dedicated read-only key from the [encrypted vault](docs/operator.md#encrypted-api-keys) for the connected venue. NonKYC public data was checked on the exchange. Private account tests used synthetic responses.
 
 Read the [operator guide](docs/operator.md) for replay, safeguards, accounting and recovery. The [capability matrix](docs/capabilities.md) distinguishes venue documentation from fixture assumptions. See the [synthetic comparison](docs/simulation.md) and [decision log](docs/decisions.md) for evidence and limits.
 

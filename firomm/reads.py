@@ -1,0 +1,158 @@
+"""Shared response limits and data types for read-only exchange requests."""
+
+import json
+import re
+import ssl
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from decimal import Decimal as D
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+
+_LIMIT = 2 * 1024 * 1024
+
+
+class ReadError(ValueError):
+    """Only static descriptions, status codes and retry delays may reach the UI."""
+
+    venue: str
+
+    def __init__(self, message, *, status=0, retry_after=0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+class _ReadSocket(ssl.SSLSocket):
+    """HTTPResponse reads headers, chunks and bodies through SocketIO.recv_into."""
+
+    def recv_into(self, buffer, *args):
+        while True:
+            self.settimeout(min(0.2, self.remaining()))
+            try:
+                return super().recv_into(buffer, *args)
+            except TimeoutError:
+                # Recheck cancellation even when the peer has gone silent.
+                continue
+
+    def sendall(self, data, *args):
+        self.settimeout(self.remaining())
+        return super().sendall(data, *args)
+
+
+def _unique(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError
+    return row
+
+
+def _retry_after(value):
+    if re.fullmatch(r"[0-9]{1,9}", value):
+        return max(1, int(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(1, int(date.timestamp() - time.time()) + 1)
+    except (ValueError, OverflowError, OSError, TypeError):
+        pass
+    return 60
+
+
+def wait_retry(cancelled, seconds):
+    """Split long server delays into waits supported on every platform."""
+    while seconds > 0 and not cancelled.is_set():
+        chunk = min(seconds, 3600)
+        if cancelled.wait(chunk):
+            return
+        seconds -= chunk
+
+
+def _invalid_number(_):
+    raise ValueError
+
+
+def read_json(open_connection, path, headers, *, error, defer_reads, account_time):
+    """Each reader supplies its own fixed TLS destination and approved GET path."""
+    started = time.monotonic()
+
+    def remaining():
+        seconds = 5 - (time.monotonic() - started)
+        if account_time:
+            seconds = min(seconds, account_time())
+        if not 0 < seconds <= 5:
+            raise error(f"{error.venue} read timed out.")
+        return seconds
+
+    try:
+        remaining()
+        with closing(open_connection(remaining)) as connection:
+            connection.remaining = remaining
+            remaining()
+            connection.request("GET", path, headers=headers)
+            remaining()
+            with connection.getresponse() as response:
+                # A canceled read can still receive a venue-wide cooldown
+                # in the last header. Record it before checking cancellation.
+                status = response.status
+                if status in (418, 429):
+                    seconds = _retry_after(response.getheader("Retry-After", ""))
+                    defer_reads(seconds)
+                    raise error(f"{error.venue} rate limit.", status=status, retry_after=seconds)
+                if status == 503 and (header := response.getheader("Retry-After", "")):
+                    seconds = _retry_after(header)
+                    defer_reads(seconds)
+                    raise error(
+                        f"{error.venue} temporarily unavailable.", status=status, retry_after=seconds
+                    )
+                remaining()
+                if status != 200:
+                    raise error(f"{error.venue} read refused (HTTP {status}).", status=status)
+                data = response.read(_LIMIT + 1)
+                remaining()
+                if len(data) > _LIMIT or response.length:
+                    raise ValueError
+                result = json.loads(
+                    data.decode("utf8"),
+                    parse_float=D,
+                    parse_constant=_invalid_number,
+                    object_pairs_hook=_unique,
+                )
+                if (
+                    not isinstance(result, (list, dict))
+                    or isinstance(result, dict)
+                    and "error" in result
+                ):
+                    raise ValueError
+                return result
+    except ReadError:
+        raise
+    except (OSError, HTTPException, ValueError, ArithmeticError, RecursionError):
+        # Do not expose network errors, signed URLs or response content.
+        raise error(f"{error.venue} read failed. Check the connection and response format.") from None
+
+
+@dataclass(frozen=True, repr=False)
+class AccountSnapshot:
+    at: int
+    balances: tuple
+    maker: D
+    taker: D
+    orders: tuple
+    fills: tuple
+
+
+def _amount(value):
+    if type(value) not in (str, D, int):
+        raise ValueError
+    number = D(value)
+    if not number.is_finite() or not 0 <= number <= 10**20 or number.as_tuple().exponent < -30:
+        raise ValueError
+    return number
+
+
+def _when(value):
+    if type(value) is not int or not 0 < value < 32503680000000:
+        raise ValueError
+    return value

@@ -6,7 +6,7 @@ from itertools import pairwise, permutations
 from math import lcm
 from statistics import median
 
-from .model import VENUES, Book, Config, Quote
+from .model import LIVE_VENUES, MAX_FEED_AGE, VENUES, Book, Config, Quote
 from .risk import (
     BP,
     ZERO,
@@ -265,6 +265,7 @@ class Route:
     surplus: D = ZERO
     edge_bp: D = ZERO
     reason: str = ""
+    price_signal: bool = False
 
 
 def common_step(a: D, b: D) -> D:
@@ -289,7 +290,7 @@ def economics(cost, proceeds, restore, reserve):
     return surplus, BP * surplus / cost
 
 
-def _probe(config, ledgers, books, now, fees, funding, src, dst, amount, remaining):
+def _probe(config, ledgers, books, now, fees, funding, src, dst, amount, remaining, rules=RULES):
     buy = Quote(src, "buy", ZERO, amount, config.route_kind, "cross")
     sell = Quote(dst, "sell", ZERO, amount, config.route_kind, "cross")
     route = Route(buy, sell)
@@ -317,7 +318,7 @@ def _probe(config, ledgers, books, now, fees, funding, src, dst, amount, remaini
             raise ValueError(f"No verified restoration cost for {src} to {dst}")
         # Match net base flows, not gross order quantities. Never silently
         # resize the user's exact probe or rely on fractional exchange steps.
-        left, right = RULES[src].step, RULES[dst].step
+        left, right = rules[src].step, rules[dst].step
         for fee, step in ((buy_fee, left), (sell_fee, right)):
             if fee.currency == "FIRO" and fee.quantum and (step * fee.rate) % fee.quantum:
                 raise ValueError(
@@ -350,11 +351,20 @@ def _probe(config, ledgers, books, now, fees, funding, src, dst, amount, remaini
             surplus,
             edge,
         )
+        if config.template == "Observe":
+            # A sweep may pay more than the proposed sell limit. Apply the
+            # order minimum at the limit, just as the paper broker does.
+            for leg in (buy, sell):
+                rule = rules[leg.venue]
+                if leg.qty < rule.min_qty or leg.qty * leg.price < rule.min_value:
+                    raise ValueError(f"Below the {leg.venue} quantity or value minimum")
         if edge <= 50 or surplus <= D(".10"):
             raise ValueError(f"Need >50 bp and >0.10 USDT, got {edge:.2f} bp / {surplus:.5f}")
         if config.template == "Observe":
             return replace(
-                route, reason="Meets price and cost thresholds. Observe only, balances unchecked."
+                route,
+                reason="Meets price and cost thresholds. Observe only, balances unchecked.",
+                price_signal=True,
             )
         for leg, book, fee in ((buy, a, buy_fee), (sell, b, sell_fee)):
             if leg.venue not in ledgers:
@@ -378,6 +388,26 @@ def scan(config, ledgers, books, now, fees=None, funding=None, *, remaining=None
         for src, dst in pairs
         for amount in (2, 10, 50)
     )
+
+
+def compare_prices(books, rules, now):
+    """Read-only estimates. No portfolio, fixture network metadata or execution path."""
+    assumptions = Config(lower=ZERO, upper=D("1e12"))
+    if not all(venue in books and rules.get(venue) for venue in LIVE_VENUES):
+        return assumptions, None, ()
+    # The actual source time can precede receipt. Include the full uncertainty
+    # charged to each book's expiry when deciding whether the pair is aligned.
+    skew = max(b.at for b in books.values()) - min(b.valid_until - MAX_FEED_AGE for b in books.values())
+    if skew > 500:
+        return assumptions, skew, ()
+    fees = {v: Fee(assumptions.fee) for v in LIVE_VENUES}
+    funding = {pair: assumptions.restoration for pair in permutations(LIVE_VENUES, 2)}
+    routes = tuple(
+        _probe(assumptions, {}, books, now, fees, funding, src, dst, D(amount), books, rules)
+        for src, dst in funding
+        for amount in (2, 10, 50)
+    )
+    return assumptions, skew, routes
 
 
 @dataclass

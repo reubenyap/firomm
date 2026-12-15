@@ -13,6 +13,7 @@ from . import offline, venues
 from .mexc_http import MexcError, defer_reads, public_get
 from .mexc_wire import DEALS, DEPTH, MAX_FRAME, decode, depth_frame
 from .model import MAX_FEED_AGE, LiveTrade
+from .reads import _retry_after, wait_retry
 
 _HOST = "wbs-api.mexc.com"
 _CLOCK_INTERVAL = 60_000
@@ -282,9 +283,9 @@ class MarketFeed(Thread):
                     clock_sample = self._offset()
                     if self.cancelled.is_set():
                         return
-                    venues.use_mexc_rules(rules)
+                    venues.use_live_rules({"MEXC": rules})
                     self.publish(rules)
-                    tls = offline.mexc_tls()
+                    tls = offline.client_tls()
                     ws = connect(
                         "wss://wbs-api.mexc.com/ws",
                         sock=offline.mexc_socket(_HOST, timeout=5),
@@ -308,9 +309,8 @@ class MarketFeed(Thread):
                 except InvalidStatus as exc:
                     status = exc.response.status_code
                     for header in exc.response.headers.get_all("Retry-After"):
-                        if header.isdecimal() and len(header) <= 9:
-                            retry = max(retry, int(header))
-                    if status in (418, 429):
+                        retry = max(retry, _retry_after(header))
+                    if status in (418, 429) or retry:
                         defer_reads(retry or 60)
                 except (
                     WebSocketException,
@@ -323,7 +323,7 @@ class MarketFeed(Thread):
                 ):
                     pass
                 finally:
-                    venues.use_mexc_rules(None)
+                    venues.use_live_rules({})
                     if not self.cancelled.is_set():
                         if status in (418, 429):
                             self.publish("MEXC rate limit. Market data paused.")
@@ -337,5 +337,5 @@ class MarketFeed(Thread):
                         ws.close()
                 if _ms() - started > 30000:
                     delay = 1
-                self.cancelled.wait(max(delay, retry))
+                wait_retry(self.cancelled, max(delay, retry))
                 delay = min(60, delay * 2)

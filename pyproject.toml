@@ -1,7 +1,7 @@
 [project]
 name = "firomm"
 version = "0.4.1"
-description = "FIRO/USDT paper desk with optional read-only MEXC data"
+description = "FIRO/USDT paper desk with optional read-only MEXC and NonKYC data"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "cryptography==51.0.1",

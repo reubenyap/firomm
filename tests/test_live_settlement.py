@@ -11,15 +11,15 @@ from firomm.dashboard import snapshot
 from firomm.engine import Engine
 from firomm.model import EPOCH, LiveTrade, Trade, preset
 from firomm.store import Store
-from firomm.venues import RULES, demo, use_mexc_rules
+from firomm.venues import RULES, demo, use_live_rules
 
 BOOK = next(demo())
 
 
 class LiveSettlementTests(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(use_mexc_rules, None)
-        use_mexc_rules(RULES["MEXC"])
+        self.addCleanup(use_live_rules, {})
+        use_live_rules({"MEXC": RULES["MEXC"]})
 
     def run_to_last_second(self, name, minutes=1, store=None):
         config = replace(

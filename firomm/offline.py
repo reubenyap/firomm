@@ -1,4 +1,4 @@
-"""Default-deny Python sockets. Only the two MEXC readers can open connections."""
+"""Default-deny Python sockets. Scope each opt-in reader to its own exchange."""
 
 import ipaddress
 import socket
@@ -10,24 +10,33 @@ from queue import Empty, Queue
 from threading import BoundedSemaphore, Thread, local
 
 _access = local()
-_HOSTS = ("api.mexc.com", "wbs-api.mexc.com")
+_MEXC = ("api.mexc.com", "wbs-api.mexc.com")
+_NONKYC = ("api.nonkyc.io", "ws.nonkyc.io")
 # The public feed and the one-shot account reader can resolve concurrently.
 # A stuck OS resolver keeps its slot until it actually returns.
 _resolvers = BoundedSemaphore(2)
 
 
 @contextmanager
-def mexc_network():
+def _network(hosts):
     """Keep the exception local to the reader thread, including during TLS setup."""
-    previous = getattr(_access, "enabled", False)
-    _access.enabled = True
+    previous = getattr(_access, "hosts", ())
+    _access.hosts = hosts
     try:
         yield
     finally:
-        _access.enabled = previous
+        _access.hosts = previous
 
 
-def mexc_tls():
+def mexc_network():
+    return _network(_MEXC)
+
+
+def nonkyc_network():
+    return _network(_NONKYC)
+
+
+def client_tls():
     # Explicit context avoids exporting session keys via SSLKEYLOGFILE.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_default_certs()
@@ -37,7 +46,7 @@ def mexc_tls():
 def _resolve(host, result):
     # The system resolver has no socket timeout. Give it only a hostname,
     # never a request or credentials, and let the caller abandon a late answer.
-    with mexc_network():
+    with _network((host,)):
         _access.resolving = host
         try:
             addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
@@ -50,7 +59,15 @@ def _resolve(host, result):
 
 
 def mexc_socket(host: str, timeout: float, *, remaining=None):
-    if host not in _HOSTS or not getattr(_access, "enabled", False):
+    return _socket(_MEXC, host, timeout, remaining)
+
+
+def nonkyc_socket(host: str, timeout: float, *, remaining=None):
+    return _socket(_NONKYC, host, timeout, remaining)
+
+
+def _socket(hosts, host, timeout, remaining):
+    if host not in hosts or hosts != getattr(_access, "hosts", ()):
         raise PermissionError("Network access is disabled for this operation.")
     deadline = time.monotonic() + timeout
 
@@ -65,7 +82,7 @@ def mexc_socket(host: str, timeout: float, *, remaining=None):
     result = Queue()
     left()
     if not _resolvers.acquire(blocking=False):
-        raise TimeoutError("MEXC name resolution is still pending.")
+        raise TimeoutError("Exchange name resolution is still pending.")
     try:
         Thread(target=_resolve, args=(host, result), daemon=True).start()
     except RuntimeError:
@@ -92,13 +109,13 @@ def mexc_socket(host: str, timeout: float, *, remaining=None):
             sock.close()
         finally:
             _access.target = None
-    raise OSError("No reachable public MEXC address.")
+    raise OSError("No reachable public exchange address.")
 
 
 def _deny(event, args):
     if not event.startswith("socket.") or event == "socket.gethostname":
         return
-    if getattr(_access, "enabled", False):
+    if getattr(_access, "hosts", ()):
         if (
             event == "socket.__new__"
             and args[1] in (socket.AF_INET, socket.AF_INET6)
@@ -107,7 +124,7 @@ def _deny(event, args):
             return
         if (
             event == "socket.getaddrinfo"
-            and args[0] in _HOSTS
+            and args[0] in _access.hosts
             and args[1] == 443
             and args[0] == getattr(_access, "resolving", None)
         ):

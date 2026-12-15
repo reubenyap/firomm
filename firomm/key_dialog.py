@@ -46,8 +46,9 @@ class KeyDialog(QDialog):
         heading.setObjectName("title")
         layout.addWidget(heading)
         info = QLabel(
-            "Saving stays local. Only Read account can use a saved MEXC key after you unlock "
-            "it again. Use a dedicated read-only key. Paper orders never leave this device."
+            "Saving stays local. Only Read account can use a saved MEXC or NonKYC key after "
+            "you unlock it again. Use a separate read-only key for each exchange. "
+            "Paper orders never leave this device."
         )
         info.setWordWrap(True)
         layout.addWidget(info)

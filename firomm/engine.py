@@ -20,7 +20,7 @@ class Tape:
 
     def __init__(self, config, events=None):
         if config.live and events is None:
-            raise ValueError("Live paper requires a fresh MEXC opening snapshot.")
+            raise ValueError(f"Live paper requires a fresh {config.venue} opening snapshot.")
         source = sha256() if config.replay and events is None else None
         if events is None:
             events = (
@@ -104,10 +104,10 @@ class Engine:
         config.validate_source()
         self.config = config
         self.demo = events is None and not config.replay and not config.live
-        self.live_rules = venues.live_mexc_rules() if config.live else None
+        self.live_rules = venues.live_rules(config.venue) if config.live else None
         self.min_live_seq = 0
         if config.live and not self.live_rules:
-            raise ValueError("Live paper requires current MEXC symbol rules.")
+            raise ValueError(f"Live paper requires current {config.venue} symbol rules.")
         self.store = store
         self.session = session
         self.broker = Broker(latency or Latency(), self.log, live=config.live)
@@ -146,10 +146,10 @@ class Engine:
         if config.live:
             opening = self.tape.next
             if not isinstance(opening, Book) or not self._valid_live(opening.at, opening):
-                raise ValueError("Live paper requires a fresh MEXC opening snapshot.")
-            self.books["MEXC"] = self.tape.pop()
+                raise ValueError(f"Live paper requires a fresh {config.venue} opening snapshot.")
+            self.books[self.config.venue] = self.tape.pop()
             if self.tape.next or self.tape.error:
-                raise ValueError("Supply only the opening MEXC snapshot for live paper.")
+                raise ValueError(f"Supply only the opening {config.venue} snapshot for live paper.")
             self.now = opening.at
         else:
             self._read_opening(config)
@@ -318,7 +318,7 @@ class Engine:
         if self.config.scheduled:
             data["schedule_start"] = self.schedule_start
         if self.config.live:
-            shock = self.shocks["MEXC"]
+            shock = self.shocks[self.config.venue]
             data.update(
                 live_rules=self.live_rules,
                 min_live_seq=self.min_live_seq,
@@ -326,7 +326,11 @@ class Engine:
                 last_trade={},
                 last_ref=D(0),
                 reason="",
-                shocks={"MEXC": Shock(until=shock.until, reason="Cooldown" if shock.until else "")},
+                shocks={
+                    self.config.venue: Shock(
+                        until=shock.until, reason="Cooldown" if shock.until else ""
+                    )
+                },
                 orders={k: replace(o, ahead=D(0)) for k, o in orders.items()},
                 count=0,
                 digest="",
@@ -395,7 +399,10 @@ class Engine:
             self.config.live
             and "min_live_seq" not in state
             and not self.broker.consumed
-            and (self.ledgers["MEXC"].exit_used or (self.config.ordinary and self.broker.executions))
+            and (
+                self.ledgers[self.config.venue].exit_used
+                or (self.config.ordinary and self.broker.executions)
+            )
         ):
             self.min_live_seq = None
         locked = {k for l in self.ledgers.values() for k in l.reserves}
@@ -452,7 +459,7 @@ class Engine:
             else:
                 self.warm_until = max(self.now + 5000, self.warm_until)
         if self.config.live:
-            venues.use_mexc_rules(self.live_rules)
+            venues.use_live_rules({self.config.venue: self.live_rules})
             self._disconnect()
         else:
             self.broker.cancel(self.now)
@@ -477,9 +484,15 @@ class Engine:
 
     def _require_live_ready(self):
         if self.config.live:
-            check_book(self.books["MEXC"], self.now)
-            if self.reason or self.now < self.warm_until or venues.live_mexc_rules() != self.live_rules:
-                raise ValueError("Wait for current MEXC rules, fresh depth and a complete warm-up.")
+            check_book(self.books[self.config.venue], self.now)
+            if (
+                self.reason
+                or self.now < self.warm_until
+                or venues.live_rules(self.config.venue) != self.live_rules
+            ):
+                raise ValueError(
+                    f"Wait for current {self.config.venue} rules, fresh depth and a complete warm-up."
+                )
 
     def command(self, action, config=None):
         if action in ("pause", "stop", "emergency"):
@@ -858,7 +871,7 @@ class Engine:
     def _valid_live(self, now, event):
         if (
             not isinstance(event, (Book, LiveTrade))
-            or event.venue != "MEXC"
+            or event.venue != self.config.venue
             or type(event.at) is not int
             or event.at < 0
             or event.at != now
@@ -871,12 +884,12 @@ class Engine:
                     return False
                 # Even after a reconnect, refuse to rewind past demand or
                 # supply already consumed by a simulated taker.
-                used = self.broker.consumed.get("MEXC")
+                used = self.broker.consumed.get(self.config.venue)
                 if self.min_live_seq is None:
                     self.min_live_seq = event.seq + 1
                 if event.seq < self.min_live_seq or (used and event.seq < used["seq"]):
                     return False
-                previous = self.books.get("MEXC")
+                previous = self.books.get(self.config.venue)
                 if (
                     previous
                     and previous.healthy
@@ -898,7 +911,7 @@ class Engine:
                     or now - event.executed_at > MAX_FEED_AGE
                     # Never rewrite a fill or queue position already reported
                     # to the operator. Interrupt on a cross-frame time reversal.
-                    or event.executed_at < self.last_trade.get("MEXC", 0)
+                    or event.executed_at < self.last_trade.get(self.config.venue, 0)
                     or not positive(event.price)
                     or not positive(event.qty)
                 ):
@@ -915,9 +928,11 @@ class Engine:
         # snapshot, even if a pending arrival or cancel was due in the gap.
         self.broker.cancel(self.now)
         for order in self.broker.active:
-            self.broker._finish(order, self.ledgers["MEXC"], "canceled")
-        self.books["MEXC"] = Book("MEXC", (), (), self.now, healthy=False, reason="Disconnected")
-        self.shocks["MEXC"].healthy_since = None
+            self.broker._finish(order, self.ledgers[self.config.venue], "canceled")
+        self.books[self.config.venue] = Book(
+            self.config.venue, (), (), self.now, healthy=False, reason="Disconnected"
+        )
+        self.shocks[self.config.venue].healthy_since = None
         self.last_trade.clear()
         self.last_ref = D(0)
         if not self.config.scheduled:
@@ -932,7 +947,7 @@ class Engine:
             raise ValueError("Live UTC time must be monotonic integer milliseconds.")
         if self.control == "Stopped":
             return
-        if venues.live_mexc_rules() != self.live_rules or (
+        if venues.live_rules(self.config.venue) != self.live_rules or (
             event is not None and not self._valid_live(now, event)
         ):
             self.now = now
@@ -973,7 +988,7 @@ class Engine:
                 # Preserve the last executable mark for review. Outstanding cancels
                 # still run to completion before the replay clock can stop.
                 return
-            if self.config.live and not self.books["MEXC"].healthy:
+            if self.config.live and not self.books[self.config.venue].healthy:
                 # A closed session has no broker work and no usable depth.
                 # Do not replay warm-up timers across an hours-long gap.
                 self.now = until
@@ -1006,16 +1021,16 @@ class Engine:
             if material:
                 self._consume()
             if self.config.live:
-                book = self.books["MEXC"]
+                book = self.books[self.config.venue]
                 if book.healthy and self.now > book.valid_until:
                     self._disconnect()
                     self.warm_until = self.now + 5000
                 if event is not None and self.now == until:
                     if isinstance(event, Book):
-                        self.books["MEXC"] = event
+                        self.books[self.config.venue] = event
                         material = True
-                    elif self.books["MEXC"].healthy:
-                        self.last_trade["MEXC"] = event.executed_at
+                    elif self.books[self.config.venue].healthy:
+                        self.last_trade[self.config.venue] = event.executed_at
                         fills = len(self.broker.executions)
                         self.broker.trade(event, self.ledgers)
                         # A print without a fill changes only volatile queue

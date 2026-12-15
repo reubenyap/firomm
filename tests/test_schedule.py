@@ -11,7 +11,7 @@ from firomm.dashboard import preview, snapshot
 from firomm.engine import Engine
 from firomm.model import EPOCH, LiveTrade, preset
 from firomm.store import Store
-from firomm.venues import RULES, demo, use_mexc_rules
+from firomm.venues import RULES, demo, use_live_rules
 
 SELL = preset("Liquidation")
 BUY = preset("Buyback")
@@ -138,8 +138,8 @@ class ScheduleTests(unittest.TestCase):
                 self.assertLessEqual(e.schedule_done, spent + BUY.order_value)
 
     def test_live_paper_clock_starts_on_confirmation_and_uses_realistic_delay(self):
-        self.addCleanup(use_mexc_rules, None)
-        use_mexc_rules(RULES["MEXC"])
+        self.addCleanup(use_live_rules, {})
+        use_live_rules({"MEXC": RULES["MEXC"]})
         book = next(demo())
         e = Engine(replace(BUY, single=True, live=True, duration_min=D(1)), events=[book])
         e.now += 500
@@ -170,8 +170,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(e.account.latch)
 
     def test_shrinking_depth_withdraws_an_oversize_bid(self):
-        self.addCleanup(use_mexc_rules, None)
-        use_mexc_rules(RULES["MEXC"])
+        self.addCleanup(use_live_rules, {})
+        use_live_rules({"MEXC": RULES["MEXC"]})
         book = next(demo())
         c = replace(BUY, single=True, live=True, participation=D(".005"), duration_min=D(2))
         e = Engine(c, events=[book])

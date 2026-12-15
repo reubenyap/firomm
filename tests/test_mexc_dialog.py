@@ -4,6 +4,7 @@ import json
 import os
 import unittest
 from collections import deque
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -13,8 +14,10 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
-from firomm import mexc_http
+from firomm import mexc_http, nonkyc_http
 from firomm.mexc_dialog import AccountDialog
+from firomm.model import EPOCH
+from firomm.reads import AccountSnapshot
 from firomm.vault import Vault
 from tests.test_mexc_http import fixtures, sample
 
@@ -29,13 +32,13 @@ class AccountDialogTests(unittest.TestCase):
         vault.unlock(self.phrase, create=True)
         vault.save("MEXC", self.entry)
         vault.lock()
-        self.dialog = AccountDialog(None, self.profile)
+        self.dialog = AccountDialog(None, self.profile, "MEXC")
         self.addCleanup(self.dialog.close)
         self.dialog.show()
         self.enterContext(patch("socket.getaddrinfo", side_effect=AssertionError("No DNS")))
         self.enterContext(patch.object(mexc_http, "_recent", deque()))
         self.enterContext(patch.object(mexc_http, "_retry_at", 0))
-        self.enterContext(patch.object(mexc_http, "mexc_tls"))
+        self.enterContext(patch.object(mexc_http, "client_tls"))
         self.http = self.enterContext(patch.object(mexc_http, "_Connection")).return_value
         self.response = self.http.getresponse.return_value.__enter__.return_value
         self.response.status = 200
@@ -92,6 +95,59 @@ class AccountDialogTests(unittest.TestCase):
         self.wait(finished.is_set)
         self.assertEqual(self.http.request.call_count, 1)
         self.assertFalse(d.poller.isActive())
+
+    def test_nonkyc_requires_its_own_key_and_new_confirmation_for_each_read(self):
+        d = AccountDialog(None, self.profile, "NonKYC")
+        self.addCleanup(d.close)
+        d.show()
+        self.assertIn("NonKYC", d.windowTitle())
+        account = AccountSnapshot(
+            EPOCH,
+            (("FIRO", "11", "2", "1.25"), ("USDT", None, None, None)),
+            Decimal(".001"),
+            Decimal(".002"),
+            (),
+            (),
+        )
+        with (
+            patch.object(nonkyc_http, "read_account", return_value=account) as read,
+            patch.object(mexc_http, "read_account") as wrong_exchange,
+        ):
+            d.phrase.setText(self.phrase)
+            self.assertFalse(d.read.isEnabled())
+            d.fetch()
+            read.assert_not_called()
+            d.permission.click()
+            d.read.click()
+            self.assertIn("NonKYC key", d.status.text())
+            read.assert_not_called()
+            self.assertFalse(d.permission.isChecked() or d.read.isEnabled() or d.phrase.text())
+
+            entry = sample()
+            vault = Vault(self.profile)
+            vault.unlock(self.phrase)
+            vault.save("NonKYC", entry)
+            vault.lock()
+            d.phrase.setText(self.phrase)
+            d.permission.click()
+            d.read.click()
+            self.wait(d.permission.isEnabled)
+            read.assert_called_once_with(entry, d.cancelled)
+            self.assertFalse(d.permission.isChecked() or d.read.isEnabled() or d.phrase.text())
+            self.assertEqual(d.balances.horizontalHeaderItem(3).text(), "Pending")
+            self.assertEqual(d.balances.item(0, 3).text(), "1.25")
+            self.assertEqual(d.balances.item(1, 3).text(), "Unreported")
+            self.assertIn("0.20000%", d.status.text())
+            d.permission.click()
+            d.hide()
+            d.show()
+            self.assertFalse(d.permission.isChecked() or d.read.isEnabled())
+            self.assertEqual(d.balances.rowCount(), 0)
+            wrong_exchange.assert_not_called()
+
+    def test_no_account_lookup_in_compare_mode(self):
+        with self.assertRaises(ValueError):
+            AccountDialog(None, self.profile, "Compare")
 
     def test_hide_and_restore_starts_a_fresh_locked_session(self):
         d = self.dialog

@@ -1,4 +1,4 @@
-"""Only the explicit MEXC readers can use the network. Paper tests run offline."""
+"""Only the explicit exchange readers can use the network. Paper tests run offline."""
 
 import ast
 import subprocess
@@ -42,7 +42,7 @@ def disallowed_reference(node):
 class BoundaryTests(unittest.TestCase):
     def test_transport_denied(self):
         code = """
-from firomm.offline import enforce, mexc_network, mexc_socket
+from firomm.offline import enforce, mexc_network, mexc_socket, nonkyc_network, nonkyc_socket
 import socket
 enforce()
 for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
@@ -51,10 +51,17 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
     except PermissionError:
         continue
     raise AssertionError('socket operation escaped the policy')
-with mexc_network():
+for network, dial, host, other_dial, other_host in (
+    (mexc_network, mexc_socket, "api.mexc.com", nonkyc_socket, "api.nonkyc.io"),
+    (nonkyc_network, nonkyc_socket, "api.nonkyc.io", mexc_socket, "api.mexc.com"),
+):
+  with network():
     for attempt in (lambda: socket.getaddrinfo('localhost', 443),
-                    lambda: socket.getaddrinfo('api.mexc.com', 443),
-                    lambda: mexc_socket('unapproved.invalid', 2),
+                    lambda: socket.getaddrinfo(host, 443),
+                    lambda: dial('unapproved.invalid', 2),
+                    lambda: dial(other_host, 2),
+                    lambda: other_dial(other_host, 2),
+                    lambda: dial(host + '.example.com', 2),
                     lambda: socket.socket().connect(('127.0.0.1', 443))):
         try:
             attempt()
@@ -115,8 +122,11 @@ with mexc_network():
                 "venues.py": {"ctypes"},
                 "key_dialog.py": {"unicodedata"},
                 "offline.py": {"ipaddress", "socket", "ssl"},
-                "mexc_http.py": {"http.client", "hmac", "ssl", "urllib.parse"},
-                "mexc_feed.py": {"websockets.sync.client", "websockets.exceptions", "ssl"},
+                "mexc_http.py": {"http.client", "hmac", "urllib.parse"},
+                "reads.py": {"ssl", "http.client", "email.utils"},
+                "nonkyc_http.py": {"http.client", "hmac"},
+                "nonkyc_feed.py": {"websockets.sync.client", "websockets.exceptions"},
+                "mexc_feed.py": {"websockets.sync.client", "websockets.exceptions"},
                 "mexc_wire.py": {
                     "google.protobuf.descriptor_pb2",
                     "google.protobuf.descriptor_pool",
@@ -152,23 +162,28 @@ with mexc_network():
                         self.assertIn(path.name, ("key_dialog.py", "mexc_dialog.py"))
                     if "key_dialog" in modules:
                         self.assertIn(path.name, ("ui.py", "mexc_dialog.py"))
-                    if "mexc_http" in modules:
-                        self.assertIn(path.name, ("mexc_feed.py", "mexc_dialog.py"))
+                    for prefix in ("mexc", "nonkyc"):
+                        if f"{prefix}_http" in modules:
+                            self.assertIn(path.name, (f"{prefix}_feed.py", "mexc_dialog.py"))
+                        if f"{prefix}_feed" in modules:
+                            self.assertEqual(path.name, "worker.py")
+                        if {f"{prefix}_network", f"{prefix}_socket"} & modules:
+                            self.assertIn(path.name, (f"{prefix}_http.py", f"{prefix}_feed.py"))
                     if "read_account" in modules:
                         self.assertEqual(path.name, "mexc_dialog.py")
-                    if "mexc_feed" in modules:
-                        self.assertEqual(path.name, "worker.py")
                     if "mexc_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
-                    if "mexc_network" in modules or "mexc_socket" in modules:
-                        self.assertIn(path.name, ("mexc_http.py", "mexc_feed.py"))
                 if isinstance(node, ast.Import):
                     for item in node.names:
                         check_module(item.name, path)
                 if isinstance(node, ast.ImportFrom) and node.level == 0:
                     check_module(node.module, path)
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if path.name == "mexc_feed.py" and node.value == "wss://wbs-api.mexc.com/ws":
+                    if (path.name, node.value) in {
+                        ("mexc_feed.py", "wss://wbs-api.mexc.com/ws"),
+                        ("nonkyc_feed.py", "wss://ws.nonkyc.io"),
+                        ("nonkyc_http.py", "https://api.nonkyc.io"),
+                    }:
                         continue
                     self.assertFalse(
                         node.value.startswith(("https://", "http://", "ws://", "wss://")), path

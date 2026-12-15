@@ -14,12 +14,12 @@ from itertools import count
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
-from .model import EPOCH, VENUES, Book, Rules, Trade
+from .model import EPOCH, LIVE_VENUES, VENUES, Book, Rules, Trade
 
 CAPABILITIES = {
     "MEXC": "Opt-in live data and optional read-only account snapshot for eligible users. Malaysia excluded. Paper orders only.",
     "Biconomy": "Offline only. V3 requires approval. Regular users are excluded.",
-    "NonKYC": "Offline only. Public data advertised, storage and reuse permission unclear.",
+    "NonKYC": "Opt-in prices and read-only account access for eligible users. No live orders or recording.",
 }
 _FIXTURE = Path(__file__).with_name("fixtures") / "spot.v1.json"
 FIXTURES = json.loads(_FIXTURE.read_text(encoding="utf-8"))
@@ -77,30 +77,30 @@ _FIXTURE_RULES = {
     "Biconomy": biconomy_rules(FIXTURES["Biconomy"]["symbols"]),
     "NonKYC": nonkyc_rules(FIXTURES["NonKYC"]["market"]),
 }
-_MEXC_RULES = ContextVar("mexc_rules", default=None)
+_LIVE_RULES = ContextVar("live_rules", default=None)
 
 
-def use_mexc_rules(rules: Rules | None) -> None:
-    """Scope live symbol precision to the current worker, leaving fixtures intact."""
-    if rules is not None and (
-        not isinstance(rules, Rules)
-        or any(not isinstance(n, D) or not n.is_finite() or n < 0 for n in vars(rules).values())
-        or not rules.tick
-        or not rules.step
-    ):
-        raise ValueError("Invalid MEXC symbol rules.")
-    _MEXC_RULES.set(rules)
+def use_live_rules(by_venue: Mapping[str, Rules]) -> None:
+    """Replace this reader or worker's complete set of live symbol rules."""
+    for venue, rules in by_venue.items():
+        if (
+            venue not in LIVE_VENUES
+            or not isinstance(rules, Rules)
+            or any(not isinstance(n, D) or not n.is_finite() or n < 0 for n in vars(rules).values())
+            or not rules.tick
+            or not rules.step
+        ):
+            raise ValueError(f"Invalid {venue} symbol rules.")
+    _LIVE_RULES.set(dict(by_venue))
 
 
-def live_mexc_rules() -> Rules | None:
-    return _MEXC_RULES.get()
+def live_rules(venue: str) -> Rules | None:
+    return (_LIVE_RULES.get() or {}).get(venue)
 
 
 class _Rules(Mapping[str, Rules]):
     def __getitem__(self, venue):
-        if venue == "MEXC" and (current := live_mexc_rules()) is not None:
-            return current
-        return _FIXTURE_RULES[venue]
+        return live_rules(venue) or _FIXTURE_RULES[venue]
 
     def __iter__(self):
         return iter(_FIXTURE_RULES)

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from firomm.engine import Engine
 from firomm.model import EPOCH, Command, LiveTrade, Trade, preset
 from firomm.store import Store
-from firomm.venues import RULES, demo, live_mexc_rules, record, use_mexc_rules
+from firomm.venues import RULES, demo, live_rules, record, use_live_rules
 from firomm.worker import Worker
 from tests.test_exit_limits import alternating_books
 
@@ -62,7 +62,7 @@ class ReplaySetupTests(unittest.TestCase):
 
 class LiveWorkerTests(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(use_mexc_rules, None)
+        self.addCleanup(use_live_rules, {})
         self.time = 0
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         self.feed = self.enterContext(patch("firomm.mexc_feed.MarketFeed"))
@@ -233,7 +233,7 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertIsNone(self.w.preview_digest)
         self.w.handle(self.preview)
         frozen = self.w.live_preview[0]
-        self.assertIsNone(live_mexc_rules())
+        self.assertIsNone(live_rules("MEXC"))
         self.time = 450
         moved = replace(self.first, asks=((D(".5511"), D(500)),), seq=110, at=450)
         self.publish(moved)
@@ -246,7 +246,7 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertEqual(e.now, EPOCH + 500)
         self.assertTrue(e.broker.active)
         self.assertTrue(all(o.created == e.now for o in e.broker.active))
-        self.assertEqual(live_mexc_rules(), self.rules)
+        self.assertEqual(live_rules("MEXC"), self.rules)
         with self.assertRaisesRegex(ValueError, "disabled"):
             self.w.recording(str(self.profile / "prices.jsonl"))
         self.assertFalse((self.profile / "prices.jsonl").exists())
@@ -257,7 +257,7 @@ class LiveWorkerTests(unittest.TestCase):
         draft = preset("Observe")
         self.w.handle(Command("preview", draft))
         self.w.handle(Command("start", draft))
-        self.assertIsNone(live_mexc_rules())
+        self.assertIsNone(live_rules("MEXC"))
         self.assertFalse(self.w.engine.config.live)
 
     def test_no_start_after_preview_timeout_disconnect_or_rules_change(self):

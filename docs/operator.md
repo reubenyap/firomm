@@ -23,17 +23,28 @@ The default order cap is 5 USDT. Single-book operation and caution each halve it
 
 Pausing cancels the current order. Offline schedules use simulation time. Live schedules keep their original UTC deadline through a pause, disconnect or restart. A restart also preserves the next permitted order time. The desk cancels outstanding orders as the deadline approaches and never submits a final market order. Only trades executed strictly before cancellation and the deadline count. Check the remaining amount after reconciliation. Passive orders can go entirely unfilled. The simulator cannot measure the price change a real order would cause.
 
-## Live MEXC prices
+## Live prices
 
-The [MEXC agreement](https://www.mexc.com/terms) lists Malaysia among restricted jurisdictions. Stay offline in restricted locations or if unsure of permission to use the data. The confirmation is a self-attestation. Having a key does not establish eligibility.
+Check the [MEXC agreement](https://www.mexc.com/terms) or [NonKYC terms](https://nonkyc.io/legal/terms) first. The MEXC restriction on Malaysia also applies when choosing **Compare**, which connects to both venues. Only connect if eligible and authorized for the intended use on every selected exchange. Having a key does not establish eligibility. Leave the desk offline if unsure.
 
-1. Close initial setup or stop the current simulation. Choose **Connect MEXC** and confirm eligibility for this connection. The desk checks FIRO/USDT metadata, then subscribes to public depth and trades. No key is needed.
-2. Wait for a fresh bid and ask. The first depth update must connect to the initial snapshot before the desk enables preview or account reads. This can take longer on a quiet market. Choose **New simulation**, select a template and check virtual holdings, basis, limits and fees. One venue halves order budgets. Recording and cross-venue strategies are disabled. **Preview orders** fixes your settings for 30 seconds. **Start** uses the latest book, so proposed quotes can change. Go back and preview again if it expires.
-3. A gap or depth older than two seconds interrupts live paper execution. The reader retries temporary failures. Review the state and resume manually after fresh data and warm-up. A changed rule set requires a new simulation. **Disconnect MEXC** returns to offline sources. F12 stops the simulation and disconnects. Restarting never reconnects automatically.
+1. Close initial setup or stop the simulation. Choose **MEXC** or **NonKYC**, select **Connect**, and confirm eligibility. Public FIRO/USDT prices require no key. Each reader checks market rules before subscribing to depth and trades.
+2. Wait for fresh prices. MEXC needs a depth update that joins its snapshot. NonKYC waits for both initial subscriptions. Choose **New simulation**, select a strategy, then check virtual holdings, basis, price limits and simulated fees. The single-book budget cap halves the order limit. **Preview orders** fixes the settings for 30 seconds. **Start** uses the latest prices. Live recording and cross-venue execution are disabled.
+3. A gap or depth older than two seconds pauses live execution and cancels virtual orders. Temporary errors trigger retries. A recovered session requires the same venue, fresh prices, warm-up and a manual resume. Changed rules require a new simulation. **Disconnect** closes the feed. F12 stops the simulation and disconnects. Restarting never reconnects automatically.
 
-To inspect a real account, use **API keys** to save a dedicated MEXC key with exactly `SPOT_ACCOUNT_READ` and `SPOT_DEAL_READ` plus its matching secret. Do not grant trading, transfer or withdrawal permissions. With a healthy feed select **Read account**, enter the vault passphrase and choose **Read account once**. The app checks [key status and permissions](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/query-api-key-info) first. It sends the access key to MEXC over TLS. The secret signs requests locally.
+### Compare MEXC and NonKYC
 
-The separate window shows FIRO and USDT free and locked balances, FIRO/USDT fees, open orders and up to 50 fills. The reads happen in sequence and can reflect different moments. They have a 25-second total deadline. Hiding or closing the window, a timeout or a feed interruption clears the display. Reopening requires another unlock. A request already in flight may finish. These values never fund the simulator, change its fees or enter its exports. No desk control, including F12, cancels a real order.
+Select **Compare** and **Connect** to open Scanner without starting a simulation. It prices 2, 10 and 50 FIRO in both directions against the visible levels. **Above** means estimated surplus exceeds both 50 bp and 0.10 USDT after assuming 0.2% fees per side, 0.05 USDT for rebalancing and 0.02 USDT for risk. **Skip** explains a failed threshold, insufficient depth or an exchange minimum. Amounts are hypothetical. The scanner cannot verify balances, actual fees or transfer availability.
+
+The scanner clears its rows if either book expires or their estimated time difference, including data delay, exceeds 500 ms. A healthy venue stays visible under Overview and Ladder. Comparison has no access to account balances, order placement, recording or exports. Disconnect to return to the desk.
+
+### Read an account once
+
+With one healthy connection, open **API keys** and store a dedicated read-only key for that exchange with its paired secret. Disable trading, transfers and withdrawals.
+
+* **MEXC** requires exactly `SPOT_ACCOUNT_READ` and `SPOT_DEAL_READ`. The reader checks [key status and permissions](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/query-api-key-info) first.
+* **NonKYC** requires you to verify the key permissions on the exchange and confirm them in the dialog for each read. The [REST specification](https://api.nonkyc.io/openapi.json) provides no permission lookup. Only active standard FIRO/USDT orders are requested, up to 3,000. Trigger orders and pool trades are excluded. An absent balance appears as **Unreported**. For FIRO/USDT, the reader assumes the ordinary fill fee is in USDT as in the exchange example for a USDT market. An alternate fee asset is labeled **Alternate** because the API supplies an identifier.
+
+Choose **Read account**, enter the vault passphrase and select **Read account once**. The access key goes to the selected exchange over TLS. The secret signs requests locally. The separate window shows FIRO and USDT balances, fees, open orders and up to 50 recent fills. Sequential reads may reflect different moments and have a 25-second total deadline. Hiding or closing the window, a timeout or a feed interruption clears the display. A request in flight may finish. Reopening requires another unlock. These values never fund the simulator, change its fees or enter its exports. No desk control, including F12, cancels a real order.
 
 ## Reading the desk
 
@@ -62,7 +73,7 @@ A 10 FIRO buy at 0.55 with 0.2% USDT fees costs 5.5110. Earning at least 0.5% ne
 
 The paper desk works with an empty vault. If you want local storage, open **API keys** at the bottom of the desk. Create a unique passphrase of 15 to 1,024 characters and repeat it. New vaults normalize Unicode to NFC before checking length and reject a single character repeated throughout. Use a long, randomly generated passphrase and keep it separately. **There is no passphrase recovery.** Older vaults still require the original exact passphrase. Older apps cannot open a new version 2 vault.
 
-Choose an exchange, enter its API key and optional paired secret, then choose **Save encrypted**. The first save creates `keys.firovault` in this profile and locks it. Saving never contacts an exchange. A separate unlock under **Read account** authorizes a MEXC lookup only. The journal, SQLite backups, market recordings and CSV exports exclude them.
+Choose an exchange, enter its API key and optional paired secret, then choose **Save encrypted**. The first save creates `keys.firovault` in this profile and locks it. Saving never contacts an exchange. A separate unlock under **Read account** authorizes one lookup for the connected venue. The journal, SQLite backups, market recordings and CSV exports exclude credentials.
 
 To inspect an entry, unlock the vault and select its exchange. Hold **Hold to reveal** to view the fields privately. Check the confirmation box before replacing or deleting an existing entry. Switching exchanges discards unsaved edits. The 60-second lock timer restarts when you edit a field or load another exchange. Viewing a key leaves the timer running. Saving, deleting, hiding the window or choosing **Lock** clears the fields and locks the vault immediately. Deleting the last entry removes the local file. Deleting a local copy does not revoke a key at the exchange or remove older backups.
 

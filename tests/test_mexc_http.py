@@ -16,7 +16,8 @@ from urllib.parse import parse_qs
 from firomm import mexc_http as api
 from firomm.mexc_http import _Connection
 from firomm.model import EPOCH
-from firomm.offline import mexc_network, mexc_socket, mexc_tls
+from firomm.offline import client_tls, mexc_network, mexc_socket
+from firomm.reads import _LIMIT
 from firomm.vault import Entry
 
 
@@ -75,7 +76,7 @@ class TransportTests(unittest.TestCase):
         self.entry = sample()
         self.enterContext(patch.object(api, "_recent", deque()))
         self.enterContext(patch.object(api, "_retry_at", 0))
-        self.enterContext(patch.object(api, "mexc_tls"))
+        self.enterContext(patch.object(api, "client_tls"))
         self.client = self.enterContext(patch.object(api, "_Connection")).return_value
         self.response = self.client.getresponse.return_value.__enter__.return_value
         self.response.status = 200
@@ -96,7 +97,7 @@ class TransportTests(unittest.TestCase):
             def readinto(self, buffer):
                 return api._ReadSocket.recv_into(sock, buffer)
 
-        api.mexc_tls.return_value.wrap_socket.return_value = sock
+        api.client_tls.return_value.wrap_socket.return_value = sock
         sock.makefile.side_effect = lambda *_: BufferedReader(Stream())
         sock.sendall.side_effect = lambda data: api._ReadSocket.sendall(sock, data)
         send = self.enterContext(patch.object(ssl.SSLSocket, "sendall"))
@@ -270,7 +271,7 @@ class TransportTests(unittest.TestCase):
             return sock
 
         read.side_effect = time_response
-        api.mexc_tls.return_value.wrap_socket.side_effect = handshake
+        api.client_tls.return_value.wrap_socket.side_effect = handshake
         with self.assertRaisesRegex(api.MexcError, "canceled"):
             api.read_account(self.entry, cancelled)
         self.assertEqual(send.call_count, 1)
@@ -336,7 +337,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.client.request.call_count, 2)
 
     def test_invalid_payloads_and_errors_are_redacted(self):
-        for fault in (OSError(self.entry.secret), b'{"code":0,"code":1}', b"x" * (api._LIMIT + 1)):
+        for fault in (OSError(self.entry.secret), b'{"code":0,"code":1}', b"x" * (_LIMIT + 1)):
             self.response.read.side_effect = [fault]
             with self.assertRaises(api.MexcError) as raised:
                 api.public_get("time")
@@ -344,8 +345,8 @@ class TransportTests(unittest.TestCase):
             self.assertFalse(self.entry.key in str(raised.exception))
 
     def test_only_dns_bound_public_hosts_use_tls(self):
-        self.assertTrue(mexc_tls().check_hostname)
-        self.assertEqual(mexc_tls().verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(client_tls().check_hostname)
+        self.assertEqual(client_tls().verify_mode, ssl.CERT_REQUIRED)
         with patch("socket.getaddrinfo") as resolve, patch("socket.socket") as create:
             with self.assertRaises(PermissionError):
                 mexc_socket("api.mexc.com", 5)

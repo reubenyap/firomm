@@ -54,7 +54,7 @@ class PublicFeedTests(unittest.TestCase):
             patch.object(feed, "public_get", side_effect=self.data.__getitem__)
         )
         self.sock = self.enterContext(patch.object(feed.offline, "mexc_socket"))
-        self.tls = self.enterContext(patch.object(feed.offline, "mexc_tls"))
+        self.tls = self.enterContext(patch.object(feed.offline, "client_tls"))
         self.connect = self.enterContext(patch.object(feed, "connect"))
         self.ws = self.connect.return_value
         self.ws.close_code = None
@@ -133,7 +133,7 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual((next_book.seq, next_book.at), (12, 1030))
         self.assertEqual(next_book.expires_at, 3000)
         self.ws.close.assert_called_once()
-        self.assertIsNone(venues.live_mexc_rules())
+        self.assertIsNone(venues.live_rules("MEXC"))
 
     def test_clock_uncertainty_is_charged_to_trade_age(self):
         def read(name):
@@ -405,6 +405,33 @@ class PublicFeedTests(unittest.TestCase):
         connection.assert_not_called()
         self.assertEqual(self.connect.call_count, 1)
         self.assertIn("rate limit", self.events[-1])
+
+    def test_long_backoff_does_not_overflow_platform_wait(self):
+        self.connect.side_effect = InvalidStatus(
+            Response(429, "Wait", Headers({"Retry-After": "999999999"}))
+        )
+        with patch.object(feed, "defer_reads") as defer:
+            self.market.run()
+            defer.assert_called_once_with(999999999)
+        self.market.cancelled.wait.assert_called_once_with(3600)
+
+    def test_long_service_retry_waits_for_the_full_delay(self):
+        self.connect.side_effect = InvalidStatus(
+            Response(503, "Wait", Headers({"Retry-After": "7201"}))
+        )
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 3:
+                self.market.stop()
+
+        self.market.cancelled.wait.side_effect = wait
+        with patch.object(feed, "defer_reads") as defer:
+            self.market.run()
+            defer.assert_called_once_with(7201)
+        self.assertEqual(waits, [3600, 3600, 1])
+        self.connect.assert_called_once()
 
     def test_subscription_throttle_is_shared_with_other_readers(self):
         self.enterContext(patch.object(mexc_http, "_retry_at", 0))

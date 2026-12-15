@@ -1,18 +1,15 @@
 """Fixed MEXC Spot V3 reads. No generic URL, caller-supplied query or order endpoint."""
 
 import hmac
-import json
 import re
-import ssl
 import time
 from collections import deque
-from dataclasses import dataclass
-from decimal import Decimal as D
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPSConnection
 from threading import Lock
 from urllib.parse import urlencode
 
-from .offline import mexc_network, mexc_socket, mexc_tls
+from .offline import client_tls, mexc_network, mexc_socket
+from .reads import AccountSnapshot, ReadError, _amount, _ReadSocket, _when, read_json
 
 _HOST = "api.mexc.com"
 _PAIR = "FIROUSDT"
@@ -30,19 +27,13 @@ _PRIVATE = {
     "openOrders": ({"symbol": _PAIR}, 3),
     "myTrades": ({"symbol": _PAIR, "limit": _MAX_FILLS}, 10),
 }
-_LIMIT = 2 * 1024 * 1024
 _lock = Lock()
 _recent = deque()
 _retry_at = 0.0
 
 
-class MexcError(ValueError):
-    """Only static error descriptions and HTTP status codes may reach the UI."""
-
-    def __init__(self, message, *, status=0, retry_after=0):
-        super().__init__(message)
-        self.status = status
-        self.retry_after = retry_after
+class MexcError(ReadError):
+    venue = "MEXC"
 
 
 def defer_reads(seconds):
@@ -67,23 +58,6 @@ def _budget(weight):
         _recent.append((now, weight))
 
 
-class _ReadSocket(ssl.SSLSocket):
-    """HTTPResponse reads headers, chunks and bodies through SocketIO.recv_into."""
-
-    def recv_into(self, buffer, *args):
-        while True:
-            self.settimeout(min(0.2, self.remaining()))
-            try:
-                return super().recv_into(buffer, *args)
-            except TimeoutError:
-                # Recheck cancellation even when the peer has gone silent.
-                continue
-
-    def sendall(self, data, *args):
-        self.settimeout(self.remaining())
-        return super().sendall(data, *args)
-
-
 class _Connection(HTTPSConnection):
     def connect(self):
         with mexc_socket(_HOST, timeout=self.timeout, remaining=self.remaining) as raw:
@@ -93,28 +67,15 @@ class _Connection(HTTPSConnection):
             self.sock.remaining = self.remaining
 
 
-def _unique(pairs):
-    row = dict(pairs)
-    if len(row) != len(pairs):
-        raise ValueError
-    return row
+def _open(remaining):
+    context = client_tls()
+    return _Connection(_HOST, timeout=remaining(), context=context)
 
 
 def _get(name, *, entry=None, timestamp=None, account_time=None):
     routes = _PUBLIC if entry is None else _PRIVATE
-    if name not in routes:
+    if type(name) is not str or name not in routes:
         raise MexcError("Unsupported MEXC read.")
-    started = time.monotonic()
-
-    def remaining():
-        seconds = 5 - (time.monotonic() - started)
-        if account_time:
-            seconds = min(seconds, account_time())
-        if not 0 < seconds <= 5:
-            raise MexcError("MEXC read timed out.")
-        return seconds
-
-    remaining()
     params, weight = routes[name]
     _budget(weight)
     headers = {"Accept": "application/json", "Connection": "close"}
@@ -128,65 +89,13 @@ def _get(name, *, entry=None, timestamp=None, account_time=None):
         query += "&signature=" + signature
         headers["X-MEXC-APIKEY"] = entry.key
     path = f"/api/v3/{name}" + ("?" + query if query else "")
-    try:
-        context = mexc_tls()
-        connection = _Connection(_HOST, timeout=remaining(), context=context)
-        connection.remaining = remaining
-        try:
-            # Never follow redirects or include the body/URL in diagnostics.
-            remaining()
-            connection.request("GET", path, headers=headers)
-            remaining()
-            with connection.getresponse() as response:
-                remaining()
-                status = response.status
-                if status in (418, 429):
-                    delay = response.getheader("Retry-After", "")
-                    seconds = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else 60
-                    defer_reads(seconds)
-                    raise MexcError("MEXC rate limit.", status=status, retry_after=seconds)
-                if status != 200:
-                    raise MexcError(f"MEXC read refused (HTTP {status}).", status=status)
-                data = response.read(_LIMIT + 1)
-                remaining()
-                if len(data) > _LIMIT or response.length:
-                    raise ValueError
-                return json.loads(data.decode("utf8"), parse_float=D, object_pairs_hook=_unique)
-        finally:
-            connection.close()
-    except MexcError:
-        raise
-    except (OSError, HTTPException, ValueError, ArithmeticError, RecursionError):
-        raise MexcError("MEXC read failed. Check the connection and response format.") from None
+    return read_json(
+        _open, path, headers, error=MexcError, defer_reads=defer_reads, account_time=account_time
+    )
 
 
 def public_get(name):
     return _get(name)
-
-
-@dataclass(frozen=True, repr=False)
-class AccountSnapshot:
-    at: int
-    balances: tuple
-    maker: D
-    taker: D
-    orders: tuple
-    fills: tuple
-
-
-def _amount(value):
-    if type(value) not in (str, D, int):
-        raise ValueError
-    number = D(value)
-    if not number.is_finite() or not 0 <= number <= 10**20 or number.as_tuple().exponent < -30:
-        raise ValueError
-    return number
-
-
-def _when(value):
-    if type(value) is not int or not 0 < value < 32503680000000:
-        raise ValueError
-    return value
 
 
 def _parse(account, fee, orders, trades, at):

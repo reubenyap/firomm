@@ -10,17 +10,24 @@ from threading import Event, Thread
 
 from .dashboard import export, preview, snapshot
 from .engine import Engine
-from .model import MAX_FEED_AGE, Book, Command, Config, LiveTrade, Rules, Trade, View
+from .model import LIVE_VENUES, MAX_FEED_AGE, Book, Command, Config, LiveTrade, Rules, Trade, View
 from .risk import check_book
 from .store import Store
-from .venues import local_path, use_mexc_rules, write_event
+from .venues import local_path, use_live_rules, write_event
 
 
 class Market:
     """One connection generation. Only the desk worker consumes its event queue."""
 
-    def __init__(self, now, wall, generation):
-        from .mexc_feed import MarketFeed
+    def __init__(self, venue, now, wall, generation):
+        if venue == "MEXC":
+            from .mexc_feed import MarketFeed
+        elif venue == "NonKYC":
+            from .nonkyc_feed import MarketFeed
+        else:
+            raise ValueError("Unsupported public market.")
+
+        self.venue = venue
 
         self.offset = int(wall * 1000) - int(now * 1000)
         self.queue = Queue(maxsize=128)
@@ -73,6 +80,10 @@ class Market:
                 continue
             if not self.rules or not isinstance(event, (Book, Trade)):
                 continue
+            if event.venue != self.venue:
+                self.invalidate(engine, now, "Unexpected venue. Waiting for fresh depth.")
+                self.rules = None
+                continue
             if active and self.rules != engine.live_rules:
                 continue
             at = event.at + self.offset
@@ -91,16 +102,23 @@ class Market:
                     or type(event.uncertainty_ms) is not int
                     or not 0 <= event.uncertainty_ms <= at - executed
                 ):
-                    self.invalidate(engine, now, "Invalid MEXC trade time. Waiting for fresh depth.")
+                    self.invalidate(
+                        engine, now, f"Invalid {self.venue} trade time. Waiting for fresh depth."
+                    )
                     continue
                 expires = executed + MAX_FEED_AGE
                 event = replace(event, executed_at=executed)
             if not at <= now <= expires or (active and engine.now > expires):
-                self.invalidate(engine, now, "Delayed MEXC data. Waiting for a fresh book.")
+                self.invalidate(engine, now, f"Delayed {self.venue} data. Waiting for a fresh book.")
                 continue
             if self.book and (at if isinstance(event, Book) else now) > self.book.valid_until:
-                self.invalidate(engine, at, "MEXC depth stale. Waiting for a fresh book.")
+                self.invalidate(engine, at, f"{self.venue} depth stale. Waiting for a fresh book.")
             if isinstance(event, Book):
+                try:
+                    check_book(event, now)
+                except ValueError:
+                    self.invalidate(engine, now, "Invalid depth. Waiting for a fresh book.")
+                    continue
                 self.book = event
                 self.status = "Live prices   /   Virtual funds"
             if active and self.book:
@@ -108,12 +126,12 @@ class Market:
                     continue
                 stamp = max(at, engine.now)
                 engine.live_tick(stamp, replace(event, at=stamp))
-                if engine.control != "Stopped" and not engine.books["MEXC"].healthy:
+                if engine.control != "Stopped" and not engine.books[self.venue].healthy:
                     self.book = None
                     self.generation += 1
-                    self.status = "Book invalid. Waiting for a new MEXC snapshot."
+                    self.status = f"Book invalid. Waiting for a new {self.venue} snapshot."
         if self.book and now > self.book.valid_until:
-            self.invalidate(engine, now, "MEXC depth stale. Waiting for a fresh book.")
+            self.invalidate(engine, now, f"{self.venue} depth stale. Waiting for a fresh book.")
         if active and now > engine.now and (self.book or engine.config.scheduled):
             engine.live_tick(now)
 
@@ -133,11 +151,14 @@ class Worker(Thread):
         self.text = ""
         self.message = ""
         self.engine = None
-        self.market = None
+        self.market = self.comparison = None
         self.live_generation = 0
         self.live_preview = None
 
     def disconnect(self):
+        if self.comparison:
+            self.comparison.feed.stop()
+            self.comparison = None
         if self.market:
             self.market.feed.stop()
             self.market.invalidate(self.engine, self.engine.now, "Disconnected")
@@ -146,10 +167,40 @@ class Worker(Thread):
         self.preview_digest = self.live_preview = None
         self.text = ""
 
+    def market_view(self):
+        primary = self.market
+        if not primary:
+            return {"live_generation": self.live_generation}
+        markets = (primary, self.comparison) if self.comparison else (primary,)
+        now = int(self.clock() * 1000) + primary.offset
+        books = {
+            m.venue: m.book
+            for m in markets
+            if m.book and not m.overflow.is_set() and m.book.at <= now <= m.book.valid_until
+        }
+        if not self.comparison:
+            return {
+                "live_venue": primary.venue,
+                "live_status": primary.status
+                if not primary.book or books
+                else "Waiting for fresh depth.",
+                "live_ready": bool(books),
+                "live_book": books.get(primary.venue),
+                "live_generation": primary.generation,
+            }
+        return {
+            "live_venue": "Compare",
+            "live_status": "   /   ".join(
+                f"{m.venue} live" if m.venue in books else f"{m.venue} {m.status}" for m in markets
+            ),
+            "live_generation": primary.generation,
+            "comparison": (books, {m.venue: m.rules for m in markets}, now),
+        }
+
     def live_book(self):
         market = self.market
-        if not market or not market.book or market.overflow.is_set():
-            raise ValueError("Connect and wait for current MEXC depth.")
+        if self.comparison or not market or not market.book or market.overflow.is_set():
+            raise ValueError("Connect and wait for current single-venue depth.")
         now = int(self.clock() * 1000) + market.offset
         check_book(market.book, now)
         if (
@@ -157,7 +208,7 @@ class Worker(Thread):
             and self.engine.control != "Stopped"
             and self.engine.live_rules != market.rules
         ):
-            raise ValueError("MEXC rules changed. Stop and create a new simulation.")
+            raise ValueError(f"{market.venue} rules changed. Stop and create a new simulation.")
         return market.book
 
     def send(self, command: Command):
@@ -185,7 +236,7 @@ class Worker(Thread):
     def recording(self, path):
         e = self.engine
         if path and (self.market or e.config.live):
-            raise ValueError("Recording MEXC market data is disabled.")
+            raise ValueError("Recording live market data is disabled.")
         if e.tape.file:
             recording = e.tape.file
             e.tape.file = None
@@ -222,8 +273,23 @@ class Worker(Thread):
         if cmd.action == "connect":
             if self.market or (not e.config.live and e.status not in ("Ready", "Stopped")):
                 raise ValueError("Stop the current simulation before connecting.")
+            venue = cmd.path or "MEXC"
+            if venue not in (*LIVE_VENUES, "Compare"):
+                raise ValueError("Unknown live data source.")
+            if e.config.live and e.control != "Stopped" and venue != e.config.venue:
+                raise ValueError(f"Reconnect to {e.config.venue} or stop the current simulation.")
             self.disconnect()
-            self.market = Market(self.clock(), self.wall(), self.live_generation)
+            # Both comparison books use exactly the same monotonic-to-UTC offset.
+            now, wall = self.clock(), self.wall()
+            if venue == "Compare":
+                self.market = Market("MEXC", now, wall, self.live_generation)
+                try:
+                    self.comparison = Market("NonKYC", now, wall, self.live_generation)
+                except Exception:
+                    self.disconnect()
+                    raise
+            else:
+                self.market = Market(venue, now, wall, self.live_generation)
         elif cmd.action == "disconnect":
             self.disconnect()
         elif cmd.action == "preview":
@@ -233,15 +299,19 @@ class Worker(Thread):
             try:
                 if e.status not in ("Ready", "Stopped") or e.account.latch:
                     raise ValueError("Stop, resolve orders and review any loss stop first.")
-                if cmd.config.live != bool(self.market):
+                if (
+                    cmd.config.live != bool(self.market)
+                    or self.comparison
+                    or (self.market and cmd.config.venue != self.market.venue)
+                ):
                     raise ValueError("Select the current data source and preview again.")
                 if cmd.config.live:
                     book = self.live_book()
-                    use_mexc_rules(self.market.rules)
+                    use_live_rules({self.market.venue: self.market.rules})
                     candidate = Engine(cmd.config, events=[book], session=e.session + 1)
                     self.live_preview = (candidate.config, self.clock() + 30, self.market.generation)
                 else:
-                    use_mexc_rules(None)
+                    use_live_rules({})
                     candidate = Engine(cmd.config, session=e.session + 1)
                 with closing(candidate.tape):
                     self.text = preview(candidate)
@@ -250,7 +320,7 @@ class Worker(Thread):
                 self.text = str(exc)
                 self.live_preview = None
             finally:
-                use_mexc_rules(e.live_rules)
+                use_live_rules({e.config.venue: e.live_rules} if e.live_rules else {})
         elif cmd.action == "start":
             if (
                 self.preview_digest is None
@@ -259,6 +329,8 @@ class Worker(Thread):
                 or e.status not in ("Ready", "Stopped")
                 or e.account.latch
                 or cmd.config.live != bool(self.market)
+                or self.comparison
+                or (self.market and cmd.config.venue != self.market.venue)
             ):
                 raise ValueError("Preview the current settings before starting.")
             self.recording("")
@@ -268,14 +340,14 @@ class Worker(Thread):
                     book = self.live_book()
                     config, deadline, generation = self.live_preview
                     if self.clock() >= deadline or generation != self.market.generation:
-                        raise ValueError("MEXC preview expired. Preview the latest book.")
-                    use_mexc_rules(self.market.rules)
+                        raise ValueError("Live preview expired. Preview the latest book.")
+                    use_live_rules({self.market.venue: self.market.rules})
                     candidate = Engine(config, self.store, events=[book], session=e.session + 1)
                     # Paper orders cannot arrive before the operator presses Start.
                     candidate.now = int(self.clock() * 1000) + self.market.offset
                     check_book(book, candidate.now)
                 else:
-                    use_mexc_rules(None)
+                    use_live_rules({})
                     candidate = Engine(cmd.config, self.store, session=e.session + 1)
                     if (
                         preview(candidate) != self.text
@@ -286,7 +358,7 @@ class Worker(Thread):
             except Exception:
                 if candidate:
                     candidate.tape.close()
-                use_mexc_rules(e.live_rules)
+                use_live_rules({e.config.venue: e.live_rules} if e.live_rules else {})
                 raise
             self.engine = candidate
             self.preview_digest = self.request = self.live_preview = None
@@ -320,6 +392,8 @@ class Worker(Thread):
                 try:
                     self.loop()
                 finally:
+                    if self.comparison:
+                        self.comparison.feed.stop()
                     if self.market:
                         self.market.feed.stop()
                     self.engine.tape.close()
@@ -363,10 +437,7 @@ class Worker(Thread):
                         request_id=self.request_id,
                         preview_config=self.request,
                         message=self.message,
-                        live_status=self.market.status if self.market else "",
-                        live_ready=bool(self.market and self.market.book),
-                        live_book=self.market.book if self.market else None,
-                        live_generation=self.market.generation if self.market else self.live_generation,
+                        **self.market_view(),
                     )
                 )
                 dirty = False
@@ -390,7 +461,7 @@ class Worker(Thread):
                     last, then = now, wall
                     if self.market:
                         self.disconnect()
-                        self.message = "Clock changed. Reconnect to MEXC manually."
+                        self.message = "Clock changed. Reconnect manually."
                         dirty = True
             if cmd and cmd.action == "close":
                 if e.control != "Ready":
@@ -400,11 +471,13 @@ class Worker(Thread):
                 return
             if self.market and (not cmd or cmd.action not in ("stop", "emergency", "disconnect")):
                 self.market.update(e, self.clock)
+                if self.comparison:
+                    self.comparison.update(e, self.clock)
                 if self.live_preview:
                     _, deadline, generation = self.live_preview
                     if now >= deadline or generation != self.market.generation or not self.market.book:
                         self.live_preview = self.preview_digest = None
-                        self.text = "MEXC preview expired. Go back and preview fresh prices."
+                        self.text = "Live preview expired. Go back and preview fresh prices."
                         dirty = True
                 dirty |= now - last >= 0.20
             if cmd and cmd.action == "heartbeat":

@@ -12,7 +12,7 @@ from unittest.mock import patch
 from firomm.engine import Engine
 from firomm.model import EPOCH, LiveTrade, Trade, preset
 from firomm.store import Store, dumps
-from firomm.venues import FIXTURES, RULES, Mexc, demo, use_mexc_rules
+from firomm.venues import FIXTURES, RULES, Mexc, demo, use_live_rules
 
 CFG = replace(preset("Protected range"), live=True, single=True)
 BOOK = next(demo())
@@ -26,8 +26,8 @@ def sell(at):
 
 class LiveEngine(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(use_mexc_rules, None)
-        use_mexc_rules(LIVE_RULES)
+        self.addCleanup(use_live_rules, {})
+        use_live_rules({"MEXC": LIVE_RULES})
 
     def start(self, book=BOOK, config=CFG, store=None):
         e = Engine(config, store, events=[book])
@@ -54,11 +54,11 @@ class LiveEngine(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Engine(CFG, events=events)
         with self.assertRaises(ValueError):
-            use_mexc_rules(replace(LIVE_RULES, tick=D(0)))
+            use_live_rules({"MEXC": replace(LIVE_RULES, tick=D(0))})
         with ThreadPoolExecutor(1) as pool:
             self.assertEqual(pool.submit(lambda: RULES["MEXC"].step).result(), D(".01"))
         self.assertEqual(RULES["MEXC"], LIVE_RULES)
-        use_mexc_rules(None)
+        use_live_rules({})
         with self.assertRaisesRegex(ValueError, "symbol rules"):
             self.start()
         with self.assertRaises(ValueError):
@@ -241,7 +241,7 @@ class LiveEngine(unittest.TestCase):
             e.live_tick(EPOCH - 1)
         self.assertEqual(e.status, "Paused")
         e = self.start()
-        use_mexc_rules(None)
+        use_live_rules({})
         e.live_tick(EPOCH + 10)
         self.assertEqual(e.status, "Paused")
 
@@ -274,7 +274,7 @@ class LiveEngine(unittest.TestCase):
             self.assertNotIn("input", dict(journal))
             for marker in ("987654321", "76543.21", "0.5796", "456.78"):
                 self.assertNotIn(marker, dumps([state, journal]))
-            use_mexc_rules(None)
+            use_live_rules({})
             with patch("firomm.venues.demo", side_effect=AssertionError):
                 recovered = Engine.recover(store, state)
             self.assertEqual(recovered.status, "Paused")

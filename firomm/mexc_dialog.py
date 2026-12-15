@@ -7,6 +7,7 @@ from threading import Event, Thread
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -18,15 +19,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from . import mexc_http, nonkyc_http
 from .key_dialog import _field
-from .mexc_http import MexcError, read_account
 from .vault import Vault, VaultError
 
+_READERS = {"MEXC": mexc_http, "NonKYC": nonkyc_http}
 
-def _fetch(entry, cancelled, result):
+
+def _fetch(entry, cancelled, result, *, venue):
     try:
-        response = read_account(entry, cancelled)
-    except MexcError as exc:
+        response = _READERS[venue].read_account(entry, cancelled)
+    except (mexc_http.MexcError, nonkyc_http.NonKycError) as exc:
         response = str(exc)
     except Exception:  # noqa: BLE001 - never surface third-party request details
         # Never print a traceback with HTTP request data from a reader thread.
@@ -40,23 +43,32 @@ def _utc(at):
 
 
 class AccountDialog(QDialog):
-    def __init__(self, parent, profile):
+    def __init__(self, parent, profile, venue):
         super().__init__(parent)
+        if venue not in _READERS:
+            raise ValueError("Choose a supported venue for read-only access.")
         self.profile = profile
-        self.setWindowTitle("MEXC   /   Read-only account")
+        self.venue = venue
+        self.setWindowTitle(f"{venue}   /   Read-only account")
         self.resize(750, 460)
         self.cancelled = Event()
         self.result = Queue()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
-        title = QLabel("Real account   /   Read only")
+        title = QLabel(f"{venue}   /   Real account   /   Read only")
         title.setObjectName("title")
         layout.addWidget(title)
+        permissions = (
+            "Use only SPOT_ACCOUNT_READ and SPOT_DEAL_READ."
+            if venue == "MEXC"
+            else "This app cannot verify NonKYC key permissions. Check them on the exchange first. "
+            "Open orders include standard spot orders only."
+        )
         info = QLabel(
-            "Unlock the saved MEXC entry for one signed lookup. Your API key goes to MEXC, "
-            "and the secret signs requests locally. Use only SPOT_ACCOUNT_READ and "
-            "SPOT_DEAL_READ. Real funds stay separate from paper balances."
+            f"Unlock the saved {venue} entry for one signed lookup. Your API key goes to {venue} "
+            f"and the secret signs requests locally. {permissions} "
+            "Real funds stay separate from paper balances."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -67,6 +79,14 @@ class AccountDialog(QDialog):
         self.read = QPushButton("Read account once")
         self.read.setObjectName("primary")
         self.read.clicked.connect(self.fetch)
+        self.permission = None
+        if venue == "NonKYC":
+            self.permission = QCheckBox(
+                "I verified this dedicated key is read-only, with trading and withdrawals disabled."
+            )
+            self.permission.toggled.connect(self.read.setEnabled)
+            self.read.setEnabled(False)
+            layout.addWidget(self.permission)
         controls.addWidget(self.read)
         layout.addLayout(controls)
         self.status = QLabel()
@@ -76,7 +96,10 @@ class AccountDialog(QDialog):
         layout.addWidget(self.status)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
-        self.balances = self.table("Balances", ["Asset", "Free", "Locked"])
+        balances = (
+            ["Asset", "Free", "Locked"] if venue == "MEXC" else ["Asset", "Free", "Held", "Pending"]
+        )
+        self.balances = self.table("Balances", balances)
         self.orders = self.table("Open orders", ["UTC", "Side", "Price", "FIRO", "Filled"])
         self.fills = self.table("Recent fills", ["UTC", "Side", "Price", "FIRO", "Fee", "Asset"])
         bottom = QHBoxLayout()
@@ -104,20 +127,32 @@ class AccountDialog(QDialog):
 
     def clear(self):
         self.phrase.setText("")
+        if self.permission:
+            self.permission.setChecked(False)
         for table in (self.balances, self.orders, self.fills):
             table.setRowCount(0)
+
+    def set_busy(self, busy):
+        self.phrase.setEnabled(not busy)
+        if self.permission:
+            self.permission.setEnabled(not busy)
+        self.read.setEnabled(not busy and (not self.permission or self.permission.isChecked()))
 
     def fetch(self):
         if self.cancelled.is_set() or self.poller.isActive():
             return
+        if self.permission and not self.permission.isChecked():
+            return
         vault = Vault(self.profile)
         try:
             if not vault.exists():
-                raise VaultError("Save a MEXC entry under API keys first.")
+                raise VaultError(f"Save a {self.venue} entry under API keys first.")
             vault.unlock(self.phrase.text())
-            entry = vault.get("MEXC")
+            entry = vault.get(self.venue)
             if not entry or not entry.secret:
-                raise VaultError("Save a MEXC key with its paired secret under API keys first.")
+                raise VaultError(
+                    f"Save a {self.venue} key with its paired secret under API keys first."
+                )
         except VaultError as exc:
             self.status.setText(str(exc))
             return
@@ -127,11 +162,15 @@ class AccountDialog(QDialog):
         finally:
             vault.lock()
             self.clear()
-        self.status.setText("Checking permissions and reading MEXC…")
-        self.read.setEnabled(False)
-        self.phrase.setEnabled(False)
+        self.status.setText(f"Reading {self.venue}…")
+        self.set_busy(True)
         self.timeout.start()
-        Thread(target=_fetch, args=(entry, self.cancelled, self.result), daemon=True).start()
+        Thread(
+            target=_fetch,
+            args=(entry, self.cancelled, self.result),
+            kwargs={"venue": self.venue},
+            daemon=True,
+        ).start()
         self.poller.start()
 
     def receive(self):
@@ -143,8 +182,7 @@ class AccountDialog(QDialog):
             return
         self.poller.stop()
         self.timeout.start()
-        self.read.setEnabled(True)
-        self.phrase.setEnabled(True)
+        self.set_busy(False)
         if isinstance(snapshot, str):
             self.status.setText(snapshot)
             return
@@ -170,9 +208,8 @@ class AccountDialog(QDialog):
             # A minimized dialog can return while its old reader is winding down.
             # Never clear the cancellation flag held by that reader.
             self.cancelled = Event()
-            self.read.setEnabled(True)
-            self.phrase.setEnabled(True)
-        self.status.setText("Save a read-only MEXC key and secret under API keys first.")
+            self.set_busy(False)
+        self.status.setText(f"Save a read-only {self.venue} key and secret under API keys first.")
         self.timeout.start()
         super().showEvent(event)
 

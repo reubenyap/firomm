@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 
 from .key_dialog import KeyDialog
 from .mexc_dialog import AccountDialog
-from .model import TEMPLATES, VENUES, Command, Config, Table, preset
+from .model import LIVE_VENUES, TEMPLATES, VENUES, Command, Config, Table, preset
 from .venues import CAPABILITIES
 from .worker import Worker
 
@@ -178,11 +178,13 @@ class Sheet(QTableWidget):
                 item = QTableWidgetItem(text)
                 if text.lower() in ("ask", "sell", "disconnected", "unknown", "rejected"):
                     item.setForeground(QColor("#ff9aa8"))
-                elif text.lower() in ("bid", "buy", "healthy", "filled"):
+                elif text.lower() in ("bid", "buy", "healthy", "filled", "above"):
                     item.setForeground(QColor("#80e6ca"))
                 self.setItem(i, j, item)
             if table.name == "Venues":
                 self.item(i, 0).setToolTip(values[-1])
+            elif table.name == "Scanner" and table.headers[3] == "Signal":
+                self.item(i, 3).setToolTip(values[-1])
         self.table = table
         self.fit_columns()
 
@@ -192,7 +194,7 @@ class Sheet(QTableWidget):
             note = {
                 "Orders": "No paper orders yet.",
                 "Fills": "No simulated fills yet.",
-                "Scanner": "Route comparisons require multiple offline books.",
+                "Scanner": "Route estimates require two fresh order books.",
                 "Candidates": "No eligible orders yet.",
                 "Activity": "Waiting for a simulation.",
                 "Lots": "No FIRO lots.",
@@ -329,7 +331,7 @@ class Setup(QFrame):
         super().__init__()
         self.send = send
         self.request_id = 0
-        self.connected = False
+        self.live_venue = ""
         self.live_book = None
         self.setObjectName("setup")
         self.setFixedWidth(370)
@@ -368,7 +370,7 @@ class Setup(QFrame):
         layout = self.page()
         layout.setSpacing(5)
         self.source = QComboBox()
-        self.source.addItems(["Synthetic demo", "Local replay", "Live MEXC / paper"])
+        self.source.addItems(["Synthetic demo", "Local replay", "Live prices / paper"])
         self.source.model().item(2).setEnabled(False)
         self.venue = QComboBox()
         self.venue.addItems(VENUES)
@@ -409,19 +411,24 @@ class Setup(QFrame):
     def live(self):
         return self.source.currentIndex() == 2
 
-    def set_feed(self, connected, book):
+    def set_feed(self, venue, book):
         # Reprice initial defaults once, without changing a form as the book moves.
-        changed = connected != self.connected
+        connected = bool(venue)
+        changed = venue != self.live_venue
         refresh = changed or bool(book) != bool(self.live_book)
-        self.connected = connected
+        self.live_venue = venue
         self.live_book = book
         if not refresh:
             return
         self.source.setEnabled(not connected)
+        self.source.setItemText(2, f"Live {venue} / paper" if venue else "Live prices / paper")
         self.source.model().item(2).setEnabled(bool(book))
         self.pages.widget(0).setEnabled(not connected or bool(book))
         if changed:
-            self.source.setCurrentIndex(2 if connected else 0)
+            if self.live and connected:
+                self.source_changed()
+            else:
+                self.source.setCurrentIndex(2 if connected else 0)
         elif book and not self.config.live:
             self.load(preset(self.config.template))
         if self.pages.currentIndex() != 2:
@@ -435,12 +442,12 @@ class Setup(QFrame):
         self.templates["Cross-venue lab"].setEnabled(not self.live)
         self.templates["Cross-venue lab"].setVisible(not self.live)
         self.source_hint.setText(
-            "MEXC only. One book halves order budgets. Disconnect to use demo or replay."
+            f"{self.live_venue} only. One book halves order budgets. Disconnect to use demo or replay."
             if self.live
-            else "Use Connect MEXC for optional public prices. Orders always use virtual funds."
+            else "Choose MEXC or NonKYC and Connect for live paper trading. Compare shows prices only."
         )
         if self.live:
-            self.venue.setCurrentText("MEXC")
+            self.venue.setCurrentText(self.live_venue)
             if self.templates["Cross-venue lab"].isChecked():
                 self.templates["Observe"].setChecked(True)
             self.load(preset(self.config.template))
@@ -553,11 +560,11 @@ class Setup(QFrame):
         self.routes.setVisible(self.advanced.isChecked() and self.config.template == "Cross-venue lab")
 
     def reset(self, config, *, saved=False):
-        if config.live != self.connected:
+        if config.live != bool(self.live_venue) or (config.live and config.venue != self.live_venue):
             config, saved = Config(), False
         self.templates[config.template].setChecked(True)
         self.venue.setCurrentText(config.venue)
-        self.source.setCurrentIndex(2 if self.connected else int(bool(config.replay)))
+        self.source.setCurrentIndex(2 if self.live_venue else int(bool(config.replay)))
         self.source_changed()
         self.file.setText(config.replay)
         self.load(config, saved=saved)
@@ -571,7 +578,7 @@ class Setup(QFrame):
                 qty = Decimal(0)
             elif config.template == "Liquidation":
                 config = replace(config, schedule_amount=min(config.schedule_amount, qty))
-            config = replace(config, live=True, venue="MEXC", inventory=qty, basis=mid)
+            config = replace(config, live=True, venue=self.live_venue, inventory=qty, basis=mid)
         self.config = config
         self.schedule_fields()
         for key, field in self.fields.items():
@@ -595,8 +602,8 @@ class Setup(QFrame):
         self.pages.widget(1).verticalScrollBar().setValue(0)
 
     def read(self):
-        if self.live and not self.live_book:
-            raise ValueError("Wait for a fresh MEXC book before previewing.")
+        if self.live and (not self.live_book or self.live_book.venue != self.venue.currentText()):
+            raise ValueError(f"Wait for a fresh {self.live_venue} book before previewing.")
         values = {}
         for key, field in self.fields.items():
             if key == "widths":
@@ -635,7 +642,7 @@ class Setup(QFrame):
 
     def go(self, index):
         self.pages.setCurrentIndex(index)
-        mode = ("PAPER", "REPLAY", "MEXC PAPER")[self.source.currentIndex()]
+        mode = ("PAPER", "REPLAY", f"{self.live_venue} PAPER")[self.source.currentIndex()]
         self.step.setText(f"{mode} SETUP     /     {index + 1} OF 3")
         limits = f"{self.config.template} limits" if self.config.scheduled else "Set your limits"
         self.title.setText(("Choose a market", limits, "Review simulation")[index])
@@ -643,7 +650,7 @@ class Setup(QFrame):
         self.back.setText("Close" if index == 0 else "Back")
         self.next.setText(("Set limits", "Preview orders", "Start")[index])
         self.next.setShortcut(QKeySequence("Ctrl+Return"))
-        self.next.setEnabled(index != 2 and (not self.connected or bool(self.live_book)))
+        self.next.setEnabled(index != 2 and (not self.live_venue or bool(self.live_book)))
         self.next.setToolTip(self.next.text() + " (Ctrl+Return)")
 
     def previous(self):
@@ -794,20 +801,28 @@ class Window(QMainWindow):
         self.export = button("Export CSV", self.export_csv, "Ctrl+E")
         self.record = button("Record locally", self.record_local)
         self.keys = button("API keys", self.manage_keys)
-        self.feed = button("Connect MEXC", self.toggle_feed)
+        self.feed_source = QComboBox()
+        self.feed_source.setAccessibleName("Live prices")
+        self.feed_source.addItems([*LIVE_VENUES, "Compare"])
+        self.feed_source.setToolTip(
+            "Choose a venue for paper trading or Compare to monitor MEXC and NonKYC together."
+        )
+        self.feed_source.setEnabled(False)
+        self.feed = button("Connect", self.toggle_feed)
         self.account = button("Read account", self.read_account)
         self.feed.setEnabled(False)
         self.account.setEnabled(False)
         self.account.setToolTip(
-            "Read-only MEXC check. Requires a healthy connection and separate authorization."
+            "Read-only check for the connected venue. Requires fresh prices and a separate unlock."
         )
         self.keys.setEnabled(False)
         self.export.setEnabled(False)
         self.record.setEnabled(False)
         layout.addLayout(
             row(
-                label("Virtual funds   /   No real orders", "muted"),
+                label("No real orders", "muted"),
                 None,
+                self.feed_source,
                 self.feed,
                 self.account,
                 button("Help", self.help, "F1"),
@@ -849,18 +864,35 @@ class Window(QMainWindow):
     def toggle_feed(self):
         if self.view.live_status:
             self.worker.send(Command("disconnect"))
-        elif self.confirm(
-            "Connect to MEXC for public FIRO/USDT prices? Paper only. No real orders. "
-            "No API key is needed.\n\n"
-            "By choosing Yes, I confirm I am in an eligible jurisdiction, outside Malaysia "
-            "and all other restricted locations. I am authorized to use this data and "
-            "agree to follow MEXC's current terms.\n\n"
+            return
+        venue = self.feed_source.currentText()
+        compare = venue == "Compare"
+        sources = "MEXC and NonKYC" if compare else venue
+        purpose = (
+            "Compare shows estimated routes only. It cannot read accounts or place orders."
+            if compare
+            else "Orders and balances on the desk are simulated."
+        )
+        exclusions = (
+            "Malaysia and all other restricted locations"
+            if venue != "NonKYC"
+            else "all restricted locations"
+        )
+        permission = "compare these feeds" if compare else "use this feed"
+        if self.confirm(
+            f"Connect to {sources} for public FIRO/USDT prices? No API key is needed. "
+            f"{purpose}\n\n"
+            f"I confirm that I am eligible and outside {exclusions}. "
+            f"I have permission to {permission} in this app under the current terms of {sources}. "
+            "I will not record or redistribute the data.\n\n"
             "If unsure, choose No. This consent applies only to this connection."
         ):
-            self.worker.send(Command("connect"))
+            self.worker.send(Command("connect", path=venue))
 
     def read_account(self):
-        dialog = self.account_dialog = AccountDialog(self, self.worker.profile)
+        if not self.account.isEnabled():
+            return
+        dialog = self.account_dialog = AccountDialog(self, self.worker.profile, self.view.live_venue)
         try:
             dialog.exec()
         finally:
@@ -869,29 +901,39 @@ class Window(QMainWindow):
 
     def show_feed(self, view, previous):
         connected = bool(view.live_status)
-        book = view.live_book if connected and view.live_ready and view.status != "Error" else None
-        self.setup.set_feed(connected, book)
-        self.feed.setText("Disconnect MEXC" if connected else "Connect MEXC")
-        self.feed.setEnabled(
-            connected
-            or view.status in ("Ready", "Stopped")
-            or (view.config.live and view.status != "Error")
-        )
+        comparing = view.live_venue == "Compare"
+        single = view.live_venue if connected and view.live_venue in LIVE_VENUES else ""
+        ready = connected and view.live_ready and view.status != "Error"
+        book = view.live_book if ready and view.live_book and view.live_book.venue == single else None
+        self.setup.set_feed(single, book)
+        self.feed.setText("Disconnect" if connected else "Connect")
+        may_change = view.status in ("Ready", "Stopped")
+        if connected:
+            self.feed_source.setCurrentText(view.live_venue)
+        elif view.config.live and not may_change:
+            self.feed_source.setCurrentText(view.config.venue)
+        self.feed_source.setEnabled(not connected and may_change)
+        self.feed.setEnabled(connected or may_change or (view.config.live and view.status != "Error"))
         self.account.setEnabled(bool(book))
         # The worker publishes only the latest view. A gap can be followed by
         # a new healthy book between two UI polls.
-        if self.account_dialog and (not book or view.live_generation != previous.live_generation):
+        if self.account_dialog and (
+            not book
+            or single != self.account_dialog.venue
+            or view.live_generation != previous.live_generation
+        ):
             self.account_dialog.reject()
         self.feed_status.setVisible(connected or (view.config.live and view.status != "Error"))
-        color = "" if book else "color: #ffcd86;"
+        color = "" if ready else "color: #ffcd86;"
         if self.feed_status.styleSheet() != color:
             self.feed_status.setStyleSheet(color)
-        detail = view.live_status or "Disconnected. Connect MEXC for current prices."
+        title = single or view.config.venue
+        detail = view.live_status or f"Disconnected. Connect to {title} for current prices."
         if book:
             detail += (
                 f"    /    Bid {book.bids[0][0]:f}    Ask {book.asks[0][0]:f}    Mid {book.mid:f} USDT"
             )
-        self.feed_status.setText(f"MEXC   /   {detail}")
+        self.feed_status.setText(detail if comparing else f"{title}   /   {detail}")
 
     def show_depth(self):
         # Give the order and venue tables priority on shorter laptop displays.
@@ -908,33 +950,52 @@ class Window(QMainWindow):
         self.show_feed(view, previous)
         self.mode.setText(view.mode)
         held = view.buy_hold and view.status == "Running"
-        self.status.setText("Running · buys held" if held else view.status)
-        watching = bool(view.live_status) and not view.config.live
+        comparing = view.live_venue == "Compare"
+        was_comparing = bool(previous and previous.live_venue == "Compare")
+        if comparing != was_comparing:
+            for tab in range(self.tabs.count()):
+                self.tabs.setTabVisible(
+                    tab, not comparing or self.tabs.tabText(tab) in ("Overview", "Ladder", "Scanner")
+                )
+            self.tabs.setCurrentIndex(self.tabs.indexOf(self.sheets["Scanner"]) if comparing else 0)
+        if comparing:
+            self.status.setText("Monitoring" if view.live_ready else "Waiting")
+        else:
+            self.status.setText("Running · buys held" if held else view.status)
+        watching = bool(view.live_status) and (
+            comparing or not view.config.live or view.live_venue != view.config.venue
+        )
         show_candidates = not watching and not view.route_frozen
         self.candidates_heading.setVisible(show_candidates)
         self.candidates_heading.setText(
             "Observe   /   Estimated orders only" if view.config.template == "Observe" else "Candidates"
         )
         self.sheets["Candidates"].setVisible(show_candidates)
-        self.sheets["Venues"].setMaximumHeight(75 if watching or view.config.live else 132)
+        self.sheets["Venues"].setMaximumHeight(
+            132 if comparing or not (watching or view.config.live) else 75
+        )
         self.context.setText(
-            "MEXC  /  Prices only" if watching else f"{view.config.venue}  /  {view.config.template}"
+            "Route estimates only"
+            if comparing
+            else f"{view.live_venue}  /  Prices only"
+            if watching
+            else f"{view.config.venue}  /  {view.config.template}"
         )
         stamp = view.live_book.at if watching and view.live_book else view.now
         self.utc.setText(
             ""
-            if watching and not view.live_ready
+            if comparing or (watching and not view.live_ready)
             else datetime.fromtimestamp(stamp / 1000, UTC).strftime("%d %b %H:%M:%S UTC")
         )
         self.notice.setText(view.message)
         self.notice.setVisible(bool(view.message))
-        ready = view.status in ("Ready", "Stopped")
-        if not previous and view.first_run and ready:
+        ready = view.status in ("Ready", "Stopped") and not comparing
+        if (not previous or was_comparing) and view.first_run and ready:
             self.new_simulation()
         elif not ready:
             self.setup.hide()
         # Restored sessions may never have shown the setup wizard.
-        self.actions.setVisible(self.setup.isHidden() and view.status != "Error")
+        self.actions.setVisible(self.setup.isHidden() and view.status != "Error" and not comparing)
         if self.setup.isVisible() and self.setup.pages.currentIndex() == 2:
             matched = (
                 view.request_id == self.setup.request_id and view.preview_config == self.setup.draft
@@ -970,7 +1031,7 @@ class Window(QMainWindow):
             or (not view.config.live and not view.at_end and view.status in ("Running", "Paused"))
         )
         self.export.setEnabled(view.status != "Error" and not watching)
-        self.keys.setEnabled(view.status != "Error")
+        self.keys.setEnabled(view.status != "Error" and not comparing)
         if (
             previous
             and view.status != previous.status
@@ -999,7 +1060,7 @@ class Window(QMainWindow):
         self.sheets["Portfolio"].display(Table("Portfolio", ("Measure", "Value"), view.metrics))
         for table in view.tables:
             if table.name == "Ladder":
-                venue = "MEXC" if watching else view.config.venue
+                venue = view.live_venue if watching else view.config.venue
                 healthy = any(
                     r[0] == venue and r[1] == "Healthy"
                     for t in view.tables
@@ -1050,7 +1111,7 @@ class Window(QMainWindow):
             self.worker.send(Command("review"))
 
     def manage_keys(self):
-        venue = "MEXC" if self.view.live_status else self.view.config.venue
+        venue = self.view.live_venue or self.view.config.venue
         dialog = KeyDialog(self, self.worker.profile, venue, self.view.mode)
         try:
             dialog.exec()
@@ -1150,9 +1211,12 @@ class Window(QMainWindow):
             "FIRO / USDT   /   Paper desk",
             "All desk balances and orders are simulated. Observe shows estimates only, "
             "without paper orders or fills.\n\n"
-            "Connect MEXC to use public prices if eligible. Start a new simulation when the "
+            "Choose MEXC or NonKYC and Connect to use public prices if eligible. "
+            "Start a new simulation when the "
             "book is fresh. One book halves the order budget. Preview limits expire after "
             "30 seconds. Go back and preview again to refresh them.\n\n"
+            "Compare monitors both venues in Scanner. Estimates use assumed costs and do "
+            "not check your balances or place orders. Disconnect to return to the desk.\n\n"
             "A stale feed blocks paper starts and resumes. Disconnect to return to offline "
             "sources. Live data cannot be recorded. Read account is a separate read-only check.\n\n"
             f"{limits}\n\n"

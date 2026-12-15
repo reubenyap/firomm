@@ -189,22 +189,27 @@ class DesktopTests(unittest.TestCase):
                 w.stop.click()
                 self.wait(lambda: w.view.status == "Stopped")
 
-    def connect_market(self):
+    def connect_market(self, venue="MEXC"):
         w = self.window
-        market = self.enterContext(patch("firomm.mexc_feed.MarketFeed"))
+        market = self.enterContext(patch(f"firomm.{venue.lower()}_feed.MarketFeed"))
+        w.feed_source.setCurrentText(venue)
         with patch.object(w, "confirm", return_value=True) as confirm:
             w.feed.click()
-        self.assertIn("Malaysia", confirm.call_args.args[0])
+        prompt = confirm.call_args.args[0]
+        self.assertIn(venue, prompt)
+        self.assertEqual("Malaysia" in prompt, venue == "MEXC")
         self.wait(lambda: bool(w.view.live_status))
+        self.assertEqual(w.view.live_venue, venue)
+        self.assertFalse(w.feed_source.isEnabled())
         self.assertFalse(w.account.isEnabled())
         self.assertFalse(w.setup.next.isEnabled())
         self.assertFalse(w.sheets["Ladder"].rowCount())
         self.assertFalse(w.sheets["Scanner"].rowCount())
         self.assertEqual(w.cards[0][1].text(), "Unavailable")
         publish = market.call_args.args[0]
-        publish(RULES["MEXC"])
+        publish(RULES[venue])
         book = Book(
-            "MEXC",
+            venue,
             ((Decimal(".799"), Decimal(5000)),),
             ((Decimal(".801"), Decimal(5000)),),
             int(monotonic() * 1000),
@@ -213,6 +218,104 @@ class DesktopTests(unittest.TestCase):
         publish(book)
         self.wait(lambda: w.view.live_ready)
         return publish, book
+
+    def test_nonkyc_paper_session_uses_only_its_own_connection(self):
+        w = self.window
+        with patch("firomm.mexc_feed.MarketFeed") as mexc:
+            self.connect_market("NonKYC")
+            self.assertEqual(w.setup.source.currentText(), "Live NonKYC / paper")
+            self.assertEqual(w.setup.venue.currentText(), "NonKYC")
+            self.assertEqual(w.sheets["Venues"].item(0, 0).text(), "NonKYC")
+            self.assertEqual(w.depth.venue, "NonKYC")
+            self.assertIn("NonKYC", w.feed_status.text())
+            self.assertTrue(w.account.isEnabled())
+            with patch("firomm.ui.AccountDialog") as account:
+                w.account.click()
+                account.assert_called_once_with(w, self.profile, "NonKYC")
+            w.setup.templates["Buyback"].click()
+            w.setup.next.click()
+            w.setup.next.click()
+            self.wait(w.setup.next.isEnabled)
+            self.assertIn("NonKYC", w.setup.preview.toPlainText())
+            w.setup.next.click()
+            self.wait(lambda: w.view.status == "Running")
+            self.assertEqual(w.view.config.venue, "NonKYC")
+            self.assertTrue(w.view.config.live and w.view.config.single)
+            self.assertFalse(w.record.isEnabled())
+            self.close_window()
+            self.open_window()
+            w = self.window
+            self.assertEqual(w.view.status, "Paused")
+            self.assertEqual(w.feed_source.currentText(), "NonKYC")
+            self.assertFalse(w.feed_source.isEnabled() or w.resume.isEnabled())
+            self.assertTrue(w.feed.isEnabled())
+            self.assertFalse(w.view.live_status)
+            mexc.assert_not_called()
+
+    def test_compare_is_read_only_and_requires_both_venues(self):
+        w = self.window
+        mexc = self.enterContext(patch("firomm.mexc_feed.MarketFeed"))
+        nonkyc = self.enterContext(patch("firomm.nonkyc_feed.MarketFeed"))
+        w.feed_source.setCurrentText("Compare")
+        with patch.object(w, "confirm", return_value=False) as confirm:
+            w.feed.click()
+            for text in ("NonKYC", "MEXC", "Malaysia", "compare these feeds"):
+                self.assertIn(text, confirm.call_args.args[0])
+        mexc.assert_not_called()
+        nonkyc.assert_not_called()
+        with patch.object(w, "confirm", return_value=True):
+            w.feed.click()
+        self.wait(lambda: w.view.live_venue == "Compare")
+        scanner = w.sheets["Scanner"]
+        self.assertIs(w.tabs.currentWidget(), scanner)
+        self.assertFalse(w.setup.isVisible() or w.actions.isVisible())
+        self.assertFalse(w.configure.isEnabled() or w.feed_source.isEnabled())
+        self.assertFalse(scanner.rowCount())
+        books = {b.venue: b for b in islice(demo(), 3)}
+        books["NonKYC"] = replace(
+            books["NonKYC"],
+            bids=((Decimal(".5799"), Decimal(100)),),
+            asks=((Decimal(".5801"), Decimal(100)),),
+        )
+        now = int(monotonic() * 1000)
+        for source, venue in ((mexc, "MEXC"), (nonkyc, "NonKYC")):
+            publish = source.call_args.args[0]
+            publish(RULES[venue])
+            publish(replace(books[venue], at=now))
+        self.wait(lambda: w.view.live_ready)
+        self.assertEqual(w.sheets["Venues"].rowCount(), 2)
+        self.assertTrue(scanner.rowCount())
+        self.assertEqual({row[0] for row in scanner.table.rows}, {"MEXC", "NonKYC"})
+        self.assertEqual(scanner.table.headers[3:6], ("Signal", "Net USDT", "Net bp"))
+        self.assertEqual({row[3] for row in scanner.table.rows}, {"Above", "Skip"})
+        for i, row in enumerate(scanner.table.rows):
+            self.assertEqual(scanner.item(i, 3).toolTip(), row[-1])
+        self.assertFalse(w.sheets["Orders"].rowCount() or w.sheets["Fills"].rowCount())
+        self.assertFalse(w.account.isEnabled() or w.keys.isEnabled())
+        self.assertFalse(w.record.isEnabled() or w.export.isEnabled())
+        nonkyc.call_args.args[0]("No depth")
+        self.wait(lambda: not w.view.live_ready)
+        self.assertFalse(scanner.rowCount())
+        w.feed.click()
+        self.wait(lambda: not w.view.live_status)
+        self.assertTrue(w.setup.isVisible() and w.feed_source.isEnabled())
+        self.assertTrue(w.tabs.isTabVisible(w.tabs.indexOf(w.sheets["Orders"])))
+        self.assertFalse(w.setup.read().live)
+
+    def test_switching_live_venues_discards_the_previous_paper_setup(self):
+        w = self.window
+        self.connect_market()
+        self.start("Protected range")
+        w.stop.click()
+        self.wait(lambda: w.view.status == "Stopped")
+        w.feed.click()
+        self.wait(lambda: not w.view.live_status)
+        self.connect_market("NonKYC")
+        self.assertFalse(w.sheets["Balances"].rowCount() or w.sheets["Orders"].rowCount())
+        self.assertFalse(w.export.isEnabled())
+        w.configure.click()
+        self.assertEqual(w.setup.read().venue, "NonKYC")
+        self.assertEqual(w.setup.read().template, "Observe")
 
     def test_live_paper_flow_with_moving_book_and_disconnect(self):
         w, setup = self.window, self.window.setup

@@ -4,9 +4,10 @@ import csv
 from datetime import UTC, datetime
 from decimal import Decimal as D
 
-from .model import VENUES, Table, View
+from .model import LIVE_VENUES, VENUES, Table, View
 from .risk import Fee, depth
 from .store import HISTORY_LIMIT
+from .strategy import compare_prices
 from .venues import CAPABILITIES, local_path
 
 
@@ -16,7 +17,7 @@ def utc(at):
 
 def preview(e):
     c = e.config
-    source = "Live MEXC / PAPER" if c.live else "REPLAY" if c.replay else "PAPER"
+    source = f"Live {c.venue} / PAPER" if c.live else "REPLAY" if c.replay else "PAPER"
     total = D(0)
     for v, l in e.ledgers.items():
         bids = [q for q in e.candidates if q.venue == v and q.side == "buy"]
@@ -106,10 +107,55 @@ def market_metrics(book):
     return list(zip(labels, map(str, values), strict=True))
 
 
+def comparison_table(routes):
+    def row(r):
+        # Empty estimates are distinct from a measured zero surplus.
+        priced = bool(r.buy_vwap and r.sell_vwap)
+        return (
+            r.buy.venue,
+            r.sell.venue,
+            r.buy.qty,
+            "Above" if r.price_signal else "Skip",
+            f"{r.surplus:.6f}" if priced else "",
+            f"{r.edge_bp:.2f}" if priced else "",
+            f"{r.buy_vwap:.6f}" if priced else "",
+            f"{r.sell_vwap:.6f}" if priced else "",
+            f"{r.buy_fee:.5f}" if priced else "",
+            f"{r.sell_fee:.5f}" if priced else "",
+            r.restoration if priced else "",
+            r.risk if priced else "",
+            r.reason,
+        )
+
+    return table(
+        "Scanner",
+        (
+            "Buy",
+            "Sell",
+            "FIRO",
+            "Signal",
+            "Net USDT",
+            "Net bp",
+            "Buy VWAP",
+            "Sell VWAP",
+            "Buy fee",
+            "Sell fee",
+            "Restore",
+            "Risk",
+            "Outcome",
+        ),
+        map(row, routes),
+    )
+
+
 def snapshot(e, **extras):
     a = e.account
     c = e.config
     public = c.live or bool(extras.get("live_status"))
+    source = extras.get("live_venue") or c.venue
+    watching = public and (not c.live or source != c.venue)
+    comparison = extras.pop("comparison", None)
+    routes = () if public else e.routes
     book = extras.get("live_book") if extras.get("live_ready") else None
     if public and (not book or not book.healthy or not book.bids or not book.asks):
         extras.update(live_ready=False, live_book=None)
@@ -203,8 +249,16 @@ def snapshot(e, **extras):
     )
     venues = []
     levels = []
-    for v in ("MEXC",) if public else VENUES:
-        b = book if public else e.books.get(v)
+    if comparison:
+        display, rules, now = comparison
+        assumptions, skew, routes = compare_prices(display, rules, now)
+        extras["live_ready"] = bool(routes)
+        sources = LIVE_VENUES
+    else:
+        display = {source: book} if public else e.books
+        sources = (source,) if public else VENUES
+    for v in sources:
+        b = display.get(v)
         if not b:
             venues.append(
                 (v, "Unavailable" if public else "Absent", "", "", "", "", "", CAPABILITIES[v])
@@ -216,7 +270,7 @@ def snapshot(e, **extras):
                 v,
                 "Healthy" if valid else b.reason or "Stale",
                 utc(b.at) if public else e.now - b.at,
-                utc(e.last_trade.get(v)) if c.live or not public else "",
+                "" if watching else utc(e.last_trade.get(v)),
                 b.mid if valid else "Unavailable",
                 *(depth(b) if valid else ("", "")),
                 CAPABILITIES[v],
@@ -292,7 +346,9 @@ def snapshot(e, **extras):
             ),
         ),
         table("Ladder", ("Venue", "Side", "USDT", "FIRO"), levels),
-        table(
+        comparison_table(routes)
+        if comparison
+        else table(
             "Scanner",
             (
                 "Buy",
@@ -329,8 +385,7 @@ def snapshot(e, **extras):
                     f"+{r.buy.qty} / -{r.sell.qty}",
                     r.reason or "Eligible",
                 )
-                for r in e.routes
-                if not public
+                for r in routes
             ),
         ),
         table("Activity", ("UTC", "Event", "Detail"), ((utc(t), k, s) for t, k, s in e.activity)),
@@ -375,14 +430,40 @@ def snapshot(e, **extras):
         alerts.append(e.tape.outcome or e.tape.error or "End of recording")
     if e.caution:
         alerts.append(caution)
-    if public and not c.live:
-        # A connection can precede a session. Do not present the dormant
-        # demo/replay's positions, trades or route suggestions as MEXC data.
+    if watching:
+        # A connection can precede a session or follow a stopped session on
+        # another venue. Never mix a dormant portfolio into the new prices.
         metrics = market_metrics(book)
         sheets = tuple(
-            t if t.name in ("Venues", "Ladder") else Table(t.name, t.headers, ()) for t in sheets
+            t if t.name in ("Venues", "Ladder", "Scanner") else Table(t.name, t.headers, ())
+            for t in sheets
         )
         alerts = [a.latch]
+        if comparison:
+            metrics = [
+                (f"{v} bid / ask", f"{b.bids[0][0]} / {b.asks[0][0]}" if b else "Unavailable")
+                for v in LIVE_VENUES
+                for b in (display.get(v),)
+            ]
+            metrics.extend(
+                [
+                    ("Book skew limit 500 ms", "Waiting" if skew is None else f"{skew} ms"),
+                    ("Assumed fee per side", f"{assumptions.fee:.2%}"),
+                    (
+                        "Restore + risk (USDT)",
+                        f"{assumptions.restoration} + {assumptions.risk_reserve}",
+                    ),
+                    (
+                        "Above thresholds",
+                        str(sum(r.price_signal for r in routes)) if routes else "Waiting",
+                    ),
+                ]
+            )
+            if skew is None:
+                alerts.append("Waiting for both fresh books.")
+            elif skew > 500:
+                alerts.append(f"Book skew up to {skew} ms exceeds 500 ms. Waiting for closer updates.")
+            alerts.append("Estimates only. Balances, actual fees and transfers unchecked. No orders.")
     alerts.append(extras.pop("message", ""))
     return View(
         "REPLAY" if c.replay and not public else "PAPER",
@@ -395,7 +476,7 @@ def snapshot(e, **extras):
         now=e.now,
         recording=bool(e.tape.file),
         at_end=not c.live and e.tape.next is None,
-        buy_hold=buy_hold and (not public or c.live),
+        buy_hold=buy_hold and not watching,
         route_frozen=bool(e.residual),
         hedge_waiting=e.hedge_waiting,
         hedge_remaining_ms=e.hedge_remaining_ms if e.hedge_waiting else 0,

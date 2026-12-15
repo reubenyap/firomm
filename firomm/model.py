@@ -7,6 +7,7 @@ from decimal import Decimal as D
 from pathlib import Path
 
 VENUES = ("MEXC", "Biconomy", "NonKYC")
+LIVE_VENUES = ("MEXC", "NonKYC")
 TEMPLATES = (
     "Observe",
     "Protected range",
@@ -149,10 +150,11 @@ class Config:
 
     def validate_source(self) -> None:
         if type(self.live) is not bool or (
-            self.live and (self.venue != "MEXC" or self.single is not True or self.replay or self.cross)
+            self.live
+            and (self.venue not in LIVE_VENUES or self.single is not True or self.replay or self.cross)
         ):
             raise ValueError(
-                "Live paper requires MEXC, single-book opt-in and no replay or cross-venue lab."
+                "Live paper requires MEXC or NonKYC, one book and no replay or cross-venue lab."
             )
 
     def validate(self, price: D) -> None:
@@ -268,6 +270,7 @@ class View:
     recording: bool = False
     request_id: int = 0
     at_end: bool = False
+    live_venue: str = ""
     live_status: str = ""
     live_ready: bool = False
     live_book: Book | None = None
