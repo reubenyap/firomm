@@ -180,6 +180,41 @@ class RequoteTests(unittest.TestCase):
                 self.assertEqual(set(self.resting(e)), pair)
                 self.assertFalse(set(self.resting(e).values()) & set(first.values()))
 
+    def rejections(self, e):
+        return [row for row in e.activity if row[1] == "rejected"]
+
+    def test_oversized_order_is_replaced_at_its_own_level(self):
+        # The fill lifts the FIRO weight past the deadband, so each bid target shrinks.
+        e, _ = self.run_desk(
+            [Trade("NonKYC", "sell", D(".54450"), D(5), EPOCH + 2500)],
+            "-0.00055",
+            opening()[2],
+            venue="NonKYC",
+            inventory=D("214.28"),
+            widths=(D(100), D(110)),
+        )
+        e.advance(EPOCH + 20000)
+        bids = {o.q.price: o.q.qty for o in e.broker.active if o.q.side == "buy"}
+        self.assertEqual(bids, {D(".54395"): D("4.5936"), D(".54340"): D("4.5983")})
+        self.assertFalse(self.rejections(e))
+
+    def test_refill_ask_fits_the_lots_a_kept_ask_leaves_free(self):
+        # The 0.5599 ask keeps 1 cheap FIRO locked. A later buy adds 2 FIRO, then
+        # 1 FIRO, of cheap lots. The plan assumes all of them are free at 0.5555.
+        for bought, why in ((2, "resized to the free lots"), (1, "too small, so replanned")):
+            with self.subTest(why):
+                prints = [
+                    Trade("MEXC", "sell", D(".5445"), D(1), EPOCH + 2500),
+                    Trade("MEXC", "buy", D(".5599"), D(5), EPOCH + 3500),
+                    Trade("MEXC", "sell", D(".5445"), D(bought), EPOCH + 16500),
+                    Trade("MEXC", "buy", D(".5555"), D(2), EPOCH + 32000),
+                ]
+                e, _ = self.run_desk(prints, basis=D(".556"), widths=(D(100), D(180)))
+                e.advance(EPOCH + 40000)
+                self.assertFalse(self.rejections(e))
+                last = e.broker.executions[-1]
+                self.assertEqual((last["side"], last["price"], last["qty"]), ("sell", D(".5555"), 2))
+
     def test_size_tolerance_is_one_step_at_any_price(self):
         def kept(resting_price, planned_price, planned_qty):
             order = Order("P1", Quote("NonKYC", "buy", D(resting_price), D(4)), 0, 150)

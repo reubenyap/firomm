@@ -249,7 +249,7 @@ def range_plan(
                         cheap = down(free, rules.step)
                         if (
                             floor > price
-                            and cheap >= rules.min_qty
+                            and cheap >= max(rules.step, rules.min_qty)
                             and cheap * price >= rules.min_value
                         ):
                             break

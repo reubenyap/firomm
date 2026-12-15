@@ -11,7 +11,7 @@ from . import venues
 from .account import Account
 from .broker import TERMINAL, Broker, Latency
 from .model import EPOCH, MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
-from .risk import check_book, depth, down, exit_room, positive, up
+from .risk import Fee, check_book, depth, down, exit_room, positive, up
 from .store import HISTORY_LIMIT, dumps
 from .strategy import Shock, range_plan, reference, scan, scheduled_plan, spread_shortfall
 
@@ -169,16 +169,19 @@ def retained(orders, plan, now, step):
     """
     options = []
     for o in orders:
+        if o.cancel_at:
+            continue
         tolerance = D(".002") if now - o.created < 90000 else 0
-        for n, q in enumerate(plan):
-            drift = abs(q.price / o.q.price - 1)
-            if (
-                not o.cancel_at
-                and q.side == o.q.side
-                and o.q.qty - o.done <= q.qty + step
-                and (not drift or drift < tolerance)
-            ):
-                options.append((drift, o.id, n))
+        same = [(abs(q.price / o.q.price - 1), n, q) for n, q in enumerate(plan) if q.side == o.q.side]
+        # An order resting at a planned price belongs to that level alone. If
+        # it is oversized there, replace it. Never move it to a nearby level.
+        if any(not drift for drift, _, _ in same):
+            same = [row for row in same if not row[0]]
+        options += [
+            (drift, o.id, n)
+            for drift, n, q in same
+            if o.q.qty - o.done <= q.qty + step and (not drift or drift < tolerance)
+        ]
     kept = {}
     for _, order_id, n in sorted(options):
         if order_id not in kept and n not in kept.values():
@@ -967,8 +970,24 @@ class Engine:
         if stale:
             self.broker.cancel(self.now, stale)
             return
-        # The plan assumed no bot orders. A level that cannot fit beside the
-        # kept ones is logged as rejected and retried at the next refresh.
+        # The plan assumed no bot orders. Size a missing ask to the lots the kept
+        # orders leave free. If a refill still cannot be reserved beside them,
+        # release the kept orders on its side and replan after settlement.
+        trial = replace(ledger, reserves=dict(ledger.reserves), order_ids=dict(ledger.order_ids))
+        for n, q in enumerate(missing):
+            if q.side == "sell":
+                free = sum(
+                    a for floor, _, a in trial.floors(c, Fee(c.fee), c.venue) if floor <= q.price
+                )
+                q = replace(q, qty=down(min(q.qty, free), step))
+            try:
+                trial.reserve(f"refill/{n}", q, c, remaining[c.venue], self.now, typical=typical)
+                missing[n] = q
+            except ValueError:
+                stale += [o for o in active if o.q.side == q.side]
+        if stale:
+            self.broker.cancel(self.now, stale)
+            return
         for quote in missing:
             self.broker.submit([quote], c, self.ledgers, self.books, self.now, typical)
         self.reprice = self.now + 15000
