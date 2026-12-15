@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from copy import deepcopy
 from dataclasses import replace
@@ -194,6 +195,34 @@ class Replay(unittest.TestCase):
         for path in ("https://example.invalid", "file:///foo", "//server/share/file", r"\\host\share"):
             with self.assertRaises(ValueError):
                 local_path(path)
+
+    def test_colons_in_local_names_are_platform_specific(self):
+        path = self.path.with_name("replay-14:30.jsonl")
+        if os.name == "nt":
+            with self.assertRaises(ValueError):
+                local_path(path)
+        else:
+            record(path, [next(demo())], permitted=True)
+            self.assertEqual(list(replay(path)), [next(demo())])
+        with self.assertRaises(ValueError):
+            local_path(Path("file:///tmp/replay.jsonl"))
+
+    def test_failed_append_does_not_discard_another_writers_data(self):
+        with self.path.open("xb", buffering=0) as stream:
+            write = stream.write
+
+            def interrupted(line):
+                write(line[:10])
+                with self.path.open("ab") as other:
+                    other.write(b"other writer")
+                raise OSError("disk full")
+
+            with (
+                patch.object(stream, "write", side_effect=interrupted),
+                self.assertRaisesRegex(OSError, "Check the final recording line"),
+            ):
+                write_event(stream, next(demo()))
+        self.assertTrue(self.path.read_bytes().endswith(b"other writer"))
 
     def test_recording_line_boundary_includes_windows_terminator(self):
         # 4,356 fixed-width levels make this normalized line exactly 64 KiB with CRLF.

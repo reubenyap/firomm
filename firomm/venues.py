@@ -1,22 +1,23 @@
-"""Synthetic spot adapters and a strictly local FIRO/USDT replay format."""
+"""Spot market decoders, synthetic fixtures and a local FIRO/USDT replay format."""
 
 import json
 import os
 import re
 import sys
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import asdict, replace
 from decimal import Decimal as D
 from hashlib import file_digest
 from itertools import count
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO, TextIO
 
 from .model import EPOCH, VENUES, Book, Rules, Trade
 
 CAPABILITIES = {
-    "MEXC": "Offline only. Malaysia is excluded. Bot and cross-market clearance unverified.",
+    "MEXC": "Opt-in live data and optional read-only account snapshot for eligible users. Malaysia excluded. Paper orders only.",
     "Biconomy": "Offline only. V3 requires approval. Regular users are excluded.",
     "NonKYC": "Offline only. Public data advertised, storage and reuse permission unclear.",
 }
@@ -71,11 +72,44 @@ def nonkyc_rules(market) -> Rules:
     )
 
 
-RULES = {
+_FIXTURE_RULES = {
     "MEXC": mexc_rules(FIXTURES["MEXC"]["defaultSymbols"], FIXTURES["MEXC"]["exchangeInfo"]),
     "Biconomy": biconomy_rules(FIXTURES["Biconomy"]["symbols"]),
     "NonKYC": nonkyc_rules(FIXTURES["NonKYC"]["market"]),
 }
+_MEXC_RULES = ContextVar("mexc_rules", default=None)
+
+
+def use_mexc_rules(rules: Rules | None) -> None:
+    """Scope live symbol precision to the current worker, leaving fixtures intact."""
+    if rules is not None and (
+        not isinstance(rules, Rules)
+        or any(not isinstance(n, D) or not n.is_finite() or n < 0 for n in vars(rules).values())
+        or not rules.tick
+        or not rules.step
+    ):
+        raise ValueError("Invalid MEXC symbol rules.")
+    _MEXC_RULES.set(rules)
+
+
+def live_mexc_rules() -> Rules | None:
+    return _MEXC_RULES.get()
+
+
+class _Rules(Mapping[str, Rules]):
+    def __getitem__(self, venue):
+        if venue == "MEXC" and (current := live_mexc_rules()) is not None:
+            return current
+        return _FIXTURE_RULES[venue]
+
+    def __iter__(self):
+        return iter(_FIXTURE_RULES)
+
+    def __len__(self):
+        return len(_FIXTURE_RULES)
+
+
+RULES = _Rules()
 
 
 def restoration(buy: str, sell: str, price: D, allowance: D, network: str = "FIRO") -> D | None:
@@ -209,8 +243,9 @@ class Mexc(Feed):
     every book, including subsequent updates with delayed sendTime values.
     """
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, allow_snapshot=False):
         super().__init__(clock)
+        self.allow_snapshot = allow_snapshot
         self.cache = []
 
     def reset(self):
@@ -227,6 +262,12 @@ class Mexc(Feed):
     def _decode(self, frame, at):
         if set(frame) == {"lastUpdateId", "bids", "asks"}:
             book = _book("MEXC", frame["bids"], frame["asks"], at, frame["lastUpdateId"])
+            if self.allow_snapshot and not self.cache:
+                # A quiet subscribed stream can confirm an unchanged book.
+                # A different snapshot cannot repair a gap in the running stream.
+                if self.book and replace(self.book, at=book.at) != book:
+                    raise ValueError("MEXC snapshot disagrees with the depth stream")
+                return book
             if not self.cache or book.seq < self.cache[0][0]:
                 return None
             snapshot_id = book.seq
@@ -357,8 +398,8 @@ def local_path(path: str | Path) -> Path:
     if (
         not raw
         or raw.startswith(("\\", "//"))
-        or ":" in raw[len(candidate.drive) :]
-        or candidate.is_reserved()
+        or (os.name == "nt" and (":" in raw[len(candidate.drive) :] or candidate.is_reserved()))
+        or (os.name != "nt" and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:/", raw))
     ):
         raise ValueError("Choose a local file")
     full = candidate.absolute()
@@ -387,6 +428,10 @@ def _encode_line(event: Book | Trade) -> str:
         raise ValueError("Unsupported event type")
     try:
         row = dict(v=1, kind="book" if isinstance(event, Book) else "trade", **asdict(event))
+        if isinstance(event, Book):
+            if event.expires_at is not None:
+                raise ValueError("Live snapshots cannot be recorded")
+            del row["expires_at"]
         payload = json.dumps(row, default=str, separators=(",", ":"), allow_nan=False)
         # Text streams may translate LF into CRLF. Budget both bytes before writing.
         if _decode_line(payload.encode("utf-8") + b"\r\n") != event:
@@ -396,9 +441,34 @@ def _encode_line(event: Book | Trade) -> str:
     return payload + "\n"
 
 
-def write_event(file: TextIO, event: Book | Trade) -> None:
+def _append_line(file, line):
+    # Desk recordings use unbuffered binary handles. A failed buffered
+    # write could otherwise retry its partial line when the file closes.
+    mode = getattr(file, "mode", "")
+    payload = line
+    if isinstance(mode, str) and "b" in mode:
+        payload = line.replace("\n", os.linesep).encode("utf-8")
+    start = file.seek(0, os.SEEK_END)
+    try:
+        written = file.write(payload)
+        file.flush()
+        if written != len(payload):
+            raise OSError("Incomplete recording write.")
+    except (OSError, ValueError) as failure:
+        try:
+            # Roll back only our own append on this open file. Never
+            # reopen a pathname that could now refer to a different file.
+            if file.tell() != file.seek(0, os.SEEK_END):
+                raise OSError("Recording changed during write.")
+            file.truncate(start)
+        except (OSError, ValueError) as error:
+            raise OSError(f"{failure} Check the final recording line for damage.") from error
+        raise
+
+
+def write_event(file: TextIO | BinaryIO, event: Book | Trade) -> None:
     """Write one validated public event from the time-ordered engine tape."""
-    file.write(_encode_line(event))
+    _append_line(file, _encode_line(event))
 
 
 def _advance(event, last, versions):
@@ -419,11 +489,11 @@ def record(path: str | Path, events: Iterable[Book | Trade], *, permitted=False)
         raise PermissionError("Recording requires permission and explicit local opt-in")
     last = -1
     versions = {}
-    with local_path(path).open("x", encoding="utf-8") as stream:
+    with local_path(path).open("xb", buffering=0) as stream:
         for event in events:
             line = _encode_line(event)
             last = _advance(event, last, versions)
-            stream.write(line)
+            _append_line(stream, line)
     if last < 0:
         raise ValueError("Empty recording")
 

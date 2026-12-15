@@ -9,6 +9,7 @@ from pathlib import Path
 VENUES = ("MEXC", "Biconomy", "NonKYC")
 TEMPLATES = ("Observe", "Protected range", "Two-sided range", "Cross-venue lab")
 EPOCH = 1796083200000
+MAX_FEED_AGE = 2000
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,13 @@ class Book:
     seq: int = 0
     healthy: bool = True
     reason: str = ""
+    expires_at: int | None = None
+
+    @property
+    def valid_until(self) -> int:
+        # A delayed update cannot acquire a second freshness window on receipt.
+        local = self.at + MAX_FEED_AGE
+        return local if self.expires_at is None else min(local, self.expires_at)
 
     @property
     def mid(self) -> D:
@@ -33,6 +41,13 @@ class Trade:
     price: D
     qty: D
     at: int
+
+
+@dataclass(frozen=True)
+class LiveTrade(Trade):
+    # Earliest possible execution and width of the exchange clock estimate.
+    executed_at: int
+    uncertainty_ms: int = 0
 
 
 @dataclass(frozen=True)
