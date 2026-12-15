@@ -1,10 +1,14 @@
 """Local, passphrase-encrypted storage. No exchange or engine dependencies."""
 
+import errno
 import json
 import os
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from unicodedata import normalize
 
 from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -13,13 +17,15 @@ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from .model import VENUES
 from .venues import local_path
 
-# The version fixes the algorithms and KDF parameters. A file cannot select
-# arbitrary memory costs or weaker parameters.
-MAGIC = b"FIROMM-VAULT\x01"
+# Both authenticated formats fix the same algorithms and KDF parameters.
+# Only version 2 normalizes passphrases. Version 1 always uses exact UTF-8.
+_V1 = b"FIROMM-VAULT\x01"
+MAGIC = b"FIROMM-VAULT\x02"
 SALT_SIZE = 16
 NONCE_SIZE = 12
 MAX_FILE = 64 * 1024
 MIN_PHRASE = 15
+_WRITES = Lock()
 
 
 class VaultError(Exception):
@@ -50,6 +56,30 @@ def _cipher(phrase: str, salt: bytes) -> AESGCM:
         raise VaultError("Encryption is unavailable. No keys were saved.") from None
 
 
+def _link_or_create(staged, path, ciphertext):
+    try:
+        os.link(staged, path)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+            raise
+    # Some local volumes cannot publish a hard link. Keep exclusive creation,
+    # though an abrupt shutdown here may leave an incomplete first vault.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    created = None
+    try:
+        with os.fdopen(fd, "wb") as file:
+            created = os.fstat(fd)
+            file.write(ciphertext)
+            file.flush()
+            os.fsync(fd)
+    except OSError:
+        with suppress(FileNotFoundError):
+            if created is not None and os.path.samestat(created, path.lstat()):
+                path.unlink()
+        raise
+
+
 class Vault:
     """One short-lived, UI-only session. Only authenticated ciphertext reaches disk."""
 
@@ -74,7 +104,7 @@ class Vault:
                 content = file.read(MAX_FILE + 1)
         except FileNotFoundError:
             return None
-        if len(content) > MAX_FILE or not content.startswith(MAGIC):
+        if len(content) > MAX_FILE or not content.startswith((_V1, MAGIC)):
             raise VaultError("Unrecognized or damaged vault. Keep the original file.")
         return content
 
@@ -84,8 +114,12 @@ class Vault:
     def unlock(self, phrase: str, *, create: bool = False):
         self.lock()
         data = self._read()
+        if create or (data and data.startswith(MAGIC)):
+            phrase = normalize("NFC", phrase)
         if len(phrase) > 1024 or len(phrase.strip()) < MIN_PHRASE:
             raise VaultError(f"Use a unique vault passphrase of {MIN_PHRASE} to 1,024 characters.")
+        if create and len(set(phrase.strip())) == 1:
+            raise VaultError("Choose a passphrase with more than one distinct character.")
         if create != (data is None):
             raise VaultError("Vault changed. Close this window and reopen it.")
         start = len(MAGIC) + SALT_SIZE
@@ -123,19 +157,21 @@ class Vault:
         return self._entries.get(venue)
 
     def save(self, venue: str, entry: Entry):
-        self.get(venue)
-        if not isinstance(entry, Entry):
-            raise VaultError("Invalid API fields.")
-        self._commit({**self._entries, venue: entry})
+        with _WRITES:
+            self.get(venue)
+            if not isinstance(entry, Entry):
+                raise VaultError("Invalid API fields.")
+            self._commit({**self._entries, venue: entry})
 
     def remove(self, venue: str):
-        if self.get(venue) is None:
-            raise VaultError("No saved entry for this venue.")
-        self._commit({v: item for v, item in self._entries.items() if v != venue})
+        with _WRITES:
+            if self.get(venue) is None:
+                raise VaultError("No saved entry for this venue.")
+            self._commit({v: item for v, item in self._entries.items() if v != venue})
 
-    def _commit(self, entries):
-        # The worker holds the profile lock. Also detect a restore or manual
-        # replacement while this dialog was open.
+    def _check_current(self):
+        # The desk holds the profile writer lock. Check for a backup restore
+        # both before staging and immediately before publication.
         try:
             current = self._read()
         except (OSError, VaultError, ValueError):
@@ -144,6 +180,9 @@ class Vault:
         if current != self._saved:
             self.lock()
             raise VaultError("Vault changed on disk. Unlock it again.")
+
+    def _commit(self, entries):
+        self._check_current()
         if not entries:
             self.path.unlink()
             self.lock()
@@ -168,7 +207,20 @@ class Vault:
                 temp.write(data)
                 temp.flush()
                 os.fsync(temp.fileno())
-            os.replace(staged, self.path)
+            self._check_current()
+            if self._saved is not None:
+                os.replace(staged, self.path)
+            else:
+                # Publish a new vault only if the destination is still absent.
+                # Windows rename fails if it exists. POSIX rename overwrites.
+                try:
+                    if os.name == "nt":
+                        os.rename(staged, self.path)
+                    else:
+                        _link_or_create(staged, self.path, data)
+                except FileExistsError:
+                    self.lock()
+                    raise VaultError("Vault changed on disk. Unlock it again.") from None
         finally:
             if staged is not None:
                 staged.unlink(missing_ok=True)

@@ -1,13 +1,27 @@
 """Exercise the production KDF with fresh, disposable values only."""
 
+import errno
+import json
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import patch
 
 from firomm.model import VENUES
-from firomm.vault import MAGIC, MAX_FILE, NONCE_SIZE, SALT_SIZE, Entry, Vault, VaultError
+from firomm.vault import (
+    MAGIC,
+    MAX_FILE,
+    NONCE_SIZE,
+    SALT_SIZE,
+    Entry,
+    Vault,
+    VaultError,
+    _cipher,
+    _link_or_create,
+)
 
 
 def sample():
@@ -89,7 +103,7 @@ class VaultTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), data)
 
     def test_invalid_entries_do_not_create_plaintext_files(self):
-        for phrase in (self.phrase[:14], " " * 16, self.phrase * 25):
+        for phrase in (self.phrase[:14], " " * 16, self.phrase * 25, "x" * 15, "e\u0301" * 15):
             with self.assertRaises(VaultError):
                 self.vault.unlock(phrase, create=True)
         self.vault.unlock(self.phrase, create=True)
@@ -99,6 +113,28 @@ class VaultTests(unittest.TestCase):
         with self.assertRaises(VaultError):
             self.vault.save("Unknown", self.entry)
         self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_new_vault_uses_canonically_equivalent_passphrases(self):
+        self.phrase += "e\u0301"
+        self.create()
+        self.vault.unlock(self.phrase[:-2] + "\u00e9")
+        self.assertEqual(self.vault.get(self.venue), self.entry)
+
+    def test_v1_passphrases_keep_exact_bytes_even_after_editing(self):
+        for phrase in ("x" * 15, self.phrase + "e\u0301"):
+            salt, nonce = os.urandom(SALT_SIZE), os.urandom(NONCE_SIZE)
+            header = b"FIROMM-VAULT\x01" + salt
+            payload = json.dumps({self.venue: [self.entry.key, self.entry.secret]}).encode()
+            self.path.write_bytes(
+                header + nonce + _cipher(phrase, salt).encrypt(nonce, payload, header)
+            )
+            self.vault.unlock(phrase)
+            self.vault.save(VENUES[1], self.entry)
+            self.assertTrue(self.path.read_bytes().startswith(header))
+            self.vault.unlock(phrase)
+            self.assertEqual(self.vault.get(VENUES[1]), self.entry)
+        with self.assertRaises(VaultError):
+            self.vault.unlock(self.phrase + "\u00e9")
 
     def test_atomic_write_failure_preserves_old_vault(self):
         original = self.create()
@@ -129,6 +165,102 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), updated)
         with self.assertRaises(VaultError):
             stale.unlock(self.phrase, create=True)
+
+    def test_restore_during_staging_is_preserved(self):
+        original = self.create()
+        self.vault.save(VENUES[1], self.entry)
+        with (
+            patch("firomm.vault.os.fsync", side_effect=lambda _: self.path.write_bytes(original)),
+            self.assertRaisesRegex(VaultError, "changed"),
+        ):
+            self.vault.save(VENUES[2], self.entry)
+        self.assertFalse(self.vault.unlocked)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.profile.iterdir()), [self.path])
+
+    def test_competing_updates_cannot_both_replace_the_same_revision(self):
+        self.create()
+        second = Vault(self.profile)
+        second.unlock(self.phrase)
+        ready = Barrier(2)
+
+        def update(vault, venue):
+            ready.wait(timeout=5)
+            try:
+                vault.save(venue, self.entry)
+            except VaultError:
+                self.assertFalse(vault.unlocked)
+                return False
+            return True
+
+        with ThreadPoolExecutor(2) as pool:
+            saved = list(pool.map(update, (self.vault, second), VENUES[1:]))
+        self.assertEqual(sum(saved), 1)
+        self.vault.unlock(self.phrase)
+        self.assertEqual([bool(self.vault.get(v)) for v in VENUES[1:]], saved)
+
+    def test_initial_publication_never_clobbers_a_concurrent_create(self):
+        restored = self.create()
+        self.path.unlink()
+        self.vault.unlock(sample(), create=True)
+        publish = os.rename if os.name == "nt" else os.link
+
+        def race(staged, destination):
+            destination.write_bytes(restored)
+            publish(staged, destination)
+
+        with (
+            patch.object(os, publish.__name__, side_effect=race),
+            self.assertRaisesRegex(VaultError, "changed"),
+        ):
+            self.vault.save(self.venue, self.entry)
+        self.assertFalse(self.vault.unlocked)
+        self.assertEqual(self.path.read_bytes(), restored)
+        self.assertEqual(list(self.profile.iterdir()), [self.path])
+
+    def test_linkless_first_save_is_exclusive_and_only_writes_ciphertext(self):
+        data = self.create()
+        staged = self.path.rename(self.profile / "staged")
+        for code in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
+            with (
+                self.subTest(code=code),
+                patch.object(os, "link", side_effect=OSError(code, "no links")),
+            ):
+                _link_or_create(staged, self.path, data)
+                if os.name == "posix":
+                    self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(FileExistsError):
+                    _link_or_create(staged, self.path, b"other")
+                self.assertEqual(self.path.read_bytes(), data)
+                self.assert_redacted(data)
+                self.vault.unlock(self.phrase)
+                self.assertEqual(self.vault.get(self.venue), self.entry)
+                self.path.unlink()
+        with (
+            patch.object(os, "link", side_effect=OSError(errno.EIO, "disk")),
+            self.assertRaises(OSError),
+        ):
+            _link_or_create(staged, self.path, data)
+        self.assertFalse(self.path.exists())
+
+    def test_failed_linkless_save_removes_only_its_own_file(self):
+        data = self.create()
+        staged = self.path.rename(self.profile / "staged")
+        self.enterContext(patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")))
+        self.enterContext(patch.object(os, "fsync", side_effect=OSError("disk full")))
+        with self.assertRaises(OSError):
+            _link_or_create(staged, self.path, data)
+        self.assertFalse(self.path.exists())
+
+        lstat = Path.lstat
+
+        def restore_before_cleanup(path):
+            staged.replace(path)
+            return lstat(path)
+
+        with patch.object(Path, "lstat", restore_before_cleanup), self.assertRaises(OSError):
+            _link_or_create(staged, self.path, data)
+        self.assertEqual(self.path.read_bytes(), data)
 
     def test_encryption_unavailable_has_no_plaintext_fallback(self):
         with patch("firomm.vault.Argon2id", side_effect=MemoryError), self.assertRaises(VaultError):

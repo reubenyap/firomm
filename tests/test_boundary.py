@@ -1,4 +1,4 @@
-"""A network request must fail before resolution, including in a fresh process."""
+"""Only the explicit MEXC readers can use the network. Paper tests run offline."""
 
 import ast
 import subprocess
@@ -22,10 +22,27 @@ from firomm.venues import demo, record
 from firomm.worker import Worker
 
 
+def disallowed_reference(node):
+    """Catch direct imports, aliases, attributes and simple literal lookups."""
+    if isinstance(node, ast.alias):
+        name = node.name.rsplit(".", 1)[-1]
+    elif isinstance(node, ast.Name):
+        name = node.id
+        if name in {"exec", "eval"}:
+            return True
+    elif isinstance(node, ast.Attribute):
+        name = node.attr
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        name = node.value
+    else:
+        return False
+    return name in {"__import__", "import_module", "QProcess", "QDesktopServices"}
+
+
 class BoundaryTests(unittest.TestCase):
     def test_transport_denied(self):
         code = """
-from firomm.offline import enforce
+from firomm.offline import enforce, mexc_network, mexc_socket
 import socket
 enforce()
 for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
@@ -34,11 +51,35 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
     except PermissionError:
         continue
     raise AssertionError('socket operation escaped the policy')
+with mexc_network():
+    for attempt in (lambda: socket.getaddrinfo('localhost', 443),
+                    lambda: socket.getaddrinfo('api.mexc.com', 443),
+                    lambda: mexc_socket('unapproved.invalid', 2),
+                    lambda: socket.socket().connect(('127.0.0.1', 443))):
+        try:
+            attempt()
+        except PermissionError:
+            continue
+        raise AssertionError('unapproved request during a read')
 """
         subprocess.run([sys.executable, "-c", code], check=True)
 
+    def test_dynamic_import_and_qt_launch_tripwires(self):
+        for source in (
+            "__import__('socket')",
+            "loader = importlib.import_module",
+            "getattr(builtins, '__import__')",
+            "exec(source)",
+            "from PySide6.QtCore import QProcess as Runner",
+            "QtCore.QProcess.startDetached(command)",
+            "from PySide6.QtGui import QDesktopServices",
+            "getattr(QtGui, 'QDesktopServices').openUrl(url)",
+        ):
+            with self.subTest(source=source):
+                self.assertTrue(any(map(disallowed_reference, ast.walk(ast.parse(source)))))
+
     def test_desktop_imports(self):
-        # No network libraries, web views or signing. Only the local vault needs crypto.
+        # The execution engine has no transports or access to API credentials.
         permitted = {
             "sys",
             "os",
@@ -50,6 +91,7 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
             "pathlib",
             "sqlite3",
             "contextlib",
+            "contextvars",
             "csv",
             "json",
             "hashlib",
@@ -62,15 +104,31 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
             "collections",
             "threading",
             "queue",
-            "ctypes",
             "firomm",
             "PySide6",
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
 
         def check_module(name, path):
+            if name in {
+                "store.py": {"stat"},
+                "venues.py": {"ctypes"},
+                "key_dialog.py": {"unicodedata"},
+                "offline.py": {"ipaddress", "socket", "ssl"},
+                "mexc_http.py": {"http.client", "hmac", "ssl", "urllib.parse"},
+                "mexc_feed.py": {"websockets.sync.client", "websockets.exceptions", "ssl"},
+                "mexc_wire.py": {
+                    "google.protobuf.descriptor_pb2",
+                    "google.protobuf.descriptor_pool",
+                    "google.protobuf.message",
+                    "google.protobuf.message_factory",
+                },
+            }.get(path.name, ()):
+                return
             if path.name == "vault.py" and name in {
+                "errno",
                 "tempfile",
+                "unicodedata",
                 "cryptography.exceptions",
                 "cryptography.hazmat.primitives.ciphers.aead",
                 "cryptography.hazmat.primitives.kdf.argon2",
@@ -84,20 +142,34 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
         for path in Path(firomm.__file__).parent.rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf8"))
             for node in ast.walk(tree):
+                self.assertFalse(disallowed_reference(node), (path, getattr(node, "lineno", None)))
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     modules = {item.name.rsplit(".", 1)[-1] for item in node.names}
+                    self.assertNotIn("*", modules, path)
                     if isinstance(node, ast.ImportFrom) and node.module:
                         modules.add(node.module.rsplit(".", 1)[-1])
                     if "vault" in modules:
-                        self.assertEqual(path.name, "key_dialog.py")
+                        self.assertIn(path.name, ("key_dialog.py", "mexc_dialog.py"))
                     if "key_dialog" in modules:
+                        self.assertIn(path.name, ("ui.py", "mexc_dialog.py"))
+                    if "mexc_http" in modules:
+                        self.assertIn(path.name, ("mexc_feed.py", "mexc_dialog.py"))
+                    if "read_account" in modules:
+                        self.assertEqual(path.name, "mexc_dialog.py")
+                    if "mexc_feed" in modules:
+                        self.assertEqual(path.name, "worker.py")
+                    if "mexc_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
+                    if "mexc_network" in modules or "mexc_socket" in modules:
+                        self.assertIn(path.name, ("mexc_http.py", "mexc_feed.py"))
                 if isinstance(node, ast.Import):
                     for item in node.names:
                         check_module(item.name, path)
                 if isinstance(node, ast.ImportFrom) and node.level == 0:
                     check_module(node.module, path)
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if path.name == "mexc_feed.py" and node.value == "wss://wbs-api.mexc.com/ws":
+                        continue
                     self.assertFalse(
                         node.value.startswith(("https://", "http://", "ws://", "wss://")), path
                     )

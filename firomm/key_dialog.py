@@ -1,6 +1,7 @@
 """The only UI that receives API fields. No worker, journal or network access."""
 
 from pathlib import Path
+from unicodedata import normalize
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -45,7 +46,8 @@ class KeyDialog(QDialog):
         heading.setObjectName("title")
         layout.addWidget(heading)
         info = QLabel(
-            "Optional local storage only. The paper desk never sends, tests or trades with these keys."
+            "Saving stays local. Only Read account can use a saved MEXC key after you unlock "
+            "it again. Use a dedicated read-only key. Paper orders never leave this device."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -169,7 +171,9 @@ class KeyDialog(QDialog):
         if not self.unlock.isEnabled() or self.vault.unlocked:
             return
         try:
-            if self.creating and self.phrase.text() != self.confirm.text():
+            if self.creating and normalize("NFC", self.phrase.text()) != normalize(
+                "NFC", self.confirm.text()
+            ):
                 raise VaultError("Passphrases do not match.")
             self.vault.unlock(self.phrase.text(), create=self.creating)
         except VaultError as exc:

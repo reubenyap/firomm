@@ -1,0 +1,364 @@
+"""Only mock reads. Never consult an installed profile or a live host."""
+
+import hmac
+import json
+import os
+import socket
+import ssl
+import unittest
+from collections import deque
+from decimal import Decimal as D
+from io import BufferedReader, RawIOBase
+from threading import Event, current_thread
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
+
+from firomm import mexc_http as api
+from firomm.mexc_http import _Connection
+from firomm.model import EPOCH
+from firomm.offline import mexc_network, mexc_socket, mexc_tls
+from firomm.vault import Entry
+
+
+def sample():
+    return Entry(os.urandom(24).hex(), os.urandom(32).hex())
+
+
+def fixtures(entry):
+    return [
+        {"serverTime": EPOCH},
+        {
+            "accessKey": entry.key,
+            "permissions": "SPOT_DEAL_READ,SPOT_ACCOUNT_READ",
+            "status": "VALID",
+            "remainingValidity": -999,
+        },
+        {
+            "accountType": "SPOT",
+            "balances": [
+                {"asset": "FIRO", "free": "44.25", "locked": "2"},
+                {"asset": "OTHER", "free": "88", "locked": "0"},
+            ],
+        },
+        {"code": 0, "data": {"makerCommission": 0, "takerCommission": 0.0005}},
+        [
+            {
+                "symbol": "FIROUSDT",
+                "side": "BUY",
+                "price": "0.55",
+                "origQty": "12",
+                "executedQty": "2",
+                "time": EPOCH,
+            }
+        ],
+        [
+            {
+                "symbol": "FIROUSDT",
+                "isBuyer": False,
+                "price": "0.58",
+                "qty": "2",
+                "commission": "0.00058",
+                "commissionAsset": "USDT",
+                "time": EPOCH,
+            }
+        ],
+    ]
+
+
+def response_bytes(value):
+    body = json.dumps(value).encode()
+    return f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = sample()
+        self.enterContext(patch.object(api, "_recent", deque()))
+        self.enterContext(patch.object(api, "_retry_at", 0))
+        self.enterContext(patch.object(api, "mexc_tls"))
+        self.client = self.enterContext(patch.object(api, "_Connection")).return_value
+        self.response = self.client.getresponse.return_value.__enter__.return_value
+        self.response.status = 200
+        self.response.length = 0
+        self.data = fixtures(self.entry)
+        self.response.read.side_effect = lambda *_: json.dumps(self.data.pop(0)).encode()
+
+    def wire(self):
+        """Exercise real HTTP request/response framing above an in-memory TLS socket."""
+        self.enterContext(patch.object(api, "_Connection", _Connection))
+        self.enterContext(patch.object(api, "mexc_socket"))
+        sock = Mock(spec=api._ReadSocket)
+
+        class Stream(RawIOBase):
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                return api._ReadSocket.recv_into(sock, buffer)
+
+        api.mexc_tls.return_value.wrap_socket.return_value = sock
+        sock.makefile.side_effect = lambda *_: BufferedReader(Stream())
+        sock.sendall.side_effect = lambda data: api._ReadSocket.sendall(sock, data)
+        send = self.enterContext(patch.object(ssl.SSLSocket, "sendall"))
+        read = self.enterContext(patch.object(ssl.SSLSocket, "recv_into"))
+        return sock, send, read
+
+    def test_only_signed_reads_and_no_secrets_in_results(self):
+        result = api.read_account(self.entry, Event())
+        self.assertEqual(result.balances, (("FIRO", D("44.25"), D(2)), ("USDT", None, None)))
+        self.assertEqual(result.orders[0][4], 2)
+        self.assertEqual(result.fills[0][1], "SELL")
+        self.assertEqual(result.taker, D("0.0005"))
+        for field in (self.entry.key, self.entry.secret, "OTHER"):
+            self.assertFalse(field in str(vars(result)))
+        routes = []
+        for call in self.client.request.call_args_list:
+            method, path = call.args
+            self.assertEqual(method, "GET")
+            endpoint, _, query = path.partition("?")
+            routes.append(endpoint)
+            headers = call.kwargs["headers"]
+            self.assertFalse(self.entry.secret in str(call))
+            if endpoint.endswith("/time"):
+                self.assertNotIn("X-MEXC-APIKEY", headers)
+                continue
+            self.assertTrue(headers["X-MEXC-APIKEY"] == self.entry.key)
+            unsigned, signature = query.rsplit("&signature=", 1)
+            self.assertTrue(
+                hmac.compare_digest(
+                    signature,
+                    hmac.digest(self.entry.secret.encode(), unsigned.encode(), "sha256").hex(),
+                )
+            )
+            params = parse_qs(unsigned)
+            self.assertEqual(params["recvWindow"], ["5000"])
+            self.assertGreaterEqual(int(params["timestamp"][0]), EPOCH)
+            if endpoint.endswith("apiKeyInfo"):
+                self.assertTrue(params["accessKey"] == [self.entry.key])
+            elif not endpoint.endswith("/account"):
+                self.assertEqual(params["symbol"], ["FIROUSDT"])
+        self.assertEqual(
+            routes,
+            [
+                "/api/v3/" + name
+                for name in ("time", "apiKeyInfo", "account", "tradeFee", "openOrders", "myTrades")
+            ],
+        )
+
+    def test_write_scope_and_unrecognized_key_info_block_later_calls(self):
+        for changes in (
+            {"permissions": "SPOT_ACCOUNT_READ,SPOT_DEAL_READ,SPOT_DEAL_WRITE"},
+            {"permissions": "SPOT_ACCOUNT_READ,SPOT_DEAL_READ,SPOT_WITHDRAW_WRITE"},
+            {"permissions": ""},
+            {"status": "FROZEN"},
+            {"remainingValidity": 0},
+            {"remainingValidity": "0"},
+            {"remainingValidity": -1},
+            {"remainingValidity": None},
+            {"accessKey": sample().key},
+        ):
+            self.data = fixtures(self.entry)
+            self.data[1].update(changes)
+            self.client.reset_mock()
+            with self.assertRaises(api.MexcError):
+                api.read_account(self.entry, Event())
+            self.assertEqual(self.client.request.call_count, 2)
+
+    def test_fixed_public_request_allowlist(self):
+        self.assertEqual(set(api._PUBLIC), {"time", "depth", "exchangeInfo", "defaultSymbols"})
+        self.assertEqual(
+            set(api._PRIVATE), {"account", "apiKeyInfo", "tradeFee", "openOrders", "myTrades"}
+        )
+        for name in ("order", "openOrders", "account", "time?trade=1", "../withdraw", "userDataStream"):
+            with self.assertRaises(api.MexcError):
+                api.public_get(name)
+        self.client.request.assert_not_called()
+        api.public_get("depth")
+        self.assertEqual(
+            self.client.request.call_args.args, ("GET", "/api/v3/depth?symbol=FIROUSDT&limit=5000")
+        )
+
+    def test_account_check_cancel_and_bad_response(self):
+        flag = Event()
+        flag.set()
+        with self.assertRaises(api.MexcError):
+            api.read_account(self.entry, flag)
+        self.client.request.assert_not_called()
+        self.data[-1][0]["symbol"] = "OTHER"
+        with self.assertRaisesRegex(api.MexcError, "Unrecognized"):
+            api.read_account(self.entry, Event())
+
+    def test_reject_conflicting_fee_pair_and_extra_fills(self):
+        account, fee, orders, fills = self.data[2:]
+        fee["data"]["takerCommission"] = D(".0005")
+        for response in (fee, fee["data"]):
+            for symbol in (None, "", "OTHERUSDT"):
+                response["symbol"] = symbol
+                with self.subTest(symbol=symbol), self.assertRaises(ValueError):
+                    api._parse(account, fee, orders, fills, EPOCH)
+            response["symbol"] = "FIROUSDT"
+        self.assertEqual(len(api._parse(account, fee, orders, fills * 50, EPOCH).fills), 50)
+        with self.assertRaises(ValueError):
+            api._parse(account, fee, orders, fills * 51, EPOCH)
+
+    def test_reject_invalid_balance_assets_but_allow_unreported_assets(self):
+        account, fee, orders, fills = self.data[2:]
+        for asset in (None, 0, " ", []):
+            account["balances"][0]["asset"] = asset
+            with self.subTest(asset=asset), self.assertRaises(ValueError):
+                api._parse(account, fee, orders, fills, EPOCH)
+        account["balances"].pop(0)
+        self.assertEqual(
+            api.read_account(self.entry, Event()).balances,
+            (("FIRO", None, None), ("USDT", None, None)),
+        )
+
+    def test_last_request_has_only_remaining_time_and_late_results_are_discarded(self):
+        with patch.object(api, "time") as clock, patch.object(api, "_Connection") as connection:
+            clock.monotonic.return_value = 0
+            connection.return_value = self.client
+
+            def delayed(*_):
+                clock.monotonic.return_value = (24 / 5) * (7 - len(self.data))
+                return json.dumps(self.data.pop(0)).encode()
+
+            self.response.read.side_effect = delayed
+            with self.assertRaisesRegex(api.MexcError, "timed out"):
+                api.read_account(self.entry, Event())
+            self.assertEqual(connection.call_args.kwargs["timeout"], 1)
+            self.assertEqual(self.client.request.call_count, 6)
+
+    def test_trickling_body_cannot_extend_account_deadline(self):
+        sock, send, read = self.wire()
+        clock = self.enterContext(patch.object(api, "time"))
+        clock.monotonic.return_value = 0
+        parts = [response_bytes(data) for data in self.data[:-1]]
+        parts.append(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+
+        def drip(buffer):
+            # Five fast-enough responses consume 24 s. Then the server
+            # dribbles one byte every 125 ms, never triggering idle timeout.
+            if read.call_count <= 5:
+                clock.monotonic.return_value = 24 * read.call_count / 5
+            else:
+                if read.call_count == 6:
+                    sock.close.reset_mock()
+                clock.monotonic.return_value += 0.125
+            chunk = parts.pop(0) if parts else b" "
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+        read.side_effect = drip
+        with self.assertRaisesRegex(api.MexcError, "timed out"):
+            api.read_account(self.entry, Event())
+        self.assertEqual(clock.monotonic.return_value, 25)
+        self.assertEqual(send.call_count, 6)
+        self.assertTrue(sock.close.called)
+
+    def test_cancel_during_tls_prevents_signed_dispatch(self):
+        sock, send, read = self.wire()
+        cancelled = Event()
+
+        def time_response(buffer):
+            chunk = response_bytes(self.data[0])
+            buffer[: len(chunk)] = chunk
+            return len(chunk)
+
+        def handshake(*args, **kwargs):
+            if send.called:
+                cancelled.set()
+            return sock
+
+        read.side_effect = time_response
+        api.mexc_tls.return_value.wrap_socket.side_effect = handshake
+        with self.assertRaisesRegex(api.MexcError, "canceled"):
+            api.read_account(self.entry, cancelled)
+        self.assertEqual(send.call_count, 1)
+        self.assertNotIn(b"X-MEXC-APIKEY", send.call_args.args[0])
+
+    def test_cancel_during_stalled_headers_stops_the_reader(self):
+        _, send, read = self.wire()
+        cancelled = Event()
+
+        def stall(buffer):
+            cancelled.set()
+            raise TimeoutError
+
+        read.side_effect = stall
+        with self.assertRaisesRegex(api.MexcError, "canceled"):
+            api.read_account(self.entry, cancelled)
+        self.assertEqual((send.call_count, read.call_count), (1, 1))
+
+    def test_resolver_cannot_outlive_reader_budget_and_start_a_connection(self):
+        release, started = Event(), Event()
+        resolvers = []
+
+        def slow_resolver(*args, **kwargs):
+            resolvers.append(current_thread())
+            if len(resolvers) == 2:
+                started.set()
+            release.wait(5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+
+        with (
+            mexc_network(),
+            patch("socket.getaddrinfo", side_effect=slow_resolver),
+            patch("socket.socket") as create,
+        ):
+            try:
+                for _ in range(2):
+                    with self.assertRaises(TimeoutError):
+                        mexc_socket("api.mexc.com", 0.05)
+                self.assertTrue(started.wait(1))
+                with self.assertRaisesRegex(TimeoutError, "still pending"):
+                    mexc_socket("api.mexc.com", 0.05)
+            finally:
+                release.set()
+                for resolver in resolvers:
+                    resolver.join(1)
+                    self.assertFalse(resolver.is_alive())
+            self.assertEqual(len(resolvers), 2)
+            create.assert_not_called()
+
+    def test_no_redirect_or_error_echo_and_shared_throttling(self):
+        self.response.status = 302
+        with self.assertRaisesRegex(api.MexcError, "302"):
+            api.public_get("depth")
+        self.assertEqual(self.client.request.call_count, 1)
+        self.response.read.assert_not_called()
+        self.response.status = 429
+        self.response.getheader.return_value = "25"
+        with self.assertRaises(api.MexcError) as raised:
+            api.public_get("time")
+        self.assertEqual(raised.exception.retry_after, 25)
+        with self.assertRaises(api.MexcError):
+            api.read_account(self.entry, Event())
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_invalid_payloads_and_errors_are_redacted(self):
+        for fault in (OSError(self.entry.secret), b'{"code":0,"code":1}', b"x" * (api._LIMIT + 1)):
+            self.response.read.side_effect = [fault]
+            with self.assertRaises(api.MexcError) as raised:
+                api.public_get("time")
+            self.assertFalse(self.entry.secret in str(raised.exception))
+            self.assertFalse(self.entry.key in str(raised.exception))
+
+    def test_only_dns_bound_public_hosts_use_tls(self):
+        self.assertTrue(mexc_tls().check_hostname)
+        self.assertEqual(mexc_tls().verify_mode, ssl.CERT_REQUIRED)
+        with patch("socket.getaddrinfo") as resolve, patch("socket.socket") as create:
+            with self.assertRaises(PermissionError):
+                mexc_socket("api.mexc.com", 5)
+            with mexc_network():
+                with self.assertRaises(PermissionError):
+                    mexc_socket("other.invalid", 5)
+                resolve.assert_not_called()
+                resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+                with self.assertRaises(OSError):
+                    mexc_socket("api.mexc.com", 5)
+                create.assert_not_called()
+                resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+                with mexc_socket("api.mexc.com", 5):
+                    create.return_value.connect.assert_called_once_with(("1.1.1.1", 443))
+            with self.assertRaises(PermissionError):
+                mexc_socket("api.mexc.com", 5)
