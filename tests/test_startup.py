@@ -1,15 +1,42 @@
 """Profile validation happens before the worker or desk starts."""
 
 import os
+import subprocess
+import sys
+import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from firomm.__main__ import main
+from tools import build_release
 
 
 class StartupTests(unittest.TestCase):
+    def test_release_tag_must_match_even_when_unsigned(self):
+        version = tomllib.loads((build_release.ROOT / "pyproject.toml").read_text(encoding="utf8"))[
+            "project"
+        ]["version"]
+        build_release.check_release_tag(f"v{version}")
+        for tag in (version, f"v{version}0", f"v{version}-rc"):
+            with (
+                self.subTest(tag=tag),
+                patch.dict(os.environ, SIGNPATH_ENABLED="false", RELEASE_TAG=tag),
+                patch.object(build_release.platform, "machine") as machine,
+                self.assertRaisesRegex(SystemExit, "Expected release tag"),
+            ):
+                build_release.main()
+            machine.assert_not_called()
+
+    def test_smoke_mode_requires_a_fresh_profile_and_usable_desk(self):
+        profile = Path(self.enterContext(TemporaryDirectory())).resolve() / "smoke"
+        command = [sys.executable, "-m", "firomm", "--smoke-test", "--profile", profile]
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        subprocess.run(command, env=env, check=True, timeout=30)
+        self.assertTrue(build_release.profile_ready(profile / "desk.sqlite"))
+        self.assertEqual(subprocess.run(command, check=False, env=env, timeout=30).returncode, 2)
+
     def assert_rejected(self, *args):
         with (
             patch("sys.argv", ["firomm", *args]),

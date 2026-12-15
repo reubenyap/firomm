@@ -31,6 +31,8 @@ The [desktop workflow](https://github.com/reubenyap/firomm/actions/workflows/des
 
 ## Release checks
 
+Both platform builds reject release tags that do not match the exact project version prefixed with `v`, including unsigned builds. The extracted app must show the first setup page with its next button enabled and pass the SQLite check. The archive includes the Python license and installed package metadata and notices in `notices`. Review the actual archive for additional native library notices and corresponding source before publication.
+
 Only version tag pushes request signing. Main, pull request and manual runs stay unsigned. The workflow keeps the signing input as `Unsigned-FiroPaper-Windows-x64.zip`. Check the tag, commit, changes, artifact and workflow run in SignPath before approving. The action waits up to two hours for approval. A refusal, timeout, missing configuration or failed signature check blocks the draft. Investigate the failed step before retrying.
 
 Download the final `FiroPaper-Windows-x64.zip` and `SHA256SUMS` from the successful run. Compare the checksum and extract the ZIP into a fresh folder. From that folder run:

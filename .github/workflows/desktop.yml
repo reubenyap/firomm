@@ -46,6 +46,8 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: uv run --locked --offline python -m unittest discover -v
       - name: Package, extract and launch
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
         run: uv run --locked --offline python tools/build_release.py
       - name: Reserve the release filename for signed builds
         id: signing

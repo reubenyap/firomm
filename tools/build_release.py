@@ -6,8 +6,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
+import tomllib
 from contextlib import closing
+from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,6 +26,7 @@ resource = None
 a = Analysis(
     [str(src / "__main__.py")],
     datas=[(str(Path.cwd() / "LICENSE"), "."),
+           (str(Path(SPECPATH) / "notices"), "notices"),
            (str(src / "presets.v1.json"), "firomm"),
            (str(src / "fixtures/spot.v1.json"), "firomm/fixtures")],
     excludes=["PySide6.QtNetwork"],
@@ -59,6 +61,52 @@ if sys.platform == "darwin":
 """
 
 
+def check_release_tag(tag):
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
+    if tag != f"v{version}":
+        raise SystemExit(f"Expected release tag v{version}, got {tag!r}.")
+
+
+def collect_notices(folder):
+    folder.mkdir()
+    base = Path(sys.base_prefix)
+    python_license = base / "LICENSE.txt"
+    if not python_license.is_file():
+        python_license = (
+            base / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "LICENSE.txt"
+        )
+    shutil.copyfile(python_license, folder / "Python-LICENSE.txt")
+    # Keep installed wheel notices with their package and exact version.
+    for name in (
+        "PySide6-Essentials",
+        "shiboken6",
+        "cryptography",
+        "cffi",
+        "pycparser",
+        "protobuf",
+        "websockets",
+        "pyinstaller",
+    ):
+        dist = distribution(name)
+        target = folder / f"{name}-{dist.version}"
+        target.mkdir()
+        for path in dist.files or ():
+            if len(path.parts) < 2 or not path.parts[0].endswith(".dist-info") or ".." in path.parts:
+                continue
+            # Wheel license directories can contain arbitrarily named texts
+            # and nested notices. Preserve their layout and legacy root files.
+            if (
+                path.parts[1] == "licenses"
+                or path.name == "METADATA"
+                or path.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))
+            ):
+                destination = target.joinpath(*path.parts[1:])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(dist.locate_file(path), destination)
+        if not (target / "METADATA").is_file():
+            raise RuntimeError(f"Missing package metadata for {name}.")
+
+
 def profile_ready(database):
     if not database.is_file():
         return False
@@ -78,28 +126,20 @@ def profile_ready(database):
 
 def smoke_test(executable, profile):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    database = profile / "desk.sqlite"
-    process = subprocess.Popen([executable, "--profile", profile], cwd=profile.parent, env=env)
-    try:
-        deadline = time.monotonic() + 30
-        while not profile_ready(database):
-            if process.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError("The packaged application failed to initialize its profile.")
-            time.sleep(0.1)
-        time.sleep(2)
-        if process.poll() is not None:
-            raise RuntimeError("The packaged application exited during startup.")
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
+    subprocess.run(
+        [executable, "--profile", profile, "--smoke-test"],
+        cwd=profile.parent,
+        env=env,
+        timeout=30,
+        check=True,
+    )
+    if not profile_ready(profile / "desk.sqlite"):
+        raise RuntimeError("The packaged application failed to initialize its profile.")
 
 
 def main():
+    if tag := os.environ.get("RELEASE_TAG"):
+        check_release_tag(tag)
     target = {
         ("win32", "amd64"): "Windows-x64",
         ("darwin", "arm64"): "macOS-arm64",
@@ -113,6 +153,7 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=build) as tmp:
         work = Path(tmp).resolve()
+        collect_notices(work / "notices")
         spec = work / "FiroPaper.spec"
         spec.write_text(SPEC, encoding="utf8")
         subprocess.run(
