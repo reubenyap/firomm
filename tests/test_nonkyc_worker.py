@@ -173,7 +173,9 @@ class NonKycWorker(unittest.TestCase):
 
     def test_venue_minimum_overrides_profitable_price_difference(self):
         self.compare(replace(self.rules, min_value=D(40)))
-        self.assertTrue(all("minimum" in r[-1] for r in self.sheet("Scanner")))
+        rows = self.sheet("Scanner")
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all("minimum" in r[-1] for r in rows))
 
     def test_sell_limit_must_meet_minimum_even_when_the_sweep_would_pay_more(self):
         self.compare()
@@ -193,6 +195,7 @@ class NonKycWorker(unittest.TestCase):
         self.compare()
         self.ms = 500
         self.send(self.w.comparison, replace(self.upper, at=500))
+        self.assertEqual(self.view().live_deadline, 2)
         self.assertTrue(self.sheet("Scanner"))
         self.ms = 501
         self.send(self.w.comparison, replace(self.upper, at=501))

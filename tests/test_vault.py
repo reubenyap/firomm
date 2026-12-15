@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from firomm.model import VENUES
@@ -217,6 +218,26 @@ class VaultTests(unittest.TestCase):
         self.assertFalse(self.vault.unlocked)
         self.assertEqual(self.path.read_bytes(), restored)
         self.assertEqual(list(self.profile.iterdir()), [self.path])
+
+    def test_first_save_keeps_published_state_when_staging_cleanup_fails(self):
+        self.vault.unlock(self.phrase, create=True)
+        posix = SimpleNamespace(**{**vars(os), "name": "posix"})
+        with (
+            patch("firomm.vault.os", posix),
+            patch.object(Path, "unlink", side_effect=PermissionError("cleanup failed")),
+        ):
+            warning = self.vault.save(self.venue, self.entry)
+        self.assertIn("encrypted temporary file", warning)
+        self.assertEqual(self.vault.get(self.venue), self.entry)
+        [staged] = self.profile.glob(".firomm-vault-*.tmp")
+        self.assertEqual(staged.read_bytes(), self.path.read_bytes())
+        self.assert_redacted(staged.read_bytes())
+        reopened = Vault(self.profile)
+        reopened.unlock(self.phrase)
+        self.assertEqual(reopened.get(self.venue), self.entry)
+        self.vault.save(VENUES[1], self.entry)
+        reopened.unlock(self.phrase)
+        self.assertEqual(reopened.get(VENUES[1]), self.entry)
 
     def test_linkless_first_save_is_exclusive_and_only_writes_ciphertext(self):
         data = self.create()

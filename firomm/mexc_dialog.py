@@ -43,12 +43,13 @@ def _utc(at):
 
 
 class AccountDialog(QDialog):
-    def __init__(self, parent, profile, venue):
+    def __init__(self, parent, profile, venue, *, feed_current):
         super().__init__(parent)
         if venue not in _READERS:
             raise ValueError("Choose a supported venue for read-only access.")
         self.profile = profile
         self.venue = venue
+        self.feed_current = feed_current
         self.setWindowTitle(f"{venue}   /   Read-only account")
         self.resize(750, 460)
         self.cancelled = Event()
@@ -143,6 +144,9 @@ class AccountDialog(QDialog):
             return
         if self.permission and not self.permission.isChecked():
             return
+        if not self.feed_current():
+            self.reject()
+            return
         vault = Vault(self.profile)
         try:
             if not vault.exists():
@@ -162,6 +166,10 @@ class AccountDialog(QDialog):
         finally:
             vault.lock()
             self.clear()
+        # Passphrase derivation blocks the UI timer and can outlast the book.
+        if not self.feed_current():
+            self.reject()
+            return
         self.status.setText(f"Reading {self.venue}…")
         self.set_busy(True)
         self.timeout.start()

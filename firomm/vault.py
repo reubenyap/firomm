@@ -157,11 +157,12 @@ class Vault:
         return self._entries.get(venue)
 
     def save(self, venue: str, entry: Entry):
+        """Save the entry and return any warning about post-save cleanup."""
         with _WRITES:
             self.get(venue)
             if not isinstance(entry, Entry):
                 raise VaultError("Invalid API fields.")
-            self._commit({**self._entries, venue: entry})
+            return self._commit({**self._entries, venue: entry})
 
     def remove(self, venue: str):
         with _WRITES:
@@ -199,6 +200,8 @@ class Vault:
         # mkstemp-style creation is exclusive and owner-only on POSIX.
         # Always stage ciphertext on the same volume for atomic replacement.
         staged = None
+        published = False
+        warning = ""
         try:
             with NamedTemporaryFile(
                 dir=self.path.parent, prefix=".firomm-vault-", suffix=".tmp", delete=False
@@ -210,19 +213,29 @@ class Vault:
             self._check_current()
             if self._saved is not None:
                 os.replace(staged, self.path)
+                staged = None
             else:
                 # Publish a new vault only if the destination is still absent.
                 # Windows rename fails if it exists. POSIX rename overwrites.
                 try:
                     if os.name == "nt":
                         os.rename(staged, self.path)
+                        staged = None
                     else:
                         _link_or_create(staged, self.path, data)
                 except FileExistsError:
                     self.lock()
                     raise VaultError("Vault changed on disk. Unlock it again.") from None
+            self._saved = data
+            self._entries = entries
+            published = True
         finally:
             if staged is not None:
-                staged.unlink(missing_ok=True)
-        self._saved = data
-        self._entries = entries
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the original error on failure. Once published, the
+                    # vault is current even if a second encrypted copy remains.
+                    if published:
+                        warning = "Could not remove the encrypted temporary file from this profile."
+        return warning

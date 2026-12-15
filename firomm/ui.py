@@ -331,6 +331,7 @@ class Setup(QFrame):
         super().__init__()
         self.send = send
         self.request_id = 0
+        self.attempt_id = 0
         self.live_venue = ""
         self.live_book = None
         self.setObjectName("setup")
@@ -612,6 +613,10 @@ class Setup(QFrame):
                     field.setFocus()
                     raise ValueError("Enter half-widths in bp separated by commas.")
                 values[key] = tuple(map(Decimal, parts))
+            elif key == "buy_budget" and field.text() == decimal_text(self.config.buy_budget):
+                # A derived headroom can exceed the precision of manual input.
+                # Reuse the exact saved limit until the operator changes it.
+                values[key] = self.config.buy_budget
             elif not field.text().strip() and key in (
                 "basis",
                 "max_qty",
@@ -683,13 +688,17 @@ class Setup(QFrame):
             self.send(Command("preview", self.draft, request_id=self.request_id))
         elif self.next.isEnabled():
             self.next.setEnabled(False)
-            self.send(Command("start", self.draft, request_id=self.request_id))
+            self.attempt_id += 1
+            self.send(
+                Command("start", self.draft, request_id=self.request_id, attempt_id=self.attempt_id)
+            )
 
 
 class Window(QMainWindow):
     def __init__(self, worker: Worker):
         super().__init__()
         self.worker = worker
+        self.clock = worker.clock
         self.view = None
         self.account_dialog = None
         self.setWindowTitle("FIRO / USDT   ·   Paper desk")
@@ -889,10 +898,19 @@ class Window(QMainWindow):
         ):
             self.worker.send(Command("connect", path=venue))
 
+    def account_ready(self):
+        return (
+            self.account.isEnabled()
+            and self.view.live_deadline is not None
+            and self.clock() <= self.view.live_deadline
+        )
+
     def read_account(self):
-        if not self.account.isEnabled():
+        if not self.account_ready():
             return
-        dialog = self.account_dialog = AccountDialog(self, self.worker.profile, self.view.live_venue)
+        dialog = self.account_dialog = AccountDialog(
+            self, self.worker.profile, self.view.live_venue, feed_current=self.account_ready
+        )
         try:
             dialog.exec()
         finally:
@@ -943,8 +961,31 @@ class Window(QMainWindow):
         )
 
     def poll(self):
-        view = self.worker.poll()
+        update = self.worker.poll()
+        view = update or self.view
         if view is None:
+            return
+        # A blocked worker cannot publish the next stale-book notification.
+        # Expire even an already queued view before displaying its prices.
+        expired = view.live_deadline is not None and self.clock() > view.live_deadline
+        if expired:
+            view = replace(
+                view,
+                live_ready=False,
+                live_book=None,
+                live_deadline=None,
+                live_status="Prices expired. Waiting for updated market data.",
+                metrics=tuple((name, "Unavailable") for name, _ in view.metrics),
+                tables=tuple(
+                    replace(t, rows=())
+                    if t.name in ("Venues", "Candidates", "Ladder", "Scanner")
+                    else t
+                    for t in view.tables
+                ),
+                review_prompt="",
+                message="",
+            )
+        elif update is None:
             return
         previous, self.view = self.view, view
         self.show_feed(view, previous)
@@ -958,7 +999,9 @@ class Window(QMainWindow):
                     tab, not comparing or self.tabs.tabText(tab) in ("Overview", "Ladder", "Scanner")
                 )
             self.tabs.setCurrentIndex(self.tabs.indexOf(self.sheets["Scanner"]) if comparing else 0)
-        if comparing:
+        if expired and view.status == "Running":
+            self.status.setText("Awaiting update")
+        elif comparing:
             self.status.setText("Monitoring" if view.live_ready else "Waiting")
         else:
             self.status.setText("Running · buys held" if held else view.status)
@@ -984,7 +1027,7 @@ class Window(QMainWindow):
         stamp = view.live_book.at if watching and view.live_book else view.now
         self.utc.setText(
             ""
-            if comparing or (watching and not view.live_ready)
+            if expired or comparing or (watching and not view.live_ready)
             else datetime.fromtimestamp(stamp / 1000, UTC).strftime("%d %b %H:%M:%S UTC")
         )
         self.notice.setText(view.message)
@@ -1004,6 +1047,7 @@ class Window(QMainWindow):
                 self.setup.preview.setPlainText(view.preview)
             self.setup.next.setEnabled(
                 matched
+                and view.start_reply == self.setup.attempt_id
                 and bool(view.preview)
                 and view.valid
                 and (not self.setup.live or view.live_ready)
@@ -1095,9 +1139,14 @@ class Window(QMainWindow):
 
     def review_stop(self):
         # A scheduled session can end while the confirmation dialog is open.
-        prompt = self.view.review_prompt
-        if prompt and self.confirm(prompt) and prompt == self.view.review_prompt:
-            self.worker.send(Command("review"))
+        displayed = self.view
+        if (
+            displayed.review_prompt
+            and self.confirm(displayed.review_prompt)
+            and displayed.session == self.view.session
+            and displayed.review_prompt == self.view.review_prompt
+        ):
+            self.worker.send(Command("review", session=displayed.session))
 
     def manage_keys(self):
         venue = self.view.live_venue or self.view.config.venue

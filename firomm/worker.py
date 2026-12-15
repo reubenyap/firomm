@@ -2,7 +2,7 @@
 
 import time
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -55,11 +55,7 @@ class Market:
         if engine.config.live and engine.control != "Stopped":
             engine.live_tick(max(now, engine.now), "disconnect")
 
-    def update(self, engine, clock):
-        if self.failed:
-            return
-        now = int(clock() * 1000) + self.offset
-        active = engine.config.live and engine.control != "Stopped"
+    def available(self, engine, now, active):
         failure = ""
         if not self.feed.is_alive():
             # A terminal refusal may have been dropped from a full queue.
@@ -71,9 +67,19 @@ class Market:
             self.rules = None
             self.invalidate(engine, now, failure)
             self.feed.stop()
+            return False
+        return True
+
+    def update(self, engine, clock):
+        if self.failed:
             return
+        active = engine.config.live and engine.control != "Stopped"
         for _ in range(self.queue.qsize()):
             event = self.queue.get_nowait()
+            # The preceding tick may have blocked on a synchronous checkpoint.
+            now = int(clock() * 1000) + self.offset
+            if not self.available(engine, now, active):
+                return
             if isinstance(event, str):
                 self.invalidate(engine, now, event)
                 self.rules = None
@@ -96,8 +102,6 @@ class Market:
             if active and self.rules != engine.live_rules:
                 continue
             at = event.at + self.offset
-            if at > now:
-                now = int(clock() * 1000) + self.offset
             # Preserve source deadlines and execution times even if the
             # simulation clock has advanced since the reader queued the event.
             expires = at + MAX_FEED_AGE
@@ -139,10 +143,34 @@ class Market:
                     self.book = None
                     self.generation += 1
                     self.status = f"Book invalid. Waiting for a new {self.venue} snapshot."
+        now = int(clock() * 1000) + self.offset
+        if not self.available(engine, now, active):
+            return
+        # New events, including disconnects, can arrive while this batch
+        # commits. Process them before advancing past their receipt times.
+        if not self.queue.empty():
+            return
         if self.book and now > self.book.valid_until:
             self.invalidate(engine, now, f"{self.venue} depth stale. Waiting for a fresh book.")
         if active and now > engine.now and (self.book or engine.config.scheduled):
             engine.live_tick(now)
+
+
+@dataclass
+class _ReplaySetup:
+    started: float
+    wall: float
+    heartbeat: float | None
+    beats: list[float] = field(default_factory=list)
+
+    def healthy(self, finished, after):
+        samples = [self.started, *self.beats, finished]
+        return (
+            self.heartbeat is not None
+            and samples[1] - self.heartbeat <= 3
+            and all(0 <= b - a <= 2 for a, b in pairwise(samples))
+            and abs(after - self.wall - (finished - self.started)) <= 2
+        )
 
 
 class Worker(Thread):
@@ -152,7 +180,7 @@ class Worker(Thread):
         self.clock = clock
         self.wall = wall
         self.commands = Queue()
-        self._setup_beats = None
+        self._setup = None
         self.views = Queue(maxsize=1)
         self.preview_digest = None
         self.request_id = 0
@@ -188,6 +216,7 @@ class Worker(Thread):
             for m in markets
             if m.book and not m.overflow.is_set() and m.book.at <= now <= m.book.valid_until
         }
+        deadline = min(((b.valid_until - primary.offset) / 1000 for b in books.values()), default=None)
         if not self.comparison:
             return {
                 "live_venue": primary.venue,
@@ -196,10 +225,12 @@ class Worker(Thread):
                 else "Waiting for fresh depth.",
                 "live_ready": bool(books),
                 "live_book": books.get(primary.venue),
+                "live_deadline": deadline,
                 "live_generation": primary.generation,
             }
         return {
             "live_venue": "Compare",
+            "live_deadline": deadline,
             "live_status": "   /   ".join(
                 f"{m.venue} live" if m.venue in books else f"{m.venue} {m.status}" for m in markets
             ),
@@ -226,9 +257,9 @@ class Worker(Thread):
     def send(self, command: Command):
         # Record arrival on the UI thread. A long recording hash can keep
         # the worker from processing an otherwise healthy heartbeat queue.
-        beats = self._setup_beats
-        if command.action == "heartbeat" and beats is not None:
-            beats.append(self.clock())
+        setup = self._setup
+        if command.action == "heartbeat" and setup is not None:
+            setup.beats.append(self.clock())
         self.commands.put(command)
 
     def poll(self):
@@ -369,6 +400,8 @@ class Worker(Thread):
                         or candidate.tape.preview_digest != self.preview_digest
                     ):
                         raise ValueError("Opening data changed. Preview again.")
+                    if self._setup and not self._setup.healthy(self.clock(), self.wall()):
+                        raise ValueError("Clock or UI interrupted. Replay was not started.")
                 candidate.start()
             except Exception:
                 if candidate:
@@ -388,6 +421,12 @@ class Worker(Thread):
         elif cmd.action == "record":
             self.recording(cmd.path)
         else:
+            if cmd.action == "review" and (
+                cmd.session != e.session
+                or self.comparison
+                or (self.market and (not e.config.live or self.market.venue != e.config.venue))
+            ):
+                raise ValueError("Return to the stopped session before reviewing its loss stop.")
             if e.config.live and cmd.action in ("resume", "exit"):
                 self.live_book()
             if e.control == "Ready":
@@ -430,6 +469,7 @@ class Worker(Thread):
     def loop(self):
         now = last = heartbeat = self.clock()
         start_ready = last
+        start_reply = 0
         then = wall = self.wall()
         # After a restart use UTC once to account for downtime. Never let a
         # subsequent wall-clock correction finish or freeze a running schedule.
@@ -456,6 +496,7 @@ class Worker(Thread):
                         preview=self.text,
                         valid=self.preview_digest is not None,
                         request_id=self.request_id,
+                        start_reply=start_reply,
                         preview_config=self.request,
                         message=self.message,
                         **self.market_view(),
@@ -510,6 +551,8 @@ class Worker(Thread):
                             e.warm_until = max(e.warm_until, e.now + 5000)
                     heartbeat = now
             elif cmd:
+                if cmd.action == "start":
+                    start_reply = cmd.attempt_id
                 if (
                     cmd.action in ("preview", "start")
                     and cmd.config
@@ -517,7 +560,7 @@ class Worker(Thread):
                     and not self.market
                     and e.status in ("Ready", "Stopped")
                 ):
-                    self._setup_beats = []
+                    self._setup = _ReplaySetup(now, wall, heartbeat)
                 try:
                     if cmd.action in ("start", "resume", "exit") and (
                         heartbeat is None or (cmd.action != "resume" and now < start_ready)
@@ -529,22 +572,18 @@ class Worker(Thread):
                 except (ValueError, ArithmeticError, OSError) as exc:
                     self.message = str(exc)
                 finally:
-                    beats, self._setup_beats = self._setup_beats, None
+                    setup, self._setup = self._setup, None
                 dirty = True
-                if beats is not None and heartbeat is not None:
+                if setup is not None and heartbeat is not None:
                     # Exclude verified preparation time from the replay clock.
                     # Keep normal interlocks on sleep, clock skew or a stalled UI.
                     finished, after = self.clock(), self.wall()
-                    samples = [now, *beats, finished]
-                    if (
-                        samples[1] - heartbeat <= 3
-                        and all(0 <= b - a <= 2 for a, b in pairwise(samples))
-                        and abs(after - wall - (finished - now)) <= 2
-                    ):
-                        if beats:
-                            heartbeat = beats[-1]
+                    if setup.healthy(finished, after):
+                        if setup.beats:
+                            heartbeat = setup.beats[-1]
                         last, then = finished, after
                         continue
+                    heartbeat = None
                 if self.engine is not e:
                     last, then = now, wall
                     continue

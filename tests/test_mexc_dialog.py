@@ -7,7 +7,7 @@ from collections import deque
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, current_thread
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -32,7 +32,7 @@ class AccountDialogTests(unittest.TestCase):
         vault.unlock(self.phrase, create=True)
         vault.save("MEXC", self.entry)
         vault.lock()
-        self.dialog = AccountDialog(None, self.profile, "MEXC")
+        self.dialog = AccountDialog(None, self.profile, "MEXC", feed_current=lambda: True)
         self.addCleanup(self.dialog.close)
         self.dialog.show()
         self.enterContext(patch("socket.getaddrinfo", side_effect=AssertionError("No DNS")))
@@ -76,12 +76,14 @@ class AccountDialogTests(unittest.TestCase):
         self.assertFalse(d.status.text())
 
     def test_close_prevents_further_signed_requests(self):
-        started, release, finished = Event(), Event(), Event()
+        started, release = Event(), Event()
+        reader = None
 
         def wait_for_close(*args):
+            nonlocal reader
+            reader = current_thread()
             started.set()
             release.wait(3)
-            finished.set()
             return json.dumps(fixtures(self.entry)[0]).encode()
 
         self.response.read.side_effect = wait_for_close
@@ -92,12 +94,28 @@ class AccountDialogTests(unittest.TestCase):
         d.reject()
         self.assertTrue(d.cancelled.is_set())
         release.set()
-        self.wait(finished.is_set)
+        reader.join(timeout=3)
+        self.assertFalse(reader.is_alive())
         self.assertEqual(self.http.request.call_count, 1)
         self.assertFalse(d.poller.isActive())
 
+    def test_expiry_before_or_during_unlock_cancels_the_read(self):
+        d = self.dialog
+        for freshness in ([False], [True, False]):
+            with (
+                self.subTest(freshness=freshness),
+                patch.object(d, "feed_current", side_effect=freshness),
+                patch("firomm.mexc_dialog.Thread") as reader,
+            ):
+                d.show()
+                d.phrase.setText(self.phrase)
+                d.read.click()
+                reader.assert_not_called()
+                self.assertFalse(d.isVisible() or d.phrase.text() or d.poller.isActive())
+                self.assertTrue(d.cancelled.is_set())
+
     def test_nonkyc_requires_its_own_key_and_new_confirmation_for_each_read(self):
-        d = AccountDialog(None, self.profile, "NonKYC")
+        d = AccountDialog(None, self.profile, "NonKYC", feed_current=lambda: True)
         self.addCleanup(d.close)
         d.show()
         self.assertIn("NonKYC", d.windowTitle())
@@ -147,7 +165,7 @@ class AccountDialogTests(unittest.TestCase):
 
     def test_no_account_lookup_in_compare_mode(self):
         with self.assertRaises(ValueError):
-            AccountDialog(None, self.profile, "Compare")
+            AccountDialog(None, self.profile, "Compare", feed_current=lambda: True)
 
     def test_hide_and_restore_starts_a_fresh_locked_session(self):
         d = self.dialog

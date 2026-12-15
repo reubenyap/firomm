@@ -7,6 +7,7 @@ from decimal import Decimal
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -32,10 +33,12 @@ class DesktopTests(unittest.TestCase):
         )
         self.app = QApplication.instance() or QApplication([])
         self.profile = Path(self.enterContext(TemporaryDirectory()))
+        # Run after shutdown and deferred dialog deletion, before unpatching.
+        self.addCleanup(self.check_guards)
         self.addCleanup(self.close_window)
         self.open_window()
 
-    def tearDown(self):
+    def check_guards(self):
         self.socket.assert_not_called()
         self.dns.assert_not_called()
         self.errors.assert_not_called()
@@ -128,6 +131,42 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(setup.next.isEnabled())
         self.wait(setup.next.isEnabled)
         self.assertGreater(w.view.request_id, previous.request_id)
+
+    def test_pending_start_ignores_a_queued_preview_until_its_own_reply(self):
+        w = self.window
+        setup = w.setup
+        setup.next.click()
+        setup.next.click()
+        self.wait(setup.next.isEnabled)
+        preview = w.view
+        with patch.object(setup, "send") as send:
+            setup.next.click()
+            with patch.object(self.worker, "poll", return_value=preview):
+                w.poll()
+            self.assertFalse(setup.next.isEnabled())
+            setup.next.click()
+            send.assert_called_once()
+            first = send.call_args.args[0]
+        self.assertGreater(first.attempt_id, 0)
+        # A rejected attempt permits retry with the original valid preview.
+        self.worker.send(replace(first, request_id=first.request_id + 1))
+        self.wait(setup.next.isEnabled)
+        self.assertEqual(w.view.start_reply, first.attempt_id)
+        setup.next.click()
+        self.wait(lambda: w.view.status == "Running")
+        self.assertGreater(w.view.start_reply, first.attempt_id)
+        self.assertNotIn("Preview the current settings", w.notice.text())
+
+    def test_saved_automatic_headroom_round_trips_without_rounding(self):
+        setup = self.window.setup
+        setup.fields["budget"].setText("1000.0000000000000001")
+        original = setup.read()
+        self.assertEqual(original.buy_budget, Decimal("50.000000000000000005"))
+        setup.reset(original, saved=True)
+        self.assertFalse(setup.advanced.isChecked())
+        self.assertEqual(setup.read(), original)
+        setup.fields["buy_budget"].setText("49")
+        self.assertEqual(setup.read().buy_budget, 49)
 
     def test_scheduled_limits_and_protection(self):
         w = self.window
@@ -231,7 +270,7 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(w.account.isEnabled())
             with patch("firomm.ui.AccountDialog") as account:
                 w.account.click()
-                account.assert_called_once_with(w, self.profile, "NonKYC")
+                account.assert_called_once_with(w, self.profile, "NonKYC", feed_current=w.account_ready)
             w.setup.templates["Buyback"].click()
             w.setup.next.click()
             w.setup.next.click()
@@ -293,6 +332,15 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(w.sheets["Orders"].rowCount() or w.sheets["Fills"].rowCount())
         self.assertFalse(w.account.isEnabled() or w.keys.isEnabled())
         self.assertFalse(w.record.isEnabled() or w.export.isEnabled())
+        live = w.view
+        with patch.object(self.worker, "poll", return_value=live):
+            with patch.object(w, "clock", return_value=live.live_deadline + 0.01):
+                w.poll()
+                self.assertFalse(w.view.live_ready or scanner.rowCount())
+                self.assertFalse(w.sheets["Ladder"].rowCount())
+                self.assertEqual(w.cards[0][1].text(), "Unavailable")
+            w.poll()
+            self.assertTrue(w.view.live_ready and scanner.rowCount())
         nonkyc.call_args.args[0]("No depth")
         self.wait(lambda: not w.view.live_ready)
         self.assertFalse(scanner.rowCount())
@@ -406,6 +454,45 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("Review required", w.notice.text())
         self.assertTrue(w.configure.isEnabled())
 
+    def test_review_requires_the_same_visible_portfolio(self):
+        w = self.window
+        books = list(islice(demo(), 3))
+        crash = [
+            replace(
+                book,
+                seq=book.seq + 1,
+                at=book.at + 1000,
+                bids=((Decimal(".449"), Decimal(5000)),),
+                asks=((Decimal(".451"), Decimal(5000)),),
+            )
+            for book in books
+        ]
+        path = self.profile / "loss.jsonl"
+        record(path, books + crash, permitted=True)
+        w.setup.source.setCurrentIndex(1)
+        w.setup.file.setText(str(path))
+        w.setup.permission.setChecked(True)
+        self.start("Observe")
+        self.wait(lambda: w.view.status == "Stopped")
+        previous = w.view
+        self.assertTrue(w.review.isEnabled())
+
+        def change_session(prompt):
+            w.view = replace(previous, session=previous.session + 1)
+            return True
+
+        with patch.object(w, "confirm", change_session), patch.object(self.worker, "send") as send:
+            w.review.click()
+            send.assert_not_called()
+        w.view = previous
+        self.connect_market("NonKYC")
+        self.assertFalse(w.sheets["Balances"].rowCount())
+        self.assertFalse(w.view.review_prompt or w.review.isEnabled())
+        w.feed.click()
+        self.wait(lambda: not w.view.live_status)
+        self.assertEqual(w.view.review_prompt, previous.review_prompt)
+        self.assertTrue(w.review.isEnabled() and w.sheets["Balances"].rowCount())
+
     def test_live_schedule_defaults_and_stale_book(self):
         w = self.window
         setup = w.setup
@@ -499,6 +586,46 @@ class DesktopTests(unittest.TestCase):
             with patch.object(w, "worker") as updates:
                 updates.poll.return_value = live
                 w.poll()
+
+    def test_prices_expire_on_the_ui_while_the_worker_is_blocked(self):
+        w = self.window
+        self.connect_market()
+        self.start("Protected range")
+        started, release = Event(), Event()
+
+        def slow_export(*args):
+            started.set()
+            release.wait(10)
+
+        with (
+            patch("firomm.worker.export", side_effect=slow_export),
+            patch.object(w, "save_path", return_value=str(self.profile / "fills.csv")),
+        ):
+            try:
+                w.export.click()
+                self.wait(started.is_set)
+                self.assertTrue(w.account_ready())
+                dialog = w.account_dialog = AccountDialog(
+                    w, self.profile, "MEXC", feed_current=w.account_ready
+                )
+                dialog.show()
+                with patch.object(w, "clock", return_value=w.view.live_deadline + 0.01):
+                    with patch("firomm.ui.AccountDialog") as account:
+                        w.read_account()
+                        account.assert_not_called()
+                    self.wait(lambda: not w.view.live_ready)
+                    self.assertTrue(dialog.cancelled.is_set())
+                    self.assertFalse(
+                        w.account.isEnabled() or w.loss.isEnabled() or w.resume.isEnabled()
+                    )
+                    self.assertFalse(w.sheets["Ladder"].rowCount() or w.depth.isVisible())
+                    self.assertFalse(w.sheets["Venues"].rowCount())
+                    self.assertIn("expired", w.feed_status.text())
+                    self.assertNotEqual(w.status.text(), "Running")
+                    self.assertTrue(w.stop.isEnabled() and w.emergency.isEnabled())
+            finally:
+                w.account_dialog = None
+                release.set()
 
     def test_access_note_updates_with_unchanged_venue(self):
         sheet = self.window.sheets["Venues"]
@@ -594,6 +721,44 @@ class DesktopTests(unittest.TestCase):
         dialog.unlock.click()
         self.assertTrue(dialog.vault.unlocked)
         self.assertFalse(dialog.phrase.text() or dialog.confirm.text())
+
+    def test_minimized_vault_returns_to_unlock_and_displays_save_warnings(self):
+        w = self.window
+        d = KeyDialog(w, self.profile, w.view.config.venue, w.view.mode)
+        self.addCleanup(d.close)
+        d.show()
+        phrase = os.urandom(24).hex()
+        save = d.vault.save
+
+        def saved_with_warning(*args):
+            save(*args)
+            return "Temporary file remains."
+
+        for creating in (True, False):
+            with self.subTest(creating=creating):
+                d.phrase.setText(phrase)
+                if creating:
+                    d.confirm.setText(phrase)
+                d.unlock.click()
+                self.assertTrue(d.vault.unlocked)
+                d.key.setText(os.urandom(24).hex())
+                d.showMinimized()
+                self.wait(lambda: not d.vault.unlocked)
+                d.showNormal()
+                self.wait(d.phrase.isVisible)
+                self.assertFalse(d.save.isEnabled())
+                self.assertFalse(d.save.isVisible() or d.key.text() or d.timeout.isActive())
+                self.assertEqual(d.creating, creating)
+                if creating:
+                    d.phrase.setText(phrase)
+                    d.confirm.setText(phrase)
+                    d.unlock.click()
+                    d.key.setText(os.urandom(24).hex())
+                    with patch.object(d.vault, "save", side_effect=saved_with_warning):
+                        d.save.click()
+                    self.assertIn("saved encrypted", d.status.text())
+                    self.assertIn("Temporary file remains.", d.status.text())
+                    self.assertFalse(d.vault.unlocked)
 
     def test_locked_dialog_masks_and_requires_confirmation(self):
         w = self.window

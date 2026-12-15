@@ -140,6 +140,7 @@ class KeyDialog(QDialog):
 
     def lock(self):
         self.clear_fields()
+        self.pages.widget(1).setEnabled(False)
         self.pages.setCurrentIndex(0)
         self.lock_now.hide()
         self.unlock.setEnabled(False)
@@ -186,6 +187,7 @@ class KeyDialog(QDialog):
         finally:
             self.phrase.setText("")
             self.confirm.setText("")
+        self.pages.widget(1).setEnabled(True)
         self.pages.setCurrentIndex(1)
         self.lock_now.show()
         self.load()
@@ -212,8 +214,12 @@ class KeyDialog(QDialog):
                 raise VaultError("Confirm replacement or deletion first.")
             if delete:
                 self.vault.remove(venue)
+                message = f"{venue} entry removed locally."
             else:
-                self.vault.save(venue, Entry(self.key.text(), self.secret.text()))
+                warning = self.vault.save(venue, Entry(self.key.text(), self.secret.text()))
+                message = f"{venue} saved encrypted. Vault locked."
+                if warning:
+                    message += " " + warning
         except VaultError as exc:
             if not self.vault.unlocked:
                 self.lock()
@@ -224,9 +230,7 @@ class KeyDialog(QDialog):
             self.status.setText("Local vault update failed. Check the file and available disk space.")
             return
         self.lock()
-        self.status.setText(
-            f"{venue} entry removed locally." if delete else f"{venue} saved encrypted. Vault locked."
-        )
+        self.status.setText(message)
 
     def event(self, event):
         if event.type() == QEvent.WindowDeactivate and hasattr(self, "timeout"):
@@ -234,5 +238,5 @@ class KeyDialog(QDialog):
         return super().event(event)
 
     def hideEvent(self, event):
-        self.clear_fields()
+        self.lock()
         super().hideEvent(event)

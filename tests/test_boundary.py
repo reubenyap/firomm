@@ -72,8 +72,9 @@ for network, dial, host, other_dial, other_host in (
             continue
         raise AssertionError('unapproved request during a read')
     answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
-    with patch("socket.getaddrinfo", return_value=answer), patch.object(socket.socket, "connect"):
+    with patch("socket.getaddrinfo", return_value=answer), patch.object(socket.socket, "connect") as connect:
         with dial(host, 2) as raw:
+            connect.assert_called_once_with(answer[0][-1])
             with client_tls().wrap_socket(raw, server_hostname=host, do_handshake_on_connect=False):
                 pass
 """
@@ -358,8 +359,9 @@ for network, dial, host, other_dial, other_host in (
                 self.assertTrue(e.account.latch)
                 self.assertTrue(e.account.stale)
                 self.assertIsNone(e.tape.next)
+                review = Command("review", session=e.session)
                 with self.assertRaisesRegex(ValueError, "reconcile"):
-                    worker.handle(Command("review"))
+                    worker.handle(review)
                 e.advance(e.now + 500)
                 self.assertEqual(e.status, "Stopped")
                 self.assertTrue(e.account.latch)
@@ -369,7 +371,15 @@ for network, dial, host, other_dial, other_host in (
                 peak, opening = e.account.peak, e.account.opening
                 basis = e.ledgers[cfg.venue].lots[0].cost
                 loss = e.account.latch
-                worker.handle(Command("review"))
+                with self.assertRaisesRegex(ValueError, "session"):
+                    worker.handle(replace(review, session=e.session + 1))
+                with patch("firomm.worker.Market"):
+                    worker.handle(Command("connect", path="Compare"))
+                    with self.assertRaisesRegex(ValueError, "session"):
+                        worker.handle(review)
+                    worker.handle(Command("disconnect"))
+                self.assertEqual(e.account.latch, loss)
+                worker.handle(review)
                 self.assertFalse(e.account.latch)
                 self.assertEqual((e.account.peak, e.account.opening), (peak, opening))
                 self.assertEqual(e.ledgers[cfg.venue].lots[0].cost, basis)
@@ -390,11 +400,18 @@ for network, dial, host, other_dial, other_host in (
             worker = Worker(Path(tmp), clock=lambda: clock[0], wall=lambda: clock[0])
             worker.start()
 
-            def wait(status, valid=False):
+            def wait(status, valid=False, *, request=None, reply=None, after=None):
                 limit = monotonic() + 3
                 while monotonic() < limit:
                     view = worker.poll()
-                    if view and view.status == status and view.valid == valid:
+                    if (
+                        view
+                        and view.status == status
+                        and view.valid == valid
+                        and (request is None or view.request_id == request)
+                        and (reply is None or view.start_reply == reply)
+                        and (after is None or view.now > after)
+                    ):
                         return view
                     sleep(0.01)
                 self.fail(f"Expected {status}")
@@ -405,26 +422,27 @@ for network, dial, host, other_dial, other_host in (
                 worker.send(Command("preview", c))
                 wait("Ready", True)
                 clock[0] = 10
-                worker.send(Command("start", c))
-                self.assertIn("interrupted", wait("Ready", True).message)
-                for _ in range(6):
+                worker.send(Command("start", c, attempt_id=1))
+                self.assertIn("interrupted", wait("Ready", True, reply=1).message)
+                for request in range(1, 7):
                     clock[0] += 1
                     worker.send(Command("heartbeat"))
-                    worker.send(Command("preview", c))
-                    wait("Ready", True)
-                worker.send(Command("start", c))
-                wait("Running")
+                    worker.send(Command("preview", c, request_id=request))
+                    wait("Ready", True, request=request)
+                worker.send(Command("start", c, request_id=6, attempt_id=2))
+                wait("Running", reply=2)
                 clock[0] = 30
-                self.assertIn("interrupted", wait("Paused").message)
+                paused = wait("Paused")
+                self.assertIn("interrupted", paused.message)
                 clock[0] += 1
                 worker.send(Command("heartbeat"))
-                view = wait("Paused")
+                view = wait("Paused", after=paused.now)
                 self.assertNotIn("Reconciling", view.message)
                 worker.send(Command("resume"))
-                wait("Suspended")
+                view = wait("Suspended")
                 for _ in range(3):
                     clock[0] += 1
-                    wait("Suspended")
+                    view = wait("Suspended", after=view.now)
                 clock[0] += 1
                 self.assertIn("interrupted", wait("Paused").message)
                 worker.send(Command("resume"))

@@ -248,6 +248,8 @@ class Command:
     config: Config | None = None
     path: str = ""
     request_id: int = 0
+    attempt_id: int = 0
+    session: int = 0
 
 
 @dataclass(frozen=True)
@@ -283,3 +285,6 @@ class View:
     hedge_waiting: bool = False
     hedge_remaining_ms: int = 0
     review_prompt: str = ""
+    session: int = 0
+    start_reply: int = 0
+    live_deadline: float | None = None

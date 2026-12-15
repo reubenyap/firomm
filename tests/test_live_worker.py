@@ -40,13 +40,19 @@ class ReplaySetupTests(unittest.TestCase):
             return file_digest(*args)
 
         worker.send(Command("preview", config))
-        worker.send(Command("start", config))
+        worker.send(Command("start", config, attempt_id=7))
         worker.send(Command("heartbeat"))
         worker.send(Command("close"))
         with patch("firomm.venues.file_digest", side_effect=slow_hash):
             worker.run()
         self.assertEqual(calls, 2)
-        return worker.poll()
+        view = worker.poll()
+        self.assertEqual(view.start_reply, 7)
+        if failure:
+            with closing(Store(profile)) as store:
+                self.assertIsNone(store.read())
+                self.assertEqual(store.db.execute("SELECT count(*) FROM journal").fetchone()[0], 0)
+        return view
 
     def test_slow_preview_and_start_do_not_advance_or_pause_the_replay(self):
         view = self.setup_with_delay()
@@ -56,7 +62,7 @@ class ReplaySetupTests(unittest.TestCase):
         for failure in ("lost heartbeat", "wall jump"):
             with self.subTest(failure=failure):
                 view = self.setup_with_delay(failure)
-                self.assertEqual((view.status, view.now), ("Paused", EPOCH))
+                self.assertEqual((view.status, view.session), ("Ready", 0))
                 self.assertIn("interrupted", view.message)
 
 
@@ -139,6 +145,7 @@ class LiveWorkerTests(unittest.TestCase):
         b = e.books["MEXC"]
         self.assertEqual((b.at, b.valid_until), (EPOCH + 1500, EPOCH + 1600))
         self.assertEqual(self.w.market.book.at, EPOCH + 1300)
+        self.assertEqual(self.w.market_view()["live_deadline"], 1.6)
         self.time = 1600
         self.assertEqual(self.w.live_book().valid_until, EPOCH + 1600)
         self.time = 1601
@@ -158,6 +165,67 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertEqual(len(e.broker.executions), 1)
         self.assertEqual(e.broker.executions[0]["at"], EPOCH + 300)
         self.assertEqual(e.now, EPOCH + 500)
+
+    def check_slow_save(self, split):
+        e = self.launch()
+        self.time = 200
+        self.publish()
+        self.time = 1000
+        self.publish(replace(self.first, at=1000))
+        self.time = 2100
+        fresh = replace(self.first, at=2050, seq=self.first.seq + 1)
+        late = LiveTrade("MEXC", "sell", D(".54"), D(4), 2100, 300)
+        commit = self.w.store.commit
+
+        def delayed(*args, **kwargs):
+            commit(*args, **kwargs)
+            self.time = 2400
+
+        with patch.object(self.w.store, "commit", side_effect=delayed):
+            if split:
+                self.publish(fresh)
+                self.publish(late)
+            else:
+                self.publish(fresh, late)
+        self.assertEqual(self.time, 2400)
+        self.assertEqual(e.status, "Paused")
+        self.assertFalse(e.broker.executions or e.broker.active)
+        self.assertFalse(list(self.w.store.fills(e.session)))
+        self.assertEqual(self.w.store.read()["control"], "Paused")
+
+    def test_slow_save_rechecks_next_event_in_same_batch(self):
+        self.check_slow_save(split=False)
+
+    def test_slow_save_rechecks_next_event_in_split_batch(self):
+        self.check_slow_save(split=True)
+
+    def test_gap_arriving_during_last_save_precedes_pending_exit_deadline(self):
+        e = self.launch()
+        e.command("pause")
+        self.time = 1000
+        self.publish(replace(self.first, at=1000))
+        self.time = 2350
+        self.publish()
+        e.command(
+            "exit",
+            replace(self.cfg, exit_confirmed=True, exit_qty=D(10), exit_price=D(".54"), exit_loss=D(1)),
+        )
+        self.assertEqual(e.broker.active[0].arrival, EPOCH + 2500)
+        self.time = 2400
+        commit = self.w.store.commit
+
+        def delayed(*args, **kwargs):
+            commit(*args, **kwargs)
+            self.w.market.publish("Gap")
+            self.time = 2550
+
+        with patch.object(self.w.store, "commit", side_effect=delayed):
+            self.publish(replace(self.first, at=2400, seq=self.first.seq + 1))
+        self.assertEqual(self.time, 2550)
+        self.publish()
+        self.assertIsNone(self.w.market.book)
+        self.assertFalse(e.broker.executions or e.broker.active or e.ledgers["MEXC"].reserves)
+        self.assertFalse(list(self.w.store.fills(e.session)))
 
     def test_stale_execution_does_not_fill_even_when_receipt_and_depth_are_fresh(self):
         e = self.launch()
@@ -227,12 +295,18 @@ class LiveWorkerTests(unittest.TestCase):
         view = self.run_loop((1000, "heartbeat"), (1000, "close"))
         self.assertEqual((view.status, view.now), ("Paused", EPOCH + 1000))
 
+    def test_healthy_reader_accepts_the_same_pending_trade(self):
+        e = self.launch()
+        self.time = 500
+        self.publish(LiveTrade("MEXC", "sell", D(".54"), D(100), 500, 500))
+        self.assertTrue(e.broker.executions)
+
     def test_dead_reader_discards_pending_trades_and_reconnect_notice(self):
         e = self.launch()
         self.time = 500
         self.feed.return_value.is_alive.return_value = False
         self.feed.return_value.stop_reason = ""
-        self.publish(Trade("MEXC", "sell", D(".54"), D(100), 500), "Reconnecting.")
+        self.publish(LiveTrade("MEXC", "sell", D(".54"), D(100), 500, 500), "Reconnecting.")
         self.assertTrue(self.w.market.failed)
         self.assertIn("reader stopped", self.w.market.status)
         self.assertEqual(e.status, "Paused")
@@ -360,7 +434,7 @@ class LiveWorkerTests(unittest.TestCase):
         self.time = 500
         self.publish()
         self.time = 2100
-        self.publish(Trade("MEXC", "sell", D(".54"), D(100), self.time))
+        self.publish(LiveTrade("MEXC", "sell", D(".54"), D(100), self.time, self.time))
         self.assertFalse(e.broker.executions)
         self.assertFalse(e.broker.active)
         self.assertEqual(e.status, "Paused")
@@ -387,7 +461,7 @@ class LiveWorkerTests(unittest.TestCase):
         e = self.launch()
         self.time = 500
         self.publish()
-        burst = [Trade("MEXC", "sell", D(".54"), D(100), 500)] * 130
+        burst = [LiveTrade("MEXC", "sell", D(".54"), D(100), 500, 500)] * 130
         self.publish(*burst)
         self.assertEqual(e.status, "Paused")
         self.assertFalse(e.broker.executions)
