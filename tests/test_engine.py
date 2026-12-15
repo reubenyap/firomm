@@ -86,6 +86,43 @@ class ExecutionLiquidityTests(unittest.TestCase):
         self.assertTrue(route.reason)
 
 
+class RequoteTests(unittest.TestCase):
+    """A refresh replaces only the orders that no longer match the plan."""
+
+    def run_desk(self, trades=(), shift="0", **changes):
+        book = opening()[0]
+        later = [move(book, EPOCH + t, shift if t > 2000 else "0") for t in range(1000, 121000, 1000)]
+        events = sorted([book, *later, *trades], key=lambda event: event.at)
+        e = Engine(replace(PROTECTED, single=True, **changes), events=events)
+        e.start()
+        e.advance(EPOCH + 1000)
+        return e, {o.q.side: o.id for o in e.broker.active}
+
+    def test_unchanged_prices_keep_their_queue_position(self):
+        e, first = self.run_desk()
+        self.assertEqual(set(first), {"buy", "sell"})
+        e.advance(EPOCH + 120000)
+        self.assertEqual({o.q.side: o.id for o in e.broker.active}, first)
+
+    def test_filled_bid_returns_while_the_ask_rests(self):
+        bid = opening()[0].bids[0][0] * D(".99")
+        e, first = self.run_desk([Trade("MEXC", "sell", bid, D(100000), EPOCH + 2500)])
+        e.advance(EPOCH + 20000)
+        now = {o.q.side: o.id for o in e.broker.active}
+        self.assertEqual(e.broker.orders[first["buy"]].state, "filled")
+        self.assertEqual(now["sell"], first["sell"])
+        self.assertNotIn(now["buy"], first.values())
+
+    def test_price_move_replaces_only_the_drifted_side(self):
+        # A 0.556 basis pins the ask at its protected floor, above the planned width.
+        e, first = self.run_desk(shift="-0.0017", basis=D(".556"))
+        e.advance(EPOCH + 20000)
+        now = {o.q.side: o for o in e.broker.active}
+        self.assertEqual(now["sell"].id, first["sell"])
+        self.assertNotEqual(now["buy"].id, first["buy"])
+        self.assertLess(now["buy"].q.price, e.broker.orders[first["buy"]].q.price)
+
+
 class EngineTests(unittest.TestCase):
     def test_oldest_protected_lot_includes_unknown_starting_basis(self):
         e = Engine(replace(PROTECTED, basis=None))

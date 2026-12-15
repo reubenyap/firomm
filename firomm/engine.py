@@ -183,6 +183,7 @@ class Engine:
         self.warm_until = 0
         self.caution = False
         self.reprice = 0
+        # ponytail: unused since per-order requoting. Kept so older builds can read checkpoints.
         self.last_ref = D(0)
         self.pair = []
         self.residual = D(0)
@@ -846,7 +847,7 @@ class Engine:
             self.skipped = (self.reason,)
             self.routes = ()
             return
-        mid, single = trusted
+        _, single = trusted
         c = self.config.local()
         ledger = self.ledgers[c.venue]
         typical = self.shocks[c.venue].typical or depth(self.books[c.venue])
@@ -921,19 +922,34 @@ class Engine:
             self.broker.cancel(self.now, [o for o in active if o.q.side == "buy"])
         if self.now < self.reprice:
             return
-        if active:
-            if (
-                self.last_ref
-                and abs(mid / self.last_ref - 1) < D(".002")
-                and all(self.now - o.created < 90000 for o in active)
-            ):
-                self.reprice = self.now + 15000
-                return
-            self.broker.cancel(self.now)
+        # Keep each resting order that still matches the plan, so it retains its
+        # queue position. An unchanged price can rest indefinitely. Up to 20 bp
+        # of drift is tolerated for 90 seconds. One step absorbs size rounding.
+        missing, stale = list(self.candidates), []
+        for o in active:
+            drift = D(".002") if self.now - o.created < 90000 else 0
+            match = next(
+                (
+                    q
+                    for q in missing
+                    if not o.cancel_at
+                    and q.side == o.q.side
+                    and (q.price == o.q.price or abs(q.price / o.q.price - 1) < drift)
+                    and (o.q.qty - o.done) * o.q.price <= (q.qty + venues.RULES[q.venue].step) * q.price
+                ),
+                None,
+            )
+            if match:
+                missing.remove(match)
+            else:
+                stale.append(o)
+        if stale:
+            self.broker.cancel(self.now, stale)
             return
-        for quote in self.candidates:
+        # The plan assumed no bot orders. A level that cannot fit beside the
+        # kept ones is logged as rejected and retried at the next refresh.
+        for quote in missing:
             self.broker.submit([quote], c, self.ledgers, self.books, self.now, typical)
-        self.last_ref = mid
         self.reprice = self.now + 15000
 
     def _valid_live(self, now, event):
@@ -1002,7 +1018,6 @@ class Engine:
         )
         self.shocks[self.config.venue].healthy_since = None
         self.last_trade.clear()
-        self.last_ref = D(0)
         if not self.config.scheduled:
             self.reprice = 0
 
