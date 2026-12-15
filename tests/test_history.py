@@ -27,6 +27,24 @@ class HistoryTests(unittest.TestCase):
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         self.config = preset("Protected range")
 
+    def test_backup_cleanup_still_owns_the_writer_lock(self):
+        Store(self.profile).close()
+        store = Store(self.profile)
+        staging, _ = store.pending_backup
+        unlink = Path.unlink
+
+        def check_lock(path, **kwargs):
+            self.assertEqual(path, staging)
+            with self.assertRaisesRegex(RuntimeError, "Profile busy"), closing(Store(self.profile)):
+                pass
+            unlink(path, **kwargs)
+
+        with patch.object(Path, "unlink", check_lock):
+            store.close()
+        self.assertFalse(staging.exists())
+        with closing(Store(self.profile)) as reopened:
+            reopened.confirm_recovery()
+
     def check_history(self, engine, fills, closed):
         active = [o.id for o in engine.broker.active]
         tables = {t.name: t.rows for t in snapshot(engine).tables}

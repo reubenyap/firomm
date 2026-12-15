@@ -234,10 +234,13 @@ class Store:
         self.upgrade = False
 
     def close(self):
-        if hasattr(self, "db"):
-            self.db.close()
-        self.lock.close()
-        if self.pending_backup:
-            with suppress(OSError):
-                self.pending_backup[0].unlink(missing_ok=True)
-            self.pending_backup = None
+        try:
+            if hasattr(self, "db"):
+                self.db.close()
+            # The next writer will reuse this staging name as soon as we unlock.
+            if self.pending_backup:
+                with suppress(OSError):
+                    self.pending_backup[0].unlink(missing_ok=True)
+                self.pending_backup = None
+        finally:
+            self.lock.close()
