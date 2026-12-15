@@ -223,6 +223,10 @@ def range_plan(
                 if side == "sell":
                     # Use the cheapest free lots first. Require the highest floor
                     # used, even when only a tiny portion of that lot is needed.
+                    # Never raise the price for a dearer lot once the cheaper
+                    # ones cover a minimum order. Quote that smaller size instead.
+                    # ponytail: the dearer lot goes unquoted meanwhile. Add a second
+                    # ask at its floor if resting there matters.
                     free = ZERO
                     for floor, _, amount in sorted(
                         shadow.floors(config, fee, book.venue), key=lambda r: r[0]
@@ -230,6 +234,13 @@ def range_plan(
                         if floor > config.upper:
                             if not free:
                                 raise ValueError(f"Lot floor {floor} above ceiling {config.upper}")
+                            break
+                        cheap = down(free, rules.step)
+                        if (
+                            floor > price
+                            and cheap >= rules.min_qty
+                            and cheap * price >= rules.min_value
+                        ):
                             break
                         price = max(price, floor)
                         free += amount

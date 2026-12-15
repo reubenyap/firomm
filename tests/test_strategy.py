@@ -101,6 +101,21 @@ class RangeTests(TestCase):
         self.assertEqual([q.side for q in plan], ["buy"])
         self.assertIn("known-basis", reasons[0])
 
+    def test_cheap_lots_sell_at_the_planned_price(self):
+        def ask(*extra):
+            ledger = wallet(cfg)
+            for qty in extra:
+                ledger.deposit("cheap", D(qty), D(".5456"), 0)
+            return next(q for q in range_plan(cfg, ledger, books(), 0)[0] if q.side == "sell")
+
+        # The starting lot's 0.5599 floor is above the planned 0.5555 ask.
+        cfg = replace(preset("Protected range"), basis=D(".556"))
+        pinned = ask()
+        self.assertEqual(pinned.price, D(".5599"))
+        self.assertEqual((ask("4").price, ask("4").qty), (D(".5555"), D(4)))
+        # 1.5 FIRO is under the 1 USDT minimum, so it still joins the dearer lot.
+        self.assertEqual(ask("1.5"), pinned)
+
     def test_halve_widen_cap_and_explicit_ordinary_mode(self):
         cfg = Config(ordinary=True)
         plan, _ = range_plan(cfg, wallet(cfg), books(), 0, caution=True)
