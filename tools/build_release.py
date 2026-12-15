@@ -20,20 +20,41 @@ import tomllib
 from pathlib import Path
 
 src = Path.cwd() / "firomm"
+version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
+resource = None
 a = Analysis(
     [str(src / "__main__.py")],
-    datas=[(str(src / "presets.v1.json"), "firomm"),
+    datas=[(str(Path.cwd() / "LICENSE"), "."),
+           (str(src / "presets.v1.json"), "firomm"),
            (str(src / "fixtures/spot.v1.json"), "firomm/fixtures")],
     excludes=["PySide6.QtNetwork"],
 )
 if sys.platform == "win32":
+    from PyInstaller.utils.win32 import versioninfo as vi
+
     # The unused TUIO touch plugin pulls in a native network DLL.
     skip = ("qtuiotouchplugin.dll", "qt6network.dll")
     a.binaries = [row for row in a.binaries if not row[0].lower().endswith(skip)]
-exe = EXE(PYZ(a.pure), a.scripts, name="FiroPaper", console=False, exclude_binaries=True)
+
+    # SignPath checks the product name and version on the executable itself.
+    parts = tuple(map(int, version.split(".")))
+    if len(parts) != 3 or not all(0 <= part <= 65535 for part in parts):
+        raise ValueError("Windows builds require three 16-bit version components.")
+    fixed = (*parts, 0)
+    strings = vi.StringTable("040904B0", [
+        vi.StringStruct("ProductName", "FIRO Paper Desk"),
+        vi.StringStruct("ProductVersion", version),
+        vi.StringStruct("FileDescription", "FIRO Paper Desk"),
+        vi.StringStruct("FileVersion", version),
+        vi.StringStruct("OriginalFilename", "FiroPaper.exe"),
+    ])
+    resource = vi.VSVersionInfo(
+        vi.FixedFileInfo(filevers=fixed, prodvers=fixed),
+        [vi.StringFileInfo([strings]), vi.VarFileInfo([vi.VarStruct("Translation", [1033, 1200])])],
+    )
+exe = EXE(PYZ(a.pure), a.scripts, name="FiroPaper", console=False, exclude_binaries=True, version=resource)
 app = COLLECT(exe, a.binaries, a.datas, name="FiroPaper")
 if sys.platform == "darwin":
-    version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
     BUNDLE(app, name="FiroPaper.app", version=version, bundle_identifier="com.github.reubenyap.firomm")
 """
 

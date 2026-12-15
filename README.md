@@ -2,6 +2,8 @@
 
 A FIRO/USDT paper trading app for Windows and macOS. It opens offline with three synthetic books and the Observe template. Eligible users can opt into MEXC or NonKYC prices, inspect a read-only account snapshot or compare the two markets. All strategy orders, fills and funds are simulated.
 
+FIRO Paper Desk is licensed under the [GNU General Public License, version 3 only](LICENSE). Third-party components retain their own licenses.
+
 ## Run from source
 
 Install [uv](https://docs.astral.sh/uv/) and run these commands from the repository root in PowerShell or a macOS terminal. The initial dependency sync requires internet access. The `--offline` option below applies to uv. The desktop starts disconnected.
@@ -41,11 +43,21 @@ The Qt tests select the offscreen platform, run the actual single-writer worker 
 
 Open a successful run and download `FiroPaper-Windows-x64.zip`, `FiroPaper-macOS-arm64.zip` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroPaper-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroPaper-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroPaper.exe`. The Mac archive contains `FiroPaper.app`.
 
+To uninstall, quit the desk and delete the extracted Windows folder or Mac app. Your [local profile](docs/operator.md), encrypted vault, exports and recordings remain on disk. Back up anything you need before removing them separately. Deleting a local key does not revoke it on the exchange.
+
+## Code signing policy
+
+**Current status.** Windows builds are unsigned while the project prepares its SignPath Foundation application. A checksum alone does not establish publisher identity. After approval, the credit for Windows releases signed through this program will be “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
+
+[@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroPaper/FiroPaper.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
+
+**Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** sends the selected API key and signed read requests to that exchange. The secret stays local. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
+
 ### Prepare a release
 
 After the intended commit passes on `main`, push a version tag such as `v0.4.1` matching the version in `pyproject.toml`. A push of a `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
-These builds use no distributor signing credentials. Before publishing, review Qt and other dependency licenses, include the applicable notices, sign the Windows application, and sign the Mac bundle with Developer ID, notarize and staple it. Repackage and test the signed builds, regenerate `SHA256SUMS` and update the draft assets and notes before publication.
+With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. If any archive changes, regenerate `SHA256SUMS` and update the draft.
 
 ### Build locally
 

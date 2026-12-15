@@ -47,14 +47,97 @@ jobs:
         run: uv run --locked --offline python -m unittest discover -v
       - name: Package, extract and launch
         run: uv run --locked --offline python tools/build_release.py
+      - name: Reserve the release filename for signed builds
+        id: signing
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+        run: |
+          if ($env:ENABLED -eq 'false') { exit 0 }
+          if ($env:ENABLED -ne 'true') { throw 'Set SIGNPATH_ENABLED to true or false.' }
+          Rename-Item -LiteralPath dist/FiroPaper-Windows-x64.zip -NewName Unsigned-FiroPaper-Windows-x64.zip
+          'prefix=Unsigned-' >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/FiroPaper-${{ matrix.target }}.zip
+          path: dist/${{ steps.signing.outputs.prefix }}FiroPaper-${{ matrix.target }}.zip
+          archive: false
+          if-no-files-found: error
+
+  sign:
+    name: Request and verify Windows signing
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.SIGNPATH_ENABLED == 'true'
+    needs: build
+    environment: signpath
+    runs-on: windows-2025
+    timeout-minutes: 135
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # No repository code runs in the job that holds the submitter credential.
+      - name: Identify the tested Windows ZIP in this run
+        id: input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIGURATION: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          if (!$env:CONFIGURATION) { throw 'Select the FIRO Paper Desk artifact configuration.' }
+          $name = 'Unsigned-FiroPaper-Windows-x64.zip'
+          $url = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?name=$name"
+          $ids = @(gh api $url --jq '.artifacts[] | select(.expired == false) | .id')
+          if ($LASTEXITCODE -or $ids.Count -ne 1) { throw 'Expected one unsigned Windows build.' }
+          "artifact=$($ids[0])" >> $env:GITHUB_OUTPUT
+          "version=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_OUTPUT
+      - name: Submit to SignPath and wait for manual approval
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.input.outputs.artifact }}
+          parameters: |
+            version: ${{ toJSON(steps.input.outputs.version) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          skip-decompress: true
+          output-artifact-directory: signed
+      - name: Verify the Authenticode publisher, timestamp and product
+        run: |
+          $zips = @(Get-ChildItem -LiteralPath signed -File -Filter '*.zip')
+          if ($zips.Count -ne 1) { throw 'Expected one signed ZIP.' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
+          $exe = Join-Path $env:RUNNER_TEMP 'FiroPaper.exe'
+          try {
+            $entries = @($archive.Entries | Where-Object FullName -EQ 'FiroPaper/FiroPaper.exe')
+            if ($entries.Count -ne 1) { throw 'Expected exactly one FiroPaper.exe.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe)
+          } finally {
+            $archive.Dispose()
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+              !$signature.TimeStamperCertificate -or
+              $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SignPath Foundation') {
+            throw 'Missing or untrusted SignPath Foundation signature or timestamp.'
+          }
+          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($info.ProductName -cne 'FIRO Paper Desk' -or "v$($info.ProductVersion)" -cne $env:GITHUB_REF_NAME) {
+            throw 'Signed product or version does not match this release.'
+          }
+          Move-Item -LiteralPath $zips[0].FullName -Destination FiroPaper-Windows-x64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: FiroPaper-Windows-x64.zip
           archive: false
           if-no-files-found: error
 
   checksums:
-    needs: build
+    needs: [build, sign]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -75,8 +158,10 @@ jobs:
 
   draft:
     name: Prepare draft release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: checksums
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.checksums.result == 'success'
+    needs: [checksums, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -90,10 +175,15 @@ jobs:
       - name: Verify and attach the tested builds
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
         run: |
           sha256sum --check --strict SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          windows="The Windows build is unsigned."
+          if [[ "$SIGNED" == true ]]; then
+            windows="SignPath Foundation signed FiroPaper.exe for Windows."
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "FIRO Paper Desk $GITHUB_REF_NAME" \
-            --notes "Paper trading only. Windows x64 and Apple silicon builds are unsigned by a distributor. The macOS app is not notarized. Built from $GITHUB_SHA." \
+            --notes "Paper trading only. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
             FiroPaper-Windows-x64.zip FiroPaper-macOS-arm64.zip SHA256SUMS
