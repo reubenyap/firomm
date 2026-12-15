@@ -26,8 +26,8 @@ Read the [operator guide](docs/operator.md) for replay, safeguards, accounting a
 
 ```sh
 uv run --locked python -m unittest discover -v
-uv run --locked ruff check firomm tests
-uv run --locked ruff format --check firomm tests
+uv run --locked ruff check firomm tests tools
+uv run --locked ruff format --check firomm tests tools
 uv run --locked python -m tests.simulation
 git diff --check
 git diff --cached --check
@@ -35,25 +35,25 @@ git diff --cached --check
 
 The Qt tests select the offscreen platform, run the actual single-writer worker in disposable profiles and deny Python sockets and DNS. The report command prints Markdown. Compare its output with `docs/simulation.md` or redirect to a separate file.
 
-## Build locally
+## Desktop builds
 
-Run the sync command first. Run PyInstaller on each target OS with a native Python interpreter for the desired architecture. Use a fresh output directory for each build.
+[GitHub Actions](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) runs the offline suite on Windows x64 and Apple silicon for pull requests to `main`, pushes to `main`, and version tags. For a one-off build, choose **Actions > Desktop builds > Run workflow** and select a branch. Each runner builds a native ZIP, extracts it and launches the packaged application offscreen with a disposable profile.
 
-On macOS, build the app bundle with this command.
+Open a successful run and download `FiroPaper-Windows-x64.zip`, `FiroPaper-macOS-arm64.zip` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroPaper-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroPaper-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroPaper.exe`. The Mac archive contains `FiroPaper.app`.
+
+### Prepare a release
+
+After the intended commit passes on `main`, push a version tag such as `v0.4.1` matching the version in `pyproject.toml`. A push of a `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+
+These builds use no distributor signing credentials. Before publishing, review Qt and other dependency licenses, include the applicable notices, sign the Windows application, and sign the Mac bundle with Developer ID, notarize and staple it. Repackage and test the signed builds, regenerate `SHA256SUMS` and update the draft assets and notes before publication.
+
+### Build locally
+
+Use a native 64-bit Python on Windows x64 or an Apple silicon Mac. The locked Qt wheels require macOS 14 or later. The current [cryptography dependency](https://cryptography.io/en/latest/changelog/#v49-0-0) no longer supports Intel Macs.
 
 ```sh
-uv run --locked pyinstaller --clean --windowed --onedir --name FiroPaper --add-data "firomm/presets.v1.json:firomm" --add-data "firomm/fixtures/spot.v1.json:firomm/fixtures" --exclude-module PySide6.QtNetwork firomm/__main__.py
+uv sync --locked --no-build --managed-python --python 3.11.15
+uv run --locked --offline python tools/build_release.py
 ```
 
-On Windows, excluding the QtNetwork Python binding still collects an unused TUIO touch plugin and its native networking library. These PowerShell commands generate a local build specification and filter out both native files before packaging. Run them from the repository root in a fresh checkout. They replace the generated `FiroPaper.spec`.
-
-```powershell
-uv run --locked --offline pyi-makespec --windowed --onedir --name FiroPaper --add-data "firomm/presets.v1.json:firomm" --add-data "firomm/fixtures/spot.v1.json:firomm/fixtures" --exclude-module PySide6.QtNetwork firomm/__main__.py
-if ($LASTEXITCODE) {throw 'No Windows build specification'}
-$spec = Get-Content -Raw -LiteralPath 'FiroPaper.spec'
-$filter = "a.binaries = [row for row in a.binaries if not row[0].lower().endswith(('qtuiotouchplugin.dll', 'qt6network.dll'))]"
-$spec.Replace('pyz = PYZ(a.pure)', "$filter`npyz = PYZ(a.pure)") | Set-Content -LiteralPath 'FiroPaper.spec' -Encoding utf8
-uv run --locked --offline pyinstaller --log-level WARN --noconfirm FiroPaper.spec
-```
-
-Windows produces `dist/FiroPaper/FiroPaper.exe`. Keep the remaining directory together. Start it with `.\dist\FiroPaper\FiroPaper.exe` in PowerShell. On macOS run `open dist/FiroPaper.app`. The command above builds a local development package. Before public distribution, review Qt and other dependency licenses, include the applicable notices, sign Windows builds and use Developer ID signing, notarization and stapling on macOS. No distributor identity or signing credentials are used here.
+The ZIP goes in `dist/`. Move any previous ZIP of the same name before rebuilding. The packaging script uses a temporary PyInstaller specification and preserves other builds. On Windows it also excludes the unused TUIO plugin and native Qt Network DLL.

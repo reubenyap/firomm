@@ -1,0 +1,132 @@
+"""Build a native desktop ZIP and launch a fresh extraction before publishing it."""
+
+import os
+import platform
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# The spec lives in an isolated build directory. PyInstaller runs from the repository root.
+SPEC = """
+import sys
+import tomllib
+from pathlib import Path
+
+src = Path.cwd() / "firomm"
+a = Analysis(
+    [str(src / "__main__.py")],
+    datas=[(str(src / "presets.v1.json"), "firomm"),
+           (str(src / "fixtures/spot.v1.json"), "firomm/fixtures")],
+    excludes=["PySide6.QtNetwork"],
+)
+if sys.platform == "win32":
+    # The unused TUIO touch plugin pulls in a native network DLL.
+    skip = ("qtuiotouchplugin.dll", "qt6network.dll")
+    a.binaries = [row for row in a.binaries if not row[0].lower().endswith(skip)]
+exe = EXE(PYZ(a.pure), a.scripts, name="FiroPaper", console=False, exclude_binaries=True)
+app = COLLECT(exe, a.binaries, a.datas, name="FiroPaper")
+if sys.platform == "darwin":
+    version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
+    BUNDLE(app, name="FiroPaper.app", version=version, bundle_identifier="com.github.reubenyap.firomm")
+"""
+
+
+def profile_ready(database):
+    if not database.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"journal", "checkpoint", "seen"} <= tables:
+                return False
+            if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise RuntimeError("Packaged profile failed SQLite validation.")
+            return True
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        return False
+
+
+def smoke_test(executable, profile):
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    database = profile / "desk.sqlite"
+    process = subprocess.Popen([executable, "--profile", profile], cwd=profile.parent, env=env)
+    try:
+        deadline = time.monotonic() + 30
+        while not profile_ready(database):
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("The packaged application failed to initialize its profile.")
+            time.sleep(0.1)
+        time.sleep(2)
+        if process.poll() is not None:
+            raise RuntimeError("The packaged application exited during startup.")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=10)
+
+
+def main():
+    target = {
+        ("win32", "amd64"): "Windows-x64",
+        ("darwin", "arm64"): "macOS-arm64",
+    }.get((sys.platform, platform.machine().lower()))
+    if not target or sys.maxsize <= 2**32:
+        raise SystemExit("Use native 64-bit Python on Windows x64 or Apple silicon.")
+    output = ROOT / "dist" / f"FiroPaper-{target}.zip"
+    if output.exists():
+        raise SystemExit(f"Move the existing archive before rebuilding: {output}")
+    build = ROOT / "build/ci"
+    build.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=build) as tmp:
+        work = Path(tmp).resolve()
+        spec = work / "FiroPaper.spec"
+        spec.write_text(SPEC, encoding="utf8")
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "PyInstaller",
+                "--log-level=WARN",
+                "--workpath",
+                work / "work",
+                "--distpath",
+                work / "dist",
+                spec,
+            ],
+            cwd=ROOT,
+            check=True,
+        )
+        archive = work / output.name
+        unpacked = work / "unpacked"
+        if sys.platform == "darwin":
+            # Preserve the app bundle's framework symlinks and executable bits.
+            bundle = work / "dist/FiroPaper.app"
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, archive], check=True)
+            subprocess.run(["ditto", "-x", "-k", archive, unpacked], check=True)
+            executable = unpacked / "FiroPaper.app/Contents/MacOS/FiroPaper"
+        else:
+            shutil.make_archive(str(archive.with_suffix("")), "zip", work / "dist", "FiroPaper")
+            shutil.unpack_archive(archive, unpacked)
+            if any(
+                p.name.lower() in {"qt6network.dll", "qtuiotouchplugin.dll"}
+                for p in unpacked.rglob("*")
+            ):
+                raise RuntimeError("Unexpected Qt networking libraries in Windows archive.")
+            executable = unpacked / "FiroPaper/FiroPaper.exe"
+        smoke_test(executable, work / "profile")
+        output.parent.mkdir(exist_ok=True)
+        archive.rename(output)
+    print(f"Packaged and tested {output}")
+
+
+if __name__ == "__main__":
+    main()
