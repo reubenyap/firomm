@@ -389,6 +389,23 @@ class TransportTests(unittest.TestCase):
                 with mexc_socket("api.mexc.com", 5):
                     create.return_value.connect.assert_called_with(address)
 
+    def test_only_eligible_addresses_count_toward_four_attempts(self):
+        filtered = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))
+        with (
+            patch("socket.getaddrinfo", return_value=[filtered] * 4 + [public] * 5),
+            patch("socket.socket") as create,
+            mexc_network(),
+        ):
+            with mexc_socket("api.mexc.com", 5):
+                create.return_value.connect.assert_called_once_with(public[-1])
+            create.reset_mock()
+            create.return_value.connect.side_effect = OSError
+            with self.assertRaisesRegex(OSError, "No reachable"):
+                mexc_socket("api.mexc.com", 5)
+            self.assertEqual(create.return_value.connect.call_count, 4)
+            self.assertEqual(create.return_value.close.call_count, 4)
+
     def test_only_dns_bound_public_hosts_use_tls(self):
         self.assertTrue(client_tls().check_hostname)
         self.assertEqual(client_tls().verify_mode, ssl.CERT_REQUIRED)

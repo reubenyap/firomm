@@ -187,10 +187,13 @@ class PublicFeedTests(unittest.TestCase):
     def test_blocked_depth_cannot_mask_delta_or_freshen_its_replacement(self):
         self._blocked_refresh("depth")
 
+    def test_superseded_depth_timeout_does_not_drop_current_updates(self):
+        self._blocked_refresh("depth", timeout=True)
+
     def test_blocked_clock_resample_does_not_prevent_updates(self):
         self._blocked_refresh("time")
 
-    def _blocked_refresh(self, route):
+    def _blocked_refresh(self, route, *, timeout=False):
         started, release = Event(), Event()
         self.addCleanup(release.set)
         jobs = []
@@ -205,7 +208,10 @@ class PublicFeedTests(unittest.TestCase):
             if not jobs:
                 return self.data[name]
             started.set()
-            release.wait(5)
+            if not release.wait(5):
+                raise RuntimeError("Test did not release refresh.")
+            if timeout:
+                raise TimeoutError
             if name == "time":
                 return {"serverTime": EPOCH + 1300}
             return dict(self.changed_depth(), lastUpdateId=12)
@@ -243,6 +249,76 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual([b.seq for b in self.events if isinstance(b, Book)], [11, 12, 13])
         self.assertEqual(self.events[2].expires_at, 3900)
         self.assertFalse(any(isinstance(e, str) for e in self.events))
+
+    def test_market_recheck_keeps_reading_depth_and_interrupts_changed_rules(self):
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+        jobs = []
+        refresh = feed.Refresh
+
+        def track(*args):
+            job = refresh(*args)
+            jobs.append(job)
+            return job
+
+        def read(name):
+            if jobs and name == "exchangeInfo":
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("Test did not release market refresh.")
+                self.row["quoteAmountPrecision"] = "2"
+            return self.data[name]
+
+        def delta():
+            self.assertTrue(started.wait(2))
+            self.assertTrue(jobs[-1].is_alive())
+            return change(42, 42, 30200)
+
+        def complete():
+            self.assertEqual(self.events[-1].seq, 42)
+            release.set()
+            jobs[-1].join(2)
+            self.assertFalse(jobs[-1].is_alive())
+
+        self.read.side_effect = read
+        frames = [(10, ack(DEPTH)), (200, ack(DEALS))]
+        for sec in range(1, 31):
+            frames.append((sec * 1000, change(sec + 11, sec + 11, sec * 1000)))
+            if sec % 15 == 0:
+                frames.append((sec * 1000 + 10, ack("PONG")))
+        frames.extend([(30200, delta), (30300, complete), (30400, change(43, 43, 30400))])
+        with patch.object(feed, "Refresh", side_effect=track):
+            self.drive(frames, [change(11, 11, 200)])
+        self.assertEqual([job.route for job in jobs], ["market"])
+        self.assertEqual(
+            [call.args[0] for call in self.read.call_args_list[-2:]], ["defaultSymbols", "exchangeInfo"]
+        )
+        self.assertEqual(jobs[-1].reply.min_value, D(2))
+        self.assertEqual(self.events[-2].seq, 42)
+        self.assertIn("Reconnecting", self.events[-1])
+
+    def test_closed_socket_does_not_hide_rest_refusal(self):
+        for status in (301, 401, 403, 451):
+            with self.subTest(status=status):
+                self.now = 0
+                self.ws.close_code = None
+                self.market = feed.MarketFeed(self.events.append)
+                self.market.cancelled.wait = Mock(side_effect=lambda _: self.market.stop())
+
+                def read(name, status=status):
+                    if name == "depth" and self.now >= 1200:
+                        self.ws.close_code = 1001
+                        raise MexcError("denied", status=status)
+                    return self.data[name]
+
+                self.read.side_effect = read
+                with patch.object(feed.Refresh, "start", feed.Refresh.run):
+                    self.drive(
+                        [(10, ack(DEPTH)), (200, ack(DEALS)), (1200, None)], [change(11, 11, 200)]
+                    )
+                self.assertIn("access refused", self.market.stop_reason)
+                self.assertEqual(self.events[-1], self.market.stop_reason)
+                self.market.cancelled.wait.assert_not_called()
 
     def test_failed_refresh_start_and_close_do_not_stop_retries(self):
         self.ws.close.side_effect = RuntimeError("private detail")

@@ -2,6 +2,8 @@
 
 import json
 import unittest
+from contextvars import copy_context
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal as D
 from threading import Event
@@ -13,8 +15,11 @@ from websockets.http11 import Response
 
 from firomm import nonkyc_feed as feed
 from firomm import venues
-from firomm.model import EPOCH, Book, LiveTrade, Rules
+from firomm.engine import Engine
+from firomm.model import EPOCH, Book, LiveTrade, Rules, preset
+from firomm.reads import read_json
 from firomm.refresh import Refresh
+from firomm.worker import Market
 
 MARKET = {
     "symbol": "FIRO/USDT",
@@ -100,6 +105,8 @@ class NonKycFeedTests(unittest.TestCase):
             )
         )
         self.jobs = []
+        self.timeouts = []
+        self.addCleanup(self.assertEqual, self.timeouts, [])
 
         def track(*args):
             job = Refresh(*args)
@@ -139,6 +146,12 @@ class NonKycFeedTests(unittest.TestCase):
     def finish_job(self):
         self.jobs[-1].join(2)
         self.assertFalse(self.jobs[-1].is_alive())
+
+    def wait_for_release(self, gate):
+        if not gate.wait(5):
+            # Refresh.run redacts exceptions. Surface failures on the test thread.
+            self.timeouts.append("Refresh did not receive its release signal.")
+            raise TimeoutError
 
     def test_rules_require_active_two_sided_market(self):
         self.assertEqual(feed._rules(MARKET, EPOCH), RULES)
@@ -213,15 +226,29 @@ class NonKycFeedTests(unittest.TestCase):
     def test_superseded_temporary_failure_does_not_interrupt_current_depth(self):
         self._supersede_depth(feed.NonKycError("temporary failure", status=500))
 
+    def test_superseded_timeout_does_not_interrupt_current_depth(self):
+        with patch("firomm.reads.time") as clock, self.assertRaises(feed.NonKycError) as timeout:
+            clock.monotonic.side_effect = [0, 0, 5.1]
+            read_json(
+                Mock(), "/depth", {}, error=feed.NonKycError, defer_reads=Mock(), account_time=None
+            )
+        self.assertTrue(timeout.exception.timed_out)
+        self._supersede_depth(timeout.exception)
+
+    def test_superseded_malformed_response_still_interrupts_current_depth(self):
+        self._supersede_depth(feed.NonKycError("invalid response"), interrupts=True)
+
     def test_superseded_service_cooldown_still_interrupts_the_stream(self):
-        self._supersede_depth(feed.NonKycError("cooldown", status=503, retry_after=120))
+        self._supersede_depth(
+            feed.NonKycError("cooldown", status=503, retry_after=120), interrupts=True
+        )
         self.market.cancelled.wait.assert_called_once_with(120)
 
     def test_superseded_access_denial_still_stops_the_stream(self):
-        self._supersede_depth(feed.NonKycError("denied", status=403))
+        self._supersede_depth(feed.NonKycError("denied", status=403), interrupts=True)
         self.assertIn("access refused", self.events[-1])
 
-    def _supersede_depth(self, failure=None):
+    def _supersede_depth(self, failure=None, *, interrupts=False):
         started, release = Event(), Event()
         self.addCleanup(release.set)
         original = self.rest.side_effect
@@ -230,7 +257,7 @@ class NonKycFeedTests(unittest.TestCase):
             if name != "depth":
                 return original(name)
             started.set()
-            release.wait()
+            self.wait_for_release(release)
             if failure:
                 raise failure
             # REST caught up to the new sequence but must not reconfirm it.
@@ -258,13 +285,70 @@ class NonKycFeedTests(unittest.TestCase):
             ]
         )
         self.assertEqual(len(self.jobs), 1)
-        last = str if failure and failure.status in (403, 503) else LiveTrade
+        last = str if interrupts else LiveTrade
         self.assertEqual([type(e) for e in self.events], [Rules, Book, Book, last])
         self.assertEqual(self.events[2].valid_until, 3790)
 
     def test_refresh_cannot_revive_expired_book(self):
         self.drive([(5, TRADES), (10, BOOK), (1010, None), (2001, self.finish_job)])
         self.assertEqual([type(e) for e in self.events], [Rules, Book, str])
+
+    def test_already_completed_refusal_takes_priority_over_expiry(self):
+        def refusal(job):
+            job.reply = feed.NonKycError("denied", status=451)
+
+        with patch.object(Refresh, "start", refusal):
+            self.drive([(5, TRADES), (10, BOOK), (1010, None), (2001, None)])
+        self.assertIn("access refused", self.events[-1])
+        self.market.cancelled.wait.assert_not_called()
+
+    def test_refusal_while_closing_expired_stream_prevents_reconnect(self):
+        release = Event()
+        self.addCleanup(release.set)
+        original = self.rest.side_effect
+
+        def read(name):
+            if name == "depth":
+                self.wait_for_release(release)
+                raise feed.NonKycError("denied", status=451)
+            return original(name)
+
+        def close():
+            release.set()
+            self.finish_job()
+
+        self.ws.close.side_effect = close
+        self.rest.side_effect = read
+        self.drive([(5, TRADES), (10, BOOK), (1010, None), (2001, None)])
+        self.assertIn("access refused", self.events[-1])
+        self.assertEqual(self.market.stop_reason, self.events[-1])
+        self.market.cancelled.wait.assert_not_called()
+
+    def test_closed_socket_does_not_hide_completed_refusal(self):
+        original = self.rest.side_effect
+
+        def read(name):
+            if name == "depth":
+                self.ws.close_code = 1001
+                raise feed.NonKycError("denied", status=403)
+            return original(name)
+
+        self.rest.side_effect = read
+        self.drive([(5, TRADES), (10, BOOK), (1010, None), (1100, self.finish_job)])
+        self.assertIn("access refused", self.events[-1])
+        self.market.cancelled.wait.assert_not_called()
+
+    def test_current_book_timeout_still_interrupts(self):
+        original = self.rest.side_effect
+
+        def read(name):
+            if name == "depth":
+                raise feed.NonKycError("timeout", timed_out=True)
+            return original(name)
+
+        self.rest.side_effect = read
+        self.drive([(5, TRADES), (10, BOOK), (1010, None), (1100, self.finish_job)])
+        self.assertIn("Reconnecting", self.events[-1])
 
     def test_late_reply_cannot_publish_after_stop(self):
         started, release = Event(), Event()
@@ -274,7 +358,7 @@ class NonKycFeedTests(unittest.TestCase):
         def read(name):
             if name == "depth":
                 started.set()
-                release.wait()
+                self.wait_for_release(release)
             return original(name)
 
         def cancel():
@@ -297,7 +381,7 @@ class NonKycFeedTests(unittest.TestCase):
         def read(name):
             if not self.jobs:
                 return original(name)
-            release[name].wait()
+            self.wait_for_release(release[name])
             if name == "time":
                 return {"serverTime": EPOCH + 60050}
             return MARKET
@@ -349,6 +433,64 @@ class NonKycFeedTests(unittest.TestCase):
                 self.stream.receive(
                     update(12, 60, bids=[level("0.54999", 0), level("0.51", "1")], asks=[]), 70
                 )
+
+    def test_snapshot_cannot_publish_more_than_the_requested_depth(self):
+        bids = [level(f"0.{54999 - i}", "1") for i in range(101)]
+        self.stream.receive(TRADES, 0)
+        with self.assertRaisesRegex(ValueError, "exceeds requested depth"):
+            self.stream.receive(frame("snapshotOrderbook", depth(bids=bids), timestamp=EPOCH, id=1), 1)
+        self.assertIsNone(self.stream.book)
+
+    def test_gap_invalidates_pending_exit_before_socket_close(self):
+        # The worker and feed normally run in separate live-rule contexts.
+        with patch.object(feed, "MarketFeed"):
+            market = Market("NonKYC", EPOCH, 0)
+        self.market.publish = market.publish
+        venues.use_live_rules({"NonKYC": RULES})
+        self.addCleanup(venues.use_live_rules, {})
+        worker = copy_context()
+        config = replace(preset("Protected range"), venue="NonKYC", live=True, single=True)
+        book = venues._book("NonKYC", [("0.5499", "1000")], [("0.5501", "1000")], EPOCH, 10)
+        engine = Engine(config, events=[book])
+        engine.start()
+        engine.command("pause")
+        rows = {"bids": [level("0.5499", "1000")], "asks": [level("0.5501", "1000")]}
+        initial = frame("snapshotOrderbook", depth(**rows), timestamp=EPOCH, id=1)
+
+        def delta(seq):
+            def receive():
+                worker.run(market.update, engine, lambda: self.now / 1000)
+                if seq == 13:
+                    exit_config = replace(
+                        config, exit_confirmed=True, exit_qty=D(10), exit_price=D(".54"), exit_loss=D(1)
+                    )
+                    engine.command("exit", exit_config)
+                    self.assertEqual(engine.broker.active[0].arrival, EPOCH + 2500)
+                return update(seq, self.now, **rows)
+
+            return receive
+
+        def close():
+            # Let the worker pass the exit deadline while close is still in progress.
+            worker.run(market.update, engine, lambda: 2.55)
+
+        self.ws.close.side_effect = close
+        self.drive(
+            [
+                (0, TRADES),
+                (0, initial),
+                (900, delta(11)),
+                (1800, delta(12)),
+                (2350, delta(13)),
+                (2400, delta(15)),
+            ]
+        )
+        self.assertEqual(self.now, 2400)
+        self.assertEqual(engine.now, EPOCH + 2550)
+        self.assertEqual(engine.status, "Paused")
+        self.assertFalse(
+            engine.broker.executions or engine.broker.active or engine.ledgers["NonKYC"].reserves
+        )
 
     def test_quiet_rest_cannot_replace_websocket_or_reset_source_age(self):
         self.open()

@@ -14,7 +14,7 @@ from .mexc_http import MexcError, defer_reads, public_get
 from .mexc_wire import DEALS, DEPTH, MAX_FRAME, decode, depth_frame
 from .model import MAX_FEED_AGE, LiveTrade
 from .reads import _retry_after, wait_retry
-from .refresh import Refresh, clock_sample, close_stream
+from .refresh import Refresh, clock_sample, close_stream, public_read, report_failure
 
 _HOST = "wbs-api.mexc.com"
 _CLOCK_INTERVAL = 60_000
@@ -206,34 +206,44 @@ class MarketFeed(Thread):
         self.cancelled.set()
 
     def _read(self, name):
-        with self.read_lock, offline.mexc_network():
-            if self.cancelled.is_set():
-                raise InterruptedError
+        with public_read(self), offline.mexc_network():
+            if name == "market":
+                defaults = public_get("defaultSymbols")
+                if self.cancelled.is_set():
+                    raise InterruptedError
+                return _rules(defaults, public_get("exchangeInfo"))
             return public_get(name)
 
     def _listen(self, ws, rules, clock):
         offset, uncertainty = clock
         stream = _Stream(rules, offset, self.seen, uncertainty)
         clock_due = stream.opened + _CLOCK_INTERVAL
+        rules_due = stream.opened + 30000
         refresh = None
         for channel in (DEPTH, DEALS):
             ws.send(json.dumps({"method": "SUBSCRIPTION", "params": [channel]}))
         while not self.cancelled.is_set():
             now = _ms()
+            job = None
+            if refresh and not refresh.is_alive():
+                job, refresh = refresh, None
+                if not job.applicable(ws, stream.depth.book):
+                    job = None
             stream.check(now)
             if now >= stream.next_ping:
                 ws.send('{"method":"PING"}')
                 stream.next_ping, stream.pong_due = now + 15000, now + 5000
             opening = stream.cutoff is None
             due = not stream.pending and now >= stream.snapshot_due
-            if refresh and not refresh.is_alive():
-                job, refresh = refresh, None
-                if not job.applicable(ws, stream.depth.book):
-                    continue
+            if job:
                 if job.route == "time":
                     stream.offset, stream.uncertainty = clock_sample(
                         job.reply, job.requested, job.received, stream.offset
                     )
+                    continue
+                if job.route == "market":
+                    if rules != job.reply:
+                        raise ValueError("MEXC market rules changed.")
                     continue
                 book = stream.snapshot(job.reply, now, requested_at=job.requested)
                 events = (book,) if book else ()
@@ -249,13 +259,18 @@ class MarketFeed(Thread):
                 book = stream.snapshot(data, at, requested_at=now)
                 events = (book,) if book else ()
             else:
-                if not refresh and stream.depth.book and (now >= clock_due or due):
-                    route = "time" if now >= clock_due else "depth"
-                    if route == "time":
+                if not refresh and stream.depth.book:
+                    if now >= clock_due:
+                        refresh = Refresh(self._read, "time", now, stream.depth.book, _ms)
                         clock_due = now + _CLOCK_INTERVAL
-                    refresh = Refresh(self._read, route, now, stream.depth.book, _ms)
-                    refresh.start()
-                    continue
+                    elif due:
+                        refresh = Refresh(self._read, "depth", now, stream.depth.book, _ms)
+                    elif now >= rules_due:
+                        refresh = Refresh(self._read, "market", now, stream.depth.book, _ms)
+                        rules_due = now + 60000
+                    if refresh:
+                        refresh.start()
+                        continue
                 try:
                     raw = ws.recv(timeout=0.1)
                 except TimeoutError:
@@ -287,7 +302,7 @@ class MarketFeed(Thread):
                 started = _ms()
                 status = retry = 0
                 try:
-                    rules = _rules(self._read("defaultSymbols"), self._read("exchangeInfo"))
+                    rules = self._read("market")
                     before = _ms()
                     clock = clock_sample(self._read("time"), before, _ms())
                     if self.cancelled.is_set():
@@ -334,16 +349,7 @@ class MarketFeed(Thread):
                     pass
                 finally:
                     venues.use_live_rules({})
-                    if not self.cancelled.is_set():
-                        if status in (418, 429):
-                            self.publish("MEXC rate limit. Market data paused.")
-                            retry = retry or 60
-                        elif status in (401, 403, 451) or 300 <= status < 400:
-                            self.stop_reason = "MEXC access refused. Market data stopped."
-                            self.publish(self.stop_reason)
-                            self.stop()
-                        else:
-                            self.publish("MEXC data unavailable or out of sync. Reconnecting.")
+                    retry = report_failure(self, "MEXC", status, retry)
                     close_stream(ws, sock)
                 if _ms() - started > 30000:
                     delay = 1

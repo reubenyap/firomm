@@ -110,10 +110,14 @@ def _socket(hosts, host, timeout, remaining):
             break
         except Empty:
             continue
-    for family, kind, proto, _, address in addresses[:4]:
+    attempts = 0
+    for family, kind, proto, _, address in addresses:
+        if attempts >= 4:
+            break
         if address[1] != 443 or (len(address) == 4 and address[3]) or not _public_address(address[0]):
             continue
         timeout = left()
+        attempts += 1
         _access.dialing = True
         try:
             sock = socket.socket(family, kind, proto)

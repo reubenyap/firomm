@@ -18,10 +18,11 @@ class ReadError(ValueError):
 
     venue: str
 
-    def __init__(self, message, *, status=0, retry_after=0):
+    def __init__(self, message, *, status=0, retry_after=0, timed_out=False):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.timed_out = timed_out
 
 
 class _ReadSocket(ssl.SSLSocket):
@@ -87,7 +88,7 @@ def read_json(open_connection, path, headers, *, error, defer_reads, account_tim
         if account_time:
             seconds = min(seconds, account_time())
         if not 0 < seconds <= 5:
-            raise error(f"{error.venue} read timed out.")
+            raise error(f"{error.venue} read timed out.", timed_out=True)
         return seconds
 
     try:
@@ -133,6 +134,8 @@ def read_json(open_connection, path, headers, *, error, defer_reads, account_tim
                 return result
     except ReadError:
         raise
+    except TimeoutError:
+        raise error(f"{error.venue} read timed out.", timed_out=True) from None
     except (OSError, HTTPException, ValueError, ArithmeticError, RecursionError):
         # Do not expose network errors, signed URLs or response content.
         raise error(f"{error.venue} read failed. Check the connection and response format.") from None

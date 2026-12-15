@@ -15,7 +15,7 @@ from . import offline, venues
 from .model import MAX_FEED_AGE, LiveTrade, Rules
 from .nonkyc_http import NonKycError, defer_reads, public_get
 from .reads import _retry_after, wait_retry
-from .refresh import Refresh, clock_sample, close_stream
+from .refresh import Refresh, clock_sample, close_stream, public_read, report_failure
 
 _HOST = "ws.nonkyc.io"
 _SYMBOL = "FIRO/USDT"
@@ -101,6 +101,8 @@ class _Stream:
         book = venues._book(
             "NonKYC", _levels(data["bids"]), _levels(data["asks"]), at, data["sequence"], previous
         )
+        if previous is None and max(len(book.bids), len(book.asks)) > _LIMIT:
+            raise ValueError("NonKYC snapshot exceeds requested depth.")
         return replace(book, expires_at=min(at, sent - self.offset) + MAX_FEED_AGE)
 
     def _update(self, data, at, seq):
@@ -239,11 +241,7 @@ class MarketFeed(Thread):
         self.cancelled.set()
 
     def _read(self, name):
-        # A canceled subscription can still have one bounded read finishing
-        # while a new connection starts. Never overlap the two requests.
-        with self.read_lock, offline.nonkyc_network():
-            if self.cancelled.is_set():
-                raise InterruptedError
+        with public_read(self), offline.nonkyc_network():
             return public_get(name)
 
     def _listen(self, ws, rules, clock):
@@ -258,11 +256,14 @@ class MarketFeed(Thread):
             ws.send(json.dumps({"method": method, "params": params, "id": ident}))
         while not self.cancelled.is_set():
             now = _ms()
-            stream.check(now)
+            job = None
             if pending and not pending.is_alive():
                 job, pending = pending, None
                 if not job.applicable(ws, stream.book):
-                    continue
+                    job = None
+            # Preserve a completed refusal, but never renew expired depth.
+            stream.check(now)
+            if job:
                 if job.route == "depth":
                     event = stream.confirm(job.reply, job.requested, now)
                     if event and not self.cancelled.is_set():
@@ -351,18 +352,8 @@ class MarketFeed(Thread):
                     pass
                 finally:
                     venues.use_live_rules({})
+                    retry = report_failure(self, "NonKYC", status, retry)
                     close_stream(ws, sock)
-                if self.cancelled.is_set():
-                    return
-                if status == 429:
-                    self.publish("NonKYC rate limit. Market data paused.")
-                    retry = retry or 60
-                elif status in (401, 403, 451) or 300 <= status < 400:
-                    self.stop_reason = "NonKYC access refused. Market data stopped."
-                    self.publish(self.stop_reason)
-                    self.stop()
-                else:
-                    self.publish("NonKYC data unavailable or out of sync. Reconnecting.")
                 if _ms() - started > 30000:
                     delay = 1
                 wait_retry(self.cancelled, max(delay, retry))
