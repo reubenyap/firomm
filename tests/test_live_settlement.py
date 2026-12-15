@@ -7,6 +7,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from firomm.broker import Latency
 from firomm.dashboard import snapshot
 from firomm.engine import Engine
 from firomm.model import EPOCH, LiveTrade, Trade, preset
@@ -41,6 +42,23 @@ class LiveSettlementTests(unittest.TestCase):
         side, price = ("sell", ".55") if e.config.template == "Buyback" else ("buy", ".552")
         trade = LiveTrade("MEXC", side, D(price), D(qty), EPOCH + receipt, EPOCH + execution)
         e.live_tick(trade.at, trade)
+
+    def test_cancel_wins_at_exact_ioc_arrival(self):
+        use_live_rules({})
+        latency = Latency(submit=350, second_leg=350, cancel=350)
+        e = Engine(preset("Cross-venue lab"), latency=latency)
+        e.start()
+        e.advance(EPOCH + 20000)
+        orders = list(e.broker.active)
+        self.assertEqual(len(orders), 2)
+        e.command("pause")
+        for order in orders:
+            self.assertEqual(order.q.kind, "ioc")
+            self.assertEqual(order.cancel_at, order.arrival)
+        e.advance(EPOCH + 20350)
+        self.assertFalse(e.broker.executions or e.broker.active)
+        self.assertTrue(all(o.state == "canceled" for o in orders))
+        self.assertFalse(any(ledger.reserves for ledger in e.ledgers.values()))
 
     def test_full_and_partial_reports_across_repricing(self):
         for name in ("Buyback", "Liquidation"):

@@ -4,7 +4,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from decimal import Decimal as D
-from itertools import islice
+from itertools import chain, islice, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -185,8 +185,82 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opt-in"):
             Engine(PROTECTED, events=opening()[:1])
         e = Engine(replace(PROTECTED, single=True), events=opening()[:1])
+        self.assertTrue(e.candidates)
         for q in e.candidates:
             self.assertLessEqual(q.price * q.qty, D("2.50"))
+
+    def test_opening_event_limit_applies_within_a_tied_timestamp(self):
+        a = opening()[0]
+        trade = Trade(a.venue, "buy", D(".55"), D(1), EPOCH)
+        cfg = replace(PROTECTED, single=True)
+        e = Engine(cfg, events=chain(repeat(trade, 9999), [a]))
+        self.assertEqual(e.tape.count, 10_000)
+        for offset in (0, 1):
+            events = chain(repeat(trade, 10_000), [replace(a, at=EPOCH + offset)])
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "10,000"):
+                Engine(cfg, events=events)
+
+    def test_cross_disagreement_checks_every_execution_venue(self):
+        a, b, c = opening()
+        outlier = move(c, EPOCH, ".04")
+        for venue in (a.venue, b.venue, c.venue):
+            with self.subTest(venue=venue), self.assertRaisesRegex(ValueError, "727.27 bp"):
+                Engine(replace(CROSS, venue=venue), events=[a, b, outlier])
+
+    def test_reference_expiry_latches_disagreement_with_or_without_a_print(self):
+        a, b, c = opening()
+        c = move(c, EPOCH, ".01")
+        for print_at_expiry in (False, True):
+            with self.subTest(print_at_expiry=print_at_expiry):
+                events = [a, b, c]
+                events.extend(move(v, EPOCH + t, 0) for t in (1000, 2000) for v in (a, c))
+                if print_at_expiry:
+                    events.append(Trade(a.venue, "sell", D(".55"), D(1), EPOCH + 2001))
+                events.append(move(b, EPOCH + 2100, 0))
+                events.extend(
+                    move(v, EPOCH + t, 0) for t in range(3000, 17_000, 1000) for v in (a, b, c)
+                )
+                e = Engine(PROTECTED, events=events)
+                e.start()
+                e.advance(EPOCH + 2001)
+                shock = e.shocks[a.venue]
+                self.assertEqual(shock.last, EPOCH + (2001 if print_at_expiry else 2000))
+                self.assertIn("Reference disagreement", shock.reason)
+                e.advance(EPOCH + 15_000)
+                self.assertEqual(shock.until, EPOCH + 1_802_001)
+                self.assertEqual(e.status, "Suspended")
+                self.assertFalse(e.broker.active or e.broker.executions)
+
+    def test_opening_price_survives_updates_in_the_first_second(self):
+        a = opening()[0]
+        for offset in (0, 1000):
+            with self.subTest(offset=offset):
+                events = [
+                    a,
+                    move(a, EPOCH + offset + 200, ".004"),
+                    move(a, EPOCH + offset + 400, ".008"),
+                    move(a, EPOCH + offset + 500, ".008"),
+                ]
+                e = Engine(replace(PROTECTED, single=True), events=events)
+                e.start()
+                e.advance(EPOCH + offset + 400)
+                self.assertEqual(e.status, "Suspended")
+                self.assertIn("1.455%", e.reason)
+                self.assertEqual([o.state for o in e.broker.active], ["cancel pending"] * 2)
+
+    def test_recent_print_does_not_bridge_an_expired_depth_window(self):
+        a = opening()[0]
+        events = [
+            a,
+            Trade(a.venue, "buy", D(".55"), D(1), EPOCH + 1900),
+            move(a, EPOCH + 3100, ".008"),
+            move(a, EPOCH + 4100, ".008"),
+        ]
+        e = Engine(replace(PROTECTED, single=True), events=events)
+        e.start()
+        e.advance(EPOCH + 3100)
+        self.assertIn("Warming up", e.reason)
+        self.assertFalse(e.shocks[a.venue].until)
 
     def test_loss_of_credible_references_cancels_full_size(self):
         first = opening()
@@ -380,6 +454,62 @@ class EngineTests(unittest.TestCase):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_replay_keeps_the_opening_anchor_after_an_intrasecond_restart(self):
+        a = opening()[0]
+        path = self.path / "opening.jsonl"
+        events = [a] + [
+            replace(move(a, EPOCH + ms, delta), seq=a.seq + ms)
+            for ms, delta in ((200, ".004"), (400, ".008"), (500, ".008"))
+        ]
+        record(path, events, permitted=True)
+        with closing(Store(self.path)) as store:
+            e = Engine(replace(PROTECTED, single=True, replay=str(path)), store)
+            with closing(e.tape):
+                e.start()
+                e.advance(EPOCH + 200)
+            recovered = Engine.recover(store, store.read())
+            with closing(recovered.tape):
+                recovered.advance(EPOCH + 400)
+                self.assertIn("1.455%", recovered.reason)
+                self.assertEqual(recovered.shocks[a.venue].until, EPOCH + 1_800_400)
+
+    def test_replay_warmup_requires_five_continuous_seconds_after_a_gap(self):
+        a = opening()[0]
+        for first, restart, second_gap in (
+            (19_999, False, False),
+            (20_000, False, False),
+            (20_001, False, False),
+            (20_000, True, True),
+        ):
+            with self.subTest(first=first, restart=restart):
+                folder = self.path / f"{first}-{restart}"
+                with closing(Store(folder)) as store:
+                    path = folder / "gap.jsonl"
+                    events = [a] + [
+                        replace(a, at=EPOCH + first + ms, seq=a.seq + ms + 1)
+                        for ms in range(0, 12_000, 1000)
+                        if not second_gap or ms not in (3000, 4000)
+                    ]
+                    record(path, events, permitted=True)
+                    e = Engine(replace(PROTECTED, single=True, replay=str(path)), store)
+                    e.start()
+                    if restart:
+                        e.advance(EPOCH + 10_000)
+                        e.save()
+                        e.tape.close()
+                        e = Engine.recover(store, store.read())
+                        e.command("resume")
+                    with closing(e.tape):
+                        e.advance(EPOCH + first)
+                        self.assertEqual(e.status, "Suspended")
+                        self.assertFalse(e.broker.active)
+                        ready = EPOCH + first + (10_000 if second_gap else 5000)
+                        e.advance(ready - 1)
+                        self.assertEqual(e.status, "Suspended")
+                        self.assertFalse(e.broker.active)
+                        e.advance(ready)
+                        self.assertEqual([o.created for o in e.broker.active], [ready, ready])
+
     def test_replay_recovers_inflight_cancel_and_late_fill(self):
         path = self.path / "test.jsonl"
         record(path, islice(demo(), 25), permitted=True)

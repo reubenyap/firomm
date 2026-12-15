@@ -37,6 +37,15 @@ def external(book: Book, visible_orders) -> Book:
     return replace(book, bids=strip(book.bids, "buy"), asks=strip(book.asks, "sell"))
 
 
+def _tradable(book: Book) -> bool:
+    rules = RULES[book.venue]
+    for levels, size in zip((book.bids, book.asks), depth(book)):
+        qty = down(size, rules.step)
+        if not qty or qty < rules.min_qty or sweep(levels, qty)[0] < rules.min_value:
+            return False
+    return True
+
+
 def reference(config: Config, books: dict[str, Book], now: int) -> tuple[D, bool]:
     if config.venue not in books:
         raise ValueError(f"No book for {config.venue}")
@@ -44,18 +53,26 @@ def reference(config: Config, books: dict[str, Book], now: int) -> tuple[D, bool
     for venue, book in books.items():
         try:
             check_book(book, now)
-            if min(depth(book)) * book.mid < RULES[venue].min_value:
-                raise ValueError(f"{venue} lacks minimum tradable depth within 1%")
         except ValueError:
             if venue == config.venue:
                 raise
+            continue
+        if not _tradable(book):
+            if venue == config.venue or config.cross:
+                raise ValueError(f"{venue} lacks minimum tradable depth within 1%")
             continue
         mids.append(book.mid)
     single = len(mids) == 1
     if single and not config.single:
         raise ValueError("Only one valid book. Single-book paper mode requires opt-in")
     mid = median(mids)
-    difference = max(mids) - min(mids) if len(mids) == 2 else abs(books[config.venue].mid - mid)
+    if len(mids) == 2:
+        difference = max(mids) - min(mids)
+    elif config.cross:
+        # Every venue can be an execution leg, regardless of the setup selection.
+        difference = max(abs(price - mid) for price in mids)
+    else:
+        difference = abs(books[config.venue].mid - mid)
     divergence = BP * difference / mid
     if divergence > 150:
         raise ValueError(f"Reference disagreement {divergence:.2f} bp exceeds 150 bp")
@@ -449,7 +466,9 @@ class Shock:
             (p for t, p in reversed(self.closes) if t <= now - 60_000),
             self.closes[0][1] if self.closes else mid,
         )
-        if self.closes and self.closes[-1][0] // 1000 == now // 1000:
+        # Keep the opening observation alongside the first second's evolving
+        # close. Both survive replay recovery in the existing closes history.
+        if len(self.closes) > 1 and self.closes[-1][0] // 1000 == now // 1000:
             self.closes[-1] = [now, mid]
         else:
             self.closes.append([now, mid])
@@ -472,24 +491,29 @@ class Shock:
                 failure = f"{side} depth {size} FIRO, prior median {typical}"
         if not self.samples or now - self.samples[-1][0] >= 15_000:
             self.samples.append([now, mid, *sizes])
-        if now - self.samples[0][0] >= 300_000 and (not self.vols or now - self.vols[-1][0] >= 60_000):
+        if now - self.closes[0][0] >= 300_000 and (not self.vols or now - self.vols[-1][0] >= 60_000):
             self.vols.append([now, volatility])
         return caution, failure
 
+    def trip(self, now: int, reason: str):
+        self.healthy_since = None
+        self.until = max(self.until, now + 1_800_000)
+        self.reason = reason
+
     def update(self, book: Book, now: int, failure: str = "") -> tuple[bool, str]:
-        if self.last is not None and not 0 <= now - self.last <= 2000:
+        if self.last is not None and not 0 <= now - self.last <= MAX_FEED_AGE:
             self.healthy_since = None
+            self.closes.clear()
         self.last = now
         try:
             check_book(book, now)
         except ValueError as error:
             self.healthy_since = None
+            self.closes.clear()
             return False, str(error)
         caution, measured = self._measure(book, now)
         if failure or measured:
-            self.healthy_since = None
-            self.until = max(self.until, now + 1_800_000)
-            self.reason = failure or measured
+            self.trip(now, failure or measured)
             return False, self.reason
         if self.healthy_since is None:
             self.healthy_since = now

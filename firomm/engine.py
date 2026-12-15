@@ -241,13 +241,11 @@ class Engine:
     def _read_opening(self, config):
         while self.tape.next:
             self.now = self.tape.next.at
-            self._consume()
+            self._consume(opening=True)
             need = 3 if config.cross else 1 if config.single else 2
             available = {v for v, b in self.books.items() if b.healthy and 0 <= self.now - b.at <= 2000}
             if config.venue in available and len(available) >= need:
                 break
-            if self.tape.count > 10000:
-                raise ValueError("Missing opening snapshots in the first 10,000 events.")
         else:
             if len(self.books) == 1 and not config.single:
                 raise ValueError("Only one book found. Single-book paper mode requires opt-in.")
@@ -699,8 +697,10 @@ class Engine:
         if c.cross and orders:
             self.pair.append(orders[0].id)
 
-    def _consume(self):
+    def _consume(self, *, opening=False):
         while self.tape.next and self.tape.next.at == self.now:
+            if opening and self.tape.count >= 10_000:
+                raise ValueError("Missing opening snapshots in the first 10,000 events.")
             event = self.tape.pop()
             if self.tape.record_error:
                 self.log("recording error", self.tape.record_error)
@@ -749,6 +749,7 @@ class Engine:
             if self.control != "Stopped":
                 self.warm_until = max(self.now + 5000, self.warm_until)
             self.deferred_warmup = False
+        was_unpriced = bool(self.account.stale or self.account.missing)
         marked = self.account.mark(self.books, self.config, self.now, remaining)
         failure = ""
         trusted = None
@@ -765,11 +766,20 @@ class Engine:
                 self.caution |= caution
                 if block:
                     alerts.append(f"{v} {block}")
-        if not marked:
-            self.warm_until = self.now + 5000
+        elif failure and self.config.venue not in self.account.stale:
+            # Expiry can change the reference set between observations. Latch
+            # that transition without sampling a price on each broker timer.
             for shock in self.shocks.values():
+                if shock.reason != failure or shock.healthy_since is not None:
+                    shock.trip(self.now, failure)
+        if not marked:
+            for venue, shock in self.shocks.items():
                 shock.healthy_since = None
+                if venue in self.account.stale:
+                    shock.closes.clear()
             return f"Stale or insufficient depth. {self.account.missing} FIRO unpriced.", None
+        if was_unpriced:
+            self.warm_until = max(self.warm_until, self.now + 5000)
         if self.account.latch:
             if self.control == "Running":
                 self.control = "Paused"
@@ -778,7 +788,7 @@ class Engine:
             self.warm_until = self.now + 5000
             return "Unknown order. Keeping its reservation until reconciliation.", None
         if not material and any(shock.until for shock in self.shocks.values()):
-            return self.reason or "Shock cooldown", None
+            return failure or self.reason or "Shock cooldown", None
         if alerts:
             return "Shock · " + " / ".join(alerts), None
         if failure:
@@ -1001,6 +1011,7 @@ class Engine:
             self.config.venue, (), (), self.now, healthy=False, reason="Disconnected"
         )
         self.shocks[self.config.venue].healthy_since = None
+        self.shocks[self.config.venue].closes.clear()
         self.last_trade.clear()
         self.last_ref = D(0)
         if not self.config.scheduled:
@@ -1095,6 +1106,7 @@ class Engine:
                     self.warm_until = self.now + 5000
                 if event is not None and self.now == until:
                     if isinstance(event, Book):
+                        self.broker.update_live_depth(self.books[self.config.venue], event)
                         self.books[self.config.venue] = event
                         material = True
                     elif self.books[self.config.venue].healthy:

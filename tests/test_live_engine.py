@@ -153,6 +153,54 @@ class LiveEngine(unittest.TestCase):
         e.live_tick(e.now + 300, replace(BOOK, at=e.now + 300))
         self.assertEqual(e.broker.remaining(e.books["MEXC"]).bids[0][1], BOOK.bids[0][1] - 10)
 
+    def test_unrelated_update_cannot_fund_a_second_exit(self):
+        price = BOOK.bids[0][0]
+        book = replace(BOOK, bids=((price, D(10)), *BOOK.bids[1:]))
+        e = self.start(book)
+        self.pause_and_settle(e, book)
+        request = replace(EXIT, exit_price=price)
+        e.command("exit", request)
+        e.live_tick(e.now + 150)
+        ask, size = book.asks[0]
+        for change, expected in ((0, 10), (4, 14)):
+            book = replace(
+                book,
+                at=e.now + 1,
+                seq=book.seq + 1,
+                asks=((ask, size + 1), *book.asks[1:]),
+                bids=((price, D(10 + change)), *book.bids[1:]),
+            )
+            e.live_tick(book.at, book)
+            e.command("exit", replace(request, exit_qty=D(20)))
+            e.live_tick(e.now + 150)
+            self.assertEqual(e.ledgers["MEXC"].exit_used, expected)
+            self.assertEqual(e.broker.remaining(book).bids[0], book.bids[1])
+
+    def test_live_deductions_follow_the_consumed_ask_until_removed_or_absorbed(self):
+        e = self.start(config=replace(CFG, ordinary=True))
+        price, qty = e.candidates[0].price, e.candidates[0].qty
+        # Move the best ask to the resting limit at arrival.
+        bid = price - LIVE_RULES.tick
+        book = replace(
+            BOOK,
+            at=e.now + 150,
+            seq=BOOK.seq + 1,
+            bids=((bid, D(1000)),),
+            asks=((price, D(100)), (price + LIVE_RULES.tick, D(900))),
+        )
+        e.live_tick(book.at, book)
+        self.assertEqual(e.broker.executions[0]["qty"], qty)
+        for size, expected in ((100, 100 - qty), (98, 100 - qty), (101, 103 - qty), (95, 95)):
+            book = replace(
+                book,
+                at=e.now + 1,
+                seq=book.seq + 1,
+                asks=((price, D(size)), *book.asks[1:]),
+            )
+            e.live_tick(book.at, book)
+            self.assertEqual(e.broker.remaining(book).asks[0], (price, expected))
+        self.assertFalse(e.broker.consumed["MEXC"]["buy"])
+
     def test_restart_and_reconnect_preserve_own_taker_fills_without_raw_depth(self):
         book = replace(BOOK, bids=((D(".5499"), D(10)), *BOOK.bids[1:]), seq=987654321)
         exit_request = replace(EXIT, exit_price=D(".5499"))
@@ -186,10 +234,28 @@ class LiveEngine(unittest.TestCase):
                 e.command("exit", replace(exit_request, exit_qty=D(20)))
                 e.live_tick(e.now + 200)
                 self.assertEqual(e.ledgers["MEXC"].exit_used, 10)
-                newer = replace(book, at=e.now + 1, seq=book.seq + 1)
-                e.live_tick(newer.at, newer)
-                self.assertEqual(e.broker.remaining(newer), newer)
+                removed = replace(book, at=e.now + 1, seq=book.seq + 1, bids=book.bids[1:])
+                e.live_tick(removed.at, removed)
+                replenished = replace(book, at=e.now + 1, seq=book.seq + 2)
+                e.live_tick(replenished.at, replenished)
+                self.assertEqual(e.broker.remaining(replenished), replenished)
         self.assertEqual(marks[0], marks[1])
+
+    def test_restart_onto_a_newer_sequence_keeps_the_prior_deduction(self):
+        with TemporaryDirectory() as folder, closing(Store(Path(folder))) as store:
+            e = self.start(store=store)
+            self.pause_and_settle(e)
+            e.command("exit", EXIT)
+            e.live_tick(e.now + 150)
+            e = Engine.recover(store, store.read())
+            book = replace(BOOK, at=e.now + 1, seq=BOOK.seq + 5)
+            e.live_tick(book.at, book)
+            self.assertEqual(e.broker.remaining(book).bids[0][1], BOOK.bids[0][1] - 10)
+            state = store.read()
+            self.assertFalse(state["books"])
+            self.assertEqual(
+                state["consumed"]["MEXC"], {"seq": book.seq, "buy": {}, "sell": {"0.5499": D(10)}}
+            )
 
     def test_legacy_exit_without_depth_must_wait_for_a_newer_book_across_restarts(self):
         with TemporaryDirectory() as folder, closing(Store(Path(folder))) as store:

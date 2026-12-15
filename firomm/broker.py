@@ -71,8 +71,33 @@ class Broker:
         # Live REST confirmations of the same version change receipt time only.
         return used and (self.live or used["at"] == book.at) and used["seq"] == book.seq
 
+    def update_live_depth(self, previous: Book, book: Book):
+        """Carry simulated taker deductions forward through incremental books."""
+        used = self.consumed.get(book.venue)
+        if not used or used["seq"] == book.seq:
+            return
+        for side, before, after in (
+            ("sell", previous.bids, book.bids),
+            ("buy", previous.asks, book.asks),
+        ):
+            if not used[side]:
+                continue
+            old, new = dict(before), dict(after)
+            outstanding = {}
+            for key, taken in used[side].items():
+                price = D(key)
+                if price not in new:
+                    continue
+                # Only an observed decrease can absorb our previous fill.
+                # After a disconnect no old ladder is available for comparison.
+                decrease = max(D(0), old.get(price, new[price]) - new[price])
+                if taken > decrease:
+                    outstanding[key] = taken - decrease
+            used[side] = outstanding
+        used["seq"] = book.seq
+
     def remaining(self, book: Book) -> Book:
-        """Executable liquidity after our taker fills, until the next snapshot."""
+        """Executable liquidity after our taker fills on the current book."""
         used = self.consumed.get(book.venue)
         if not self._same_book(used, book):
             return book
@@ -296,7 +321,7 @@ class Broker:
             if (
                 o.cancel_at
                 and now >= self._cancel_settled_at(o)
-                and (o.live or o.cancel_at < o.arrival)
+                and (o.live or o.cancel_at <= o.arrival)
             ):
                 self._finish(o, ledger, "canceled")
                 continue

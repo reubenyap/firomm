@@ -81,6 +81,24 @@ class RangeTests(TestCase):
         with self.assertRaisesRegex(ValueError, "outside"):
             reference(replace(cfg, upper=D(".5509")), local, 0)
 
+    def test_reference_requires_tradable_quantity_and_notional_on_each_side(self):
+        for mid, size, bad_bid in (("5", ".30", "4.9999"), (".55", "1.82", ".545")):
+            with self.subTest(mid=mid):
+                local = book(mid)
+                other = book(mid, "Biconomy")
+                # At 0.55 the midpoint test values the bid at 1.001 USDT, but
+                # executable proceeds are 0.9919. At 5 the 1 FIRO minimum binds.
+                bid = D(bad_bid)
+                thin = replace(other, bids=((bid, D(size)),), asks=((2 * D(mid) - bid, D(500)),))
+                cfg = replace(Config(), upper=D(6))
+                pair = {"MEXC": local, "Biconomy": thin}
+                with self.assertRaisesRegex(ValueError, "opt-in"):
+                    reference(cfg, pair, 0)
+                cfg = replace(cfg, single=True)
+                self.assertEqual(reference(cfg, pair, 0), (D(mid), True))
+                pair["Biconomy"] = other
+                self.assertEqual(reference(cfg, pair, 0), (D(mid), False))
+
     def test_range_is_pure_and_strict(self):
         cfg = preset("Two-sided range")
         ledger = wallet(cfg)
@@ -186,6 +204,21 @@ class CrossTests(TestCase):
 
 
 class ShockTests(TestCase):
+    def test_gap_does_not_turn_a_ten_minute_change_into_a_short_window_move(self):
+        alarm = Shock()
+        alarm.update(book(".50"), 0)
+        self.assertEqual(alarm.update(book(".52", at=600_000), 600_000), (False, ""))
+        self.assertEqual(alarm.closes, [[600_000, D(".52")]])
+        self.assertFalse(alarm.until or alarm.vols)
+        # With a continuous tape, the same endpoints do contain a 2% move
+        # in the first five minutes and must still trigger a cooldown.
+        alarm = Shock()
+        for sec in range(601):
+            mid = D(".50") + D(".02") * sec / 600
+            alarm.update(book(mid, at=sec * 1000), sec * 1000)
+        self.assertIn("5 min", alarm.reason)
+        self.assertEqual(alarm.until, 2_100_000)
+
     def test_flat_history_ignores_one_tick_but_keeps_the_move_interlocks(self):
         for venue, tick in (("MEXC", D(".0001")), ("NonKYC", D(".00001"))):
             alarm = Shock()
@@ -216,7 +249,8 @@ class ShockTests(TestCase):
 
     def test_fast_and_depth_equalities_and_overlapping_stops(self):
         alarm = Shock()
-        alarm.update(book("1"), 0)
+        for at in range(0, 60_000, 1000):
+            alarm.update(book("1", at=at), at)
         self.assertIn("60 s", alarm.update(book("1.01", at=60_000), 60_000)[1])
         self.assertEqual(alarm.until, 1_860_000)
         for at in range(61_000, 125_000, 1000):
@@ -231,8 +265,8 @@ class ShockTests(TestCase):
 
     def test_slow_move_and_volatility_equality(self):
         alarm = Shock()
-        alarm.update(book("1"), 0)
-        alarm.update(book("1.006", at=240_000), 240_000)
+        for at in range(0, 300_000, 1000):
+            alarm.update(book("1" if at < 240_000 else "1.006", at=at), at)
         self.assertEqual(alarm.update(book("1.01", at=300_000), 300_000), (True, ""))
         alarm = Shock()
         alarm.update(book("1"), 0)
@@ -240,9 +274,9 @@ class ShockTests(TestCase):
         self.assertEqual(alarm.update(book("1.004", at=1000), 1000), (False, ""))
         self.assertEqual(alarm.update(book("1.00401", at=2000), 2000), (True, ""))
         alarm = Shock()
-        for i in range(5):
-            at = i * 60_000
-            self.assertFalse(alarm.update(book(D(1) + i * D(".004"), at=at), at)[1])
+        for at in range(0, 300_000, 1000):
+            mid = D(1) + (at // 60_000) * D(".004")
+            self.assertFalse(alarm.update(book(mid, at=at), at)[1])
         self.assertIn("5 min", alarm.update(book("1.02", at=300_000), 300_000)[1])
 
     def test_reconnect_breaks_healthy_window(self):
