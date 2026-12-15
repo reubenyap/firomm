@@ -82,6 +82,17 @@ def prices(reference_price: D, z: D, skew_bp: D, width_bp: D, tick: D):
     return bid, ask, 1 - max(z, ZERO), 1 - max(-z, ZERO)
 
 
+def spread_shortfall(config: Config, qty: D, bid: D, ask: D, step: D) -> str:
+    """Explain a buy and sale that would not cover fees, adverse selection, latency and edge."""
+    fee = Fee(config.fee)
+    required = (config.adverse_bp + config.latency_bp + config.edge_bp) / BP
+    paid = fee.flows(True, qty, bid, step)[1]
+    received = fee.flows(False, qty, ask, step)[1]
+    if received < paid * (1 + required):
+        return f"Net spread {received - paid} below {paid * required} USDT"
+    return ""
+
+
 def _preview(ledger: Ledger) -> Ledger:
     # Reservation changes do not mutate lots, fills or existing locks.
     return replace(ledger, reserves=ledger.reserves.copy(), order_ids=ledger.order_ids.copy())
@@ -223,6 +234,10 @@ def range_plan(
                 if side == "sell":
                     # Use the cheapest free lots first. Require the highest floor
                     # used, even when only a tiny portion of that lot is needed.
+                    # Never raise the price for a dearer lot once the cheaper
+                    # ones cover a minimum order. Quote that smaller size instead.
+                    # ponytail: the dearer lot goes unquoted meanwhile. Add a second
+                    # ask at its floor if resting there matters.
                     free = ZERO
                     for floor, _, amount in sorted(
                         shadow.floors(config, fee, book.venue), key=lambda r: r[0]
@@ -230,6 +245,13 @@ def range_plan(
                         if floor > config.upper:
                             if not free:
                                 raise ValueError(f"Lot floor {floor} above ceiling {config.upper}")
+                            break
+                        cheap = down(free, rules.step)
+                        if (
+                            floor > price
+                            and cheap >= max(rules.step, rules.min_qty)
+                            and cheap * price >= rules.min_value
+                        ):
                             break
                         price = max(price, floor)
                         free += amount
@@ -240,10 +262,9 @@ def range_plan(
                     qty = down(min(qty, free, budget * size / price), rules.step)
                 if qty <= 0:
                     raise ValueError(f"Below {rules.step} FIRO after size and depth limits")
-                paid = fee.flows(True, qty, bid, rules.step)[1]
-                received = fee.flows(False, qty, max(price, ask), rules.step)[1]
-                if received < paid * (1 + required):
-                    raise ValueError(f"Net spread {received - paid} below {paid * required} USDT")
+                shortfall = spread_shortfall(config, qty, bid, max(price, ask), rules.step)
+                if shortfall:
+                    raise ValueError(shortfall)
                 quote = Quote(config.venue, side, price, qty, "limit" if config.ordinary else "maker")
                 shadow.reserve(f"preview/{level}/{side}", quote, config, book, now, typical=typical)
                 result.append(quote)

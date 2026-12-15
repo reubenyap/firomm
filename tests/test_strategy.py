@@ -17,6 +17,7 @@ from firomm.strategy import (
     scan,
     skew,
 )
+from firomm.venues import RULES, use_live_rules
 
 
 def book(mid=".55", venue="MEXC", size=500, at=0):
@@ -100,6 +101,29 @@ class RangeTests(TestCase):
         plan, reasons = range_plan(unknown, wallet(unknown), books(), 0)
         self.assertEqual([q.side for q in plan], ["buy"])
         self.assertIn("known-basis", reasons[0])
+
+    def test_cheap_lots_sell_at_the_planned_price(self):
+        def ask(*extra):
+            ledger = wallet(cfg)
+            for qty in extra:
+                ledger.deposit("cheap", D(qty), D(".5456"), 0)
+            return next(q for q in range_plan(cfg, ledger, books(), 0)[0] if q.side == "sell")
+
+        # The starting lot's 0.5599 floor is above the planned 0.5555 ask.
+        cfg = replace(preset("Protected range"), basis=D(".556"))
+        pinned = ask()
+        self.assertEqual(pinned.price, D(".5599"))
+        self.assertEqual((ask("4").price, ask("4").qty), (D(".5555"), D(4)))
+        # 1.5 FIRO is under the 1 USDT minimum, so it still joins the dearer lot.
+        self.assertEqual(ask("1.5"), pinned)
+
+    def test_zero_minimums_still_quote_the_first_lot_at_its_floor(self):
+        self.addCleanup(use_live_rules, {})
+        use_live_rules({"NonKYC": replace(RULES["NonKYC"], min_qty=D(0), min_value=D(0))})
+        cfg = replace(preset("Protected range"), venue="NonKYC", single=True, basis=D(".556"))
+        plan, reasons = range_plan(cfg, wallet(cfg), {"NonKYC": book(venue="NonKYC")}, 0)
+        ask = next(q for q in plan if q.side == "sell")
+        self.assertEqual((ask.price, ask.qty, reasons), (D(".55990"), D("4.4650"), ()))
 
     def test_halve_widen_cap_and_explicit_ordinary_mode(self):
         cfg = Config(ordinary=True)

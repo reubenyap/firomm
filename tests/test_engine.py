@@ -9,11 +9,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from firomm.broker import Latency
+from firomm.broker import Latency, Order
 from firomm.dashboard import preview, snapshot
-from firomm.engine import Engine
+from firomm.engine import Engine, retained
 from firomm.model import EPOCH, TEMPLATES, Quote, Trade, preset
 from firomm.store import Store, dumps, loads
+from firomm.strategy import spread_shortfall
 from firomm.venues import demo, record, replay, write_event
 
 PROTECTED = preset("Protected range")
@@ -84,6 +85,148 @@ class ExecutionLiquidityTests(unittest.TestCase):
         self.assertEqual((route.buy_vwap, route.sell_vwap), (D(".55"), D(".55")))
         self.assertLess(route.surplus, 0)
         self.assertTrue(route.reason)
+
+
+class RequoteTests(unittest.TestCase):
+    """A refresh replaces only the orders that no longer match the plan."""
+
+    def run_desk(self, trades=(), shift="0", book=None, **changes):
+        book = book or opening()[0]
+        later = [
+            replace(move(book, EPOCH + 1000 * n, shift if n >= 3 else "0"), seq=book.seq + n)
+            for n in range(1, 181)
+        ]
+        events = sorted([book, *later, *trades], key=lambda event: event.at)
+        with TemporaryDirectory() as folder:  # only tapes the replay validator accepts
+            record(Path(folder) / "tape.jsonl", events, permitted=True)
+            events = list(replay(Path(folder) / "tape.jsonl"))
+        self.config = replace(PROTECTED, single=True, **changes)
+        e = Engine(self.config, events=events)
+        e.start()
+        e.advance(EPOCH + 1000)
+        return e, {o.q.price: o.id for o in e.broker.active}
+
+    def resting(self, e):
+        return {o.q.price: o.id for o in e.broker.active if o.state == "acknowledged"}
+
+    def test_unchanged_prices_keep_their_queue_position(self):
+        book = opening()[0]
+        book = replace(
+            book,
+            bids=tuple(sorted((*book.bids, (D(".5445"), D(50))), reverse=True)),
+            asks=tuple(sorted((*book.asks, (D(".5555"), D(50))))),
+        )
+        print_ahead = Trade("MEXC", "sell", D(".5445"), D(20), EPOCH + 2500)
+        e, first = self.run_desk([print_ahead], book=book)
+        self.assertEqual(set(first), {D(".5445"), D(".5555")})
+        e.advance(EPOCH + 100000)  # past the 90 second mark, 80 seconds before the tape ends
+        self.assertEqual(self.resting(e), first)
+        self.assertEqual({o.q.side: o.ahead for o in e.broker.active}, {"buy": 30, "sell": 50})
+        self.assertFalse(e.broker.executions)
+
+    def test_filled_bid_returns_while_the_ask_rests(self):
+        e, first = self.run_desk([Trade("MEXC", "sell", D(".5445"), D(100), EPOCH + 2500)])
+        e.advance(EPOCH + 20000)
+        now = self.resting(e)
+        self.assertEqual(e.broker.orders[first[D(".5445")]].state, "filled")
+        self.assertEqual(now[D(".5555")], first[D(".5555")])
+        self.assertNotEqual(now[D(".5445")], first[D(".5445")])
+
+    def test_price_move_replaces_only_the_drifted_side(self):
+        # A 0.556 basis pins the ask at its protected floor, above the planned width.
+        e, first = self.run_desk(shift="-0.0017", basis=D(".556"))
+        e.advance(EPOCH + 20000)
+        now = self.resting(e)
+        self.assertEqual(now[D(".5599")], first[D(".5599")])
+        self.assertEqual(set(now), {D(".5428"), D(".5599")})
+
+    def test_close_levels_match_their_own_price_first(self):
+        # 100 and 110 bp bids sit 11 bp apart, inside the 20 bp drift tolerance.
+        fill_inner = Trade("MEXC", "sell", D(".5445"), D("4.59"), EPOCH + 2500)
+        e, first = self.run_desk([fill_inner], widths=(D(100), D(110)))
+        self.assertEqual(len(first), 4)
+        e.advance(EPOCH + 20000)
+        now = self.resting(e)
+        self.assertEqual(e.broker.orders[first[D(".5445")]].state, "filled")
+        self.assertNotEqual(now[D(".5445")], first[D(".5445")])
+        self.assertEqual(now[D(".5439")], first[D(".5439")])
+        self.assertEqual(e.broker.serial, 5)  # four openers and one refill, no duplicate
+
+    def test_refill_clears_costs_against_the_retained_side(self):
+        tight = {
+            "basis": D(".50"),
+            "widths": (D(20),),
+            "edge_bp": D(5),
+            "adverse_bp": D(0),
+            "latency_bp": D(0),
+        }
+        for side, price, shift, pair in (
+            ("sell", ".5487", "0.0008", {D(".5495"), D(".5521")}),
+            ("buy", ".5513", "-0.0008", {D(".5479"), D(".5505")}),
+        ):
+            with self.subTest(aggressor=side):
+                e, first = self.run_desk(
+                    [Trade("MEXC", side, D(price), D(100), EPOCH + 2500)], shift, **tight
+                )
+                self.assertEqual(set(first), {D(".5487"), D(".5513")})
+                for t in range(2500, 20001, 250):
+                    e.advance(EPOCH + t)
+                    bids = [o.q.price for o in e.broker.active if o.q.side == "buy"]
+                    asks = [o.q.price for o in e.broker.active if o.q.side == "sell"]
+                    if bids and asks:
+                        problem = spread_shortfall(self.config, D(1), max(bids), min(asks), D(".01"))
+                        self.assertFalse(problem, f"{max(bids)} / {min(asks)} at {t} ms")
+                self.assertEqual(len(e.broker.executions), 1)
+                self.assertEqual(set(self.resting(e)), pair)
+                self.assertFalse(set(self.resting(e).values()) & set(first.values()))
+
+    def rejections(self, e):
+        return [row for row in e.activity if row[1] == "rejected"]
+
+    def test_oversized_order_is_replaced_at_its_own_level(self):
+        # The fill lifts the FIRO weight past the deadband, so each bid target shrinks.
+        e, _ = self.run_desk(
+            [Trade("NonKYC", "sell", D(".54450"), D(5), EPOCH + 2500)],
+            "-0.00055",
+            opening()[2],
+            venue="NonKYC",
+            inventory=D("214.28"),
+            widths=(D(100), D(110)),
+        )
+        e.advance(EPOCH + 20000)
+        bids = {o.q.price: o.q.qty for o in e.broker.active if o.q.side == "buy"}
+        self.assertEqual(bids, {D(".54395"): D("4.5936"), D(".54340"): D("4.5983")})
+        self.assertFalse(self.rejections(e))
+
+    def test_refill_ask_fits_the_lots_a_kept_ask_leaves_free(self):
+        # The 0.5599 ask keeps 1 cheap FIRO locked. A later buy adds 2 FIRO, then
+        # 1 FIRO, of cheap lots. The plan assumes all of them are free at 0.5555.
+        for bought, why in ((2, "resized to the free lots"), (1, "too small, so replanned")):
+            with self.subTest(why):
+                prints = [
+                    Trade("MEXC", "sell", D(".5445"), D(1), EPOCH + 2500),
+                    Trade("MEXC", "buy", D(".5599"), D(5), EPOCH + 3500),
+                    Trade("MEXC", "sell", D(".5445"), D(bought), EPOCH + 16500),
+                    Trade("MEXC", "buy", D(".5555"), D(2), EPOCH + 32000),
+                ]
+                e, _ = self.run_desk(prints, basis=D(".556"), widths=(D(100), D(180)))
+                e.advance(EPOCH + 40000)
+                self.assertFalse(self.rejections(e))
+                last = e.broker.executions[-1]
+                self.assertEqual((last["side"], last["price"], last["qty"]), ("sell", D(".5555"), 2))
+
+    def test_size_tolerance_is_one_step_at_any_price(self):
+        def kept(resting_price, planned_price, planned_qty):
+            order = Order("P1", Quote("NonKYC", "buy", D(resting_price), D(4)), 0, 150)
+            plan = (Quote("NonKYC", "buy", D(planned_price), D(planned_qty)),)
+            return bool(retained([order], plan, 15000, D(".0001")))
+
+        for planned in (".54370", ".54530"):  # 14.69 bp either side of the resting price
+            with self.subTest(planned=planned):
+                self.assertTrue(kept(".54450", planned, "4"))
+                self.assertTrue(kept(".54450", planned, "3.9999"))
+                self.assertFalse(kept(".54450", planned, "3.9998"))
+                self.assertTrue(kept(".54450", planned, "4.0083"))
 
 
 class EngineTests(unittest.TestCase):

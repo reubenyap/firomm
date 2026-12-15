@@ -11,9 +11,9 @@ from . import venues
 from .account import Account
 from .broker import TERMINAL, Broker, Latency
 from .model import EPOCH, MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
-from .risk import check_book, depth, down, exit_room, positive, up
+from .risk import Fee, check_book, depth, down, exit_room, positive, up
 from .store import HISTORY_LIMIT, dumps
-from .strategy import Shock, range_plan, reference, scan, scheduled_plan
+from .strategy import Shock, range_plan, reference, scan, scheduled_plan, spread_shortfall
 
 
 class Tape:
@@ -160,6 +160,35 @@ class Tape:
         return event
 
 
+def retained(orders, plan, now, step):
+    """Pair resting orders with planned quotes so the pairs keep their queue position.
+
+    Exact prices come first, then the smallest drift. An unchanged price can
+    rest indefinitely. Up to 20 bp of drift is tolerated for 90 seconds. One
+    step absorbs size rounding. Returns the plan index kept by each order ID.
+    """
+    options = []
+    for o in orders:
+        if o.cancel_at:
+            continue
+        tolerance = D(".002") if now - o.created < 90000 else 0
+        same = [(abs(q.price / o.q.price - 1), n, q) for n, q in enumerate(plan) if q.side == o.q.side]
+        # An order resting at a planned price belongs to that level alone. If
+        # it is oversized there, replace it. Never move it to a nearby level.
+        if any(not drift for drift, _, _ in same):
+            same = [row for row in same if not row[0]]
+        options += [
+            (drift, o.id, n)
+            for drift, n, q in same
+            if o.q.qty - o.done <= q.qty + step and (not drift or drift < tolerance)
+        ]
+    kept = {}
+    for _, order_id, n in sorted(options):
+        if order_id not in kept and n not in kept.values():
+            kept[order_id] = n
+    return kept
+
+
 class Engine:
     def __init__(self, config, store=None, *, events=None, latency=None, session=1):
         config.validate_source()
@@ -183,6 +212,7 @@ class Engine:
         self.warm_until = 0
         self.caution = False
         self.reprice = 0
+        # ponytail: unused since per-order requoting. Kept so older builds can read checkpoints.
         self.last_ref = D(0)
         self.pair = []
         self.residual = D(0)
@@ -846,7 +876,7 @@ class Engine:
             self.skipped = (self.reason,)
             self.routes = ()
             return
-        mid, single = trusted
+        _, single = trusted
         c = self.config.local()
         ledger = self.ledgers[c.venue]
         typical = self.shocks[c.venue].typical or depth(self.books[c.venue])
@@ -921,19 +951,45 @@ class Engine:
             self.broker.cancel(self.now, [o for o in active if o.q.side == "buy"])
         if self.now < self.reprice:
             return
-        if active:
-            if (
-                self.last_ref
-                and abs(mid / self.last_ref - 1) < D(".002")
-                and all(self.now - o.created < 90000 for o in active)
-            ):
-                self.reprice = self.now + 15000
-                return
-            self.broker.cancel(self.now)
+        step = venues.RULES[c.venue].step
+        kept = retained(active, self.candidates, self.now, step)
+        missing = [q for n, q in enumerate(self.candidates) if n not in kept.values()]
+        stale = [o for o in active if o.id not in kept]
+        # The plan checks each bid against its own ask. A refill must also clear
+        # fees and edge against an older order kept on the other side.
+        for o in active:
+            for q in missing if o.id in kept else ():
+                if q.side == o.q.side:
+                    continue
+                bid, ask = (q.price, o.q.price) if q.side == "buy" else (o.q.price, q.price)
+                shortfall = spread_shortfall(c, min(q.qty, o.q.qty - o.done), bid, ask, step)
+                if shortfall:
+                    self.log("risk", f"{o.id} against the new {q.side} at {q.price}. {shortfall}")
+                    stale.append(o)
+                    break
+        if stale:
+            self.broker.cancel(self.now, stale)
             return
-        for quote in self.candidates:
+        # The plan assumed no bot orders. Size a missing ask to the lots the kept
+        # orders leave free. If a refill still cannot be reserved beside them,
+        # release the kept orders on its side and replan after settlement.
+        trial = replace(ledger, reserves=dict(ledger.reserves), order_ids=dict(ledger.order_ids))
+        for n, q in enumerate(missing):
+            if q.side == "sell":
+                free = sum(
+                    a for floor, _, a in trial.floors(c, Fee(c.fee), c.venue) if floor <= q.price
+                )
+                q = replace(q, qty=down(min(q.qty, free), step))
+            try:
+                trial.reserve(f"refill/{n}", q, c, remaining[c.venue], self.now, typical=typical)
+                missing[n] = q
+            except ValueError:
+                stale += [o for o in active if o.q.side == q.side]
+        if stale:
+            self.broker.cancel(self.now, stale)
+            return
+        for quote in missing:
             self.broker.submit([quote], c, self.ledgers, self.books, self.now, typical)
-        self.last_ref = mid
         self.reprice = self.now + 15000
 
     def _valid_live(self, now, event):
@@ -1002,7 +1058,6 @@ class Engine:
         )
         self.shocks[self.config.venue].healthy_since = None
         self.last_trade.clear()
-        self.last_ref = D(0)
         if not self.config.scheduled:
             self.reprice = 0
 
