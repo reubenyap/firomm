@@ -137,6 +137,9 @@ class Config:
     def scheduled(self) -> bool:
         return self.template in ("Liquidation", "Buyback")
 
+    def order_cap(self, *, single: bool, caution: bool) -> D:
+        return self.order_value / (2 if single else 1) / (2 if caution else 1)
+
     def local(self) -> "Config":
         if not self.cross:
             return self
@@ -279,3 +282,4 @@ class View:
     route_frozen: bool = False
     hedge_waiting: bool = False
     hedge_remaining_ms: int = 0
+    review_prompt: str = ""

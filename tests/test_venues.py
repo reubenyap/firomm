@@ -83,6 +83,22 @@ class Adapters(unittest.TestCase):
         frame["publicAggreDepths"]["bids"][0]["quantity"] = "0"
         self.assertEqual(feed.ingest(frame, EPOCH + 1200).bids[0][0], D(".5496"))
 
+    def test_mexc_quiet_confirmation_never_rewinds_or_skips_the_socket(self):
+        clock = [0]
+        feed = Mexc(lambda: clock[0], allow_snapshot=True)
+        snapshot = FIXTURES["MEXC"]["depth"]
+        initial = feed.ingest(snapshot, EPOCH)
+        for sequence in (9, 11):
+            clock[0] += 1.5
+            # Unrelated versions are ignored before interpreting their levels.
+            self.assertIsNone(feed.ingest(dict(snapshot, lastUpdateId=sequence, bids=[]), EPOCH + 1500))
+            self.assertIs(feed.book, initial)
+        self.assertFalse(feed.fresh())
+        self.assertEqual(feed.ingest(depth(11, 11), EPOCH + 3100).seq, 11)
+        with self.assertRaisesRegex(ValueError, "sequence gap"):
+            feed.ingest(depth(13, 13), EPOCH + 3200)
+        self.assertIsNone(feed.book)
+
     def test_mexc_gap_or_overlap_beyond_initial_bridge(self):
         for first in (11, 13):
             feed = Mexc()

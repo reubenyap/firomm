@@ -18,6 +18,25 @@ BUY = preset("Buyback")
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_preview_shows_the_order_cap_after_book_and_caution_reductions(self):
+        for preset_config in (SELL, BUY):
+            # Single-book opt-in does not reduce the budget if multiple books qualify.
+            config = replace(preset_config, single=True, duration_min=D(1))
+            for events, cap in ((None, D(5)), ([next(demo())], D("2.5"))):
+                e = Engine(config, events=events)
+                for caution in (False, True):
+                    with self.subTest(template=config.template, books=len(e.books), caution=caution):
+                        e.caution = caution
+                        e._evaluate(False)
+                        budget = cap / 2 if caution else cap
+                        self.assertIn(f"Up to {budget} USDT", preview(e))
+                        (order,) = e.candidates
+                        value = order.price * order.qty
+                        if order.side == "buy":
+                            value *= 1 + config.fee
+                        self.assertLessEqual(value, budget)
+                        self.assertLess(budget - value, D(".01"))
+
     def test_invalid_limits_and_incompatible_controls(self):
         for changes in (
             {"schedule_amount": D(0)},
@@ -142,6 +161,7 @@ class ScheduleTests(unittest.TestCase):
         use_live_rules({"MEXC": RULES["MEXC"]})
         book = next(demo())
         e = Engine(replace(BUY, single=True, live=True, duration_min=D(1)), events=[book])
+        self.assertIn("Up to 2.5 USDT per order", preview(e))
         e.now += 500
         start = e.now
         e.start()

@@ -15,6 +15,7 @@ from . import offline, venues
 from .model import MAX_FEED_AGE, LiveTrade, Rules
 from .nonkyc_http import NonKycError, defer_reads, public_get
 from .reads import _retry_after, wait_retry
+from .refresh import Refresh, clock_sample, close_stream
 
 _HOST = "ws.nonkyc.io"
 _SYMBOL = "FIRO/USDT"
@@ -225,41 +226,12 @@ class _Stream:
         return None
 
 
-def _clock(data, before, received):
-    # Charge the entire request time to the earliest possible execution.
-    server = data["serverTime"]
-    elapsed = received - before
-    if type(server) is not int or not 0 < server < 32503680000000 or not 0 <= elapsed <= 1000:
-        raise ValueError("Invalid NonKYC clock sample.")
-    return server - before, elapsed
-
-
-class _Refresh(Thread):
-    """A single request owned by one subscription. Never publish from this thread."""
-
-    def __init__(self, read, route, requested, book):
-        super().__init__(name="nonkyc-refresh", daemon=True)
-        self.read, self.route = read, route
-        self.requested, self.book = requested, book
-
-    def run(self):
-        try:
-            with offline.nonkyc_network():
-                self.reply = self.read(self.route)
-                self.received = _ms()
-        except NonKycError as exc:
-            self.reply = NonKycError(
-                "NonKYC refresh failed.", status=exc.status, retry_after=exc.retry_after
-            )
-        except Exception:  # noqa: BLE001 - never print a transport traceback from a daemon
-            self.reply = NonKycError("NonKYC refresh failed.")
-
-
 class MarketFeed(Thread):
     def __init__(self, publish):
         super().__init__(name="nonkyc-public", daemon=True)
         self.publish = publish
         self.cancelled = Event()
+        self.stop_reason = ""
         self.read_lock = Lock()
         self.seen = {}
 
@@ -269,7 +241,7 @@ class MarketFeed(Thread):
     def _read(self, name):
         # A canceled subscription can still have one bounded read finishing
         # while a new connection starts. Never overlap the two requests.
-        with self.read_lock:
+        with self.read_lock, offline.nonkyc_network():
             if self.cancelled.is_set():
                 raise InterruptedError
             return public_get(name)
@@ -289,42 +261,27 @@ class MarketFeed(Thread):
             stream.check(now)
             if pending and not pending.is_alive():
                 job, pending = pending, None
-                if ws.close_code is not None:
-                    raise OSError("Disconnected during refresh.")
-                if isinstance(job.reply, NonKycError):
-                    # A newer book no longer needs this confirmation. Always
-                    # honor access refusals and cooldowns, even for old depth.
-                    if (
-                        job.route == "depth"
-                        and stream.book is not job.book
-                        and job.reply.status in (500, 502, 503, 504)
-                        and not job.reply.retry_after
-                    ):
-                        continue
-                    raise job.reply
+                if not job.applicable(ws, stream.book):
+                    continue
                 if job.route == "depth":
-                    # Any accepted WebSocket change supersedes the request,
-                    # even if REST raced ahead to the new sequence number.
-                    if stream.book is job.book:
-                        event = stream.confirm(job.reply, job.requested, now)
-                        if event and not self.cancelled.is_set():
-                            self.publish(event)
+                    event = stream.confirm(job.reply, job.requested, now)
+                    if event and not self.cancelled.is_set():
+                        self.publish(event)
                 elif job.route == "time":
-                    offset, uncertainty = _clock(job.reply, job.requested, job.received)
-                    if abs(offset - stream.offset) > 1000:
-                        raise ValueError("NonKYC clock changed.")
-                    stream.offset, stream.uncertainty = offset, uncertainty
+                    stream.offset, stream.uncertainty = clock_sample(
+                        job.reply, job.requested, job.received, stream.offset
+                    )
                 elif rules != _rules(job.reply, job.requested + stream.offset):
                     raise ValueError("NonKYC market rules changed.")
                 continue
             if not pending:
                 if stream.confirm_due is not None and now >= stream.confirm_due:
-                    pending = _Refresh(self._read, "depth", now, stream.book)
+                    pending = Refresh(self._read, "depth", now, stream.book, _ms)
                 elif now >= clock_due:
-                    pending = _Refresh(self._read, "time", now, stream.book)
+                    pending = Refresh(self._read, "time", now, stream.book, _ms)
                     clock_due = now + 60000
                 elif now >= rules_due:
-                    pending = _Refresh(self._read, "market", now, stream.book)
+                    pending = Refresh(self._read, "market", now, stream.book, _ms)
                     rules_due = now + 60000
                 if pending:
                     pending.start()
@@ -340,41 +297,40 @@ class MarketFeed(Thread):
         delay = 1
         with offline.nonkyc_network():
             while not self.cancelled.is_set():
+                ws = sock = None
                 started = _ms()
                 status = retry = 0
                 try:
                     market = self._read("market")
                     before = _ms()
                     sample = self._read("time")
-                    clock = _clock(sample, before, _ms())
+                    clock = clock_sample(sample, before, _ms())
                     rules = _rules(market, sample["serverTime"])
                     if self.cancelled.is_set():
                         return
                     venues.use_live_rules({"NonKYC": rules})
                     self.publish(rules)
                     tls = offline.client_tls()
-                    with (
-                        offline.nonkyc_socket(_HOST, timeout=5) as sock,
-                        connect(
-                            "wss://ws.nonkyc.io",
-                            sock=sock,
-                            ssl=tls,
-                            server_hostname=_HOST,
-                            proxy=None,
-                            compression=None,
-                            user_agent_header=None,
-                            open_timeout=5,
-                            close_timeout=1,
-                            ping_interval=5,
-                            ping_timeout=5,
-                            max_size=_MAX_FRAME,
-                            max_queue=16,
-                        ) as ws,
-                    ):
-                        ws.socket.settimeout(12)
-                        if self.cancelled.is_set():
-                            return
-                        self._listen(ws, rules, clock)
+                    sock = offline.nonkyc_socket(_HOST, timeout=5)
+                    ws = connect(
+                        "wss://ws.nonkyc.io",
+                        sock=sock,
+                        ssl=tls,
+                        server_hostname=_HOST,
+                        proxy=None,
+                        compression=None,
+                        user_agent_header=None,
+                        open_timeout=5,
+                        close_timeout=1,
+                        ping_interval=5,
+                        ping_timeout=5,
+                        max_size=_MAX_FRAME,
+                        max_queue=16,
+                    )
+                    ws.socket.settimeout(12)
+                    if self.cancelled.is_set():
+                        return
+                    self._listen(ws, rules, clock)
                 except NonKycError as exc:
                     status, retry = exc.status, exc.retry_after
                 except InvalidStatus as exc:
@@ -390,18 +346,20 @@ class MarketFeed(Thread):
                     TypeError,
                     KeyError,
                     ArithmeticError,
-                    RecursionError,
+                    RuntimeError,
                 ):
                     pass
                 finally:
                     venues.use_live_rules({})
+                    close_stream(ws, sock)
                 if self.cancelled.is_set():
                     return
                 if status == 429:
                     self.publish("NonKYC rate limit. Market data paused.")
                     retry = retry or 60
                 elif status in (401, 403, 451) or 300 <= status < 400:
-                    self.publish("NonKYC access refused. Market data stopped.")
+                    self.stop_reason = "NonKYC access refused. Market data stopped."
+                    self.publish(self.stop_reason)
                     self.stop()
                 else:
                     self.publish("NonKYC data unavailable or out of sync. Reconnecting.")

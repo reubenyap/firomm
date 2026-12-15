@@ -14,6 +14,7 @@ from websockets.http11 import Response
 from firomm import nonkyc_feed as feed
 from firomm import venues
 from firomm.model import EPOCH, Book, LiveTrade, Rules
+from firomm.refresh import Refresh
 
 MARKET = {
     "symbol": "FIRO/USDT",
@@ -99,18 +100,17 @@ class NonKycFeedTests(unittest.TestCase):
             )
         )
         self.jobs = []
-        refresh = feed._Refresh
 
         def track(*args):
-            job = refresh(*args)
+            job = Refresh(*args)
             self.jobs.append(job)
             return job
 
-        self.enterContext(patch.object(feed, "_Refresh", side_effect=track))
+        self.enterContext(patch.object(feed, "Refresh", side_effect=track))
         self.socket = self.enterContext(patch.object(feed.offline, "nonkyc_socket"))
         self.tls = self.enterContext(patch.object(feed.offline, "client_tls"))
         self.connect = self.enterContext(patch.object(feed, "connect"))
-        self.ws = self.connect.return_value.__enter__.return_value
+        self.ws = self.connect.return_value
         self.ws.close_code = None
 
     def open(self):
@@ -178,7 +178,7 @@ class NonKycFeedTests(unittest.TestCase):
         self.assertEqual(kwargs["server_hostname"], "ws.nonkyc.io")
         self.assertIsNone(kwargs["proxy"])
         self.assertIs(kwargs["ssl"], self.tls.return_value)
-        self.assertIs(kwargs["sock"], self.socket.return_value.__enter__.return_value)
+        self.assertIs(kwargs["sock"], self.socket.return_value)
         self.assertEqual(
             [json.loads(c.args[0]) for c in self.ws.send.call_args_list],
             [
@@ -434,6 +434,15 @@ class NonKycFeedTests(unittest.TestCase):
         # The test cancels at the end of the first bounded wait.
         self.market.cancelled.wait.assert_called_once_with(3600)
         self.connect.assert_called_once()
+
+    def test_failed_refresh_start_and_close_do_not_stop_retries(self):
+        self.ws.close.side_effect = RuntimeError("private detail")
+        with patch.object(Refresh, "start", side_effect=RuntimeError("private detail")):
+            self.drive([(5, TRADES), (10, BOOK), (1010, None)])
+        self.market.cancelled.wait.assert_called_once_with(1)
+        self.socket.return_value.close.assert_called_once()
+        self.assertIn("Reconnecting", self.events[-1])
+        self.assertNotIn("private detail", str(self.events))
 
     def test_access_denied_stops_market(self):
         self.rest.side_effect = feed.NonKycError("Refused", status=403)

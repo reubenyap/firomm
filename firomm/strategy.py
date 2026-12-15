@@ -124,7 +124,7 @@ def scheduled_plan(
         headroom = config.budget * D(".02") - gross
         if headroom <= 0:
             raise ValueError(f"Open orders worth {gross} USDT use the 2% limit.")
-        budget = config.order_value / (2 if single else 1) / (2 if caution else 1)
+        budget = config.order_cap(single=single, caution=caution)
         bid, ask = book.bids[0][0], book.asks[0][0]
         improve = rules.tick if ask - bid >= 2 * rules.tick else ZERO
         limit = config.price_limit
@@ -203,7 +203,7 @@ def range_plan(
     rules = RULES[config.venue]
     shadow = _preview(ledger)
     result, reasons = [], []
-    budget = config.order_value / (2 if single else 1) / (2 if caution else 1)
+    budget = config.order_cap(single=single, caution=caution)
     required = (config.adverse_bp + config.latency_bp + config.edge_bp) / BP
     # Solve (1+h)(1-fee) >= (1-h)(1+fee)(1+required) for h as well
     # as imposing the explicit sum-of-budgets floor on the full width.

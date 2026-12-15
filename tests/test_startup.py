@@ -46,3 +46,14 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("private path", self.assert_rejected("--profile", "private path"))
         with patch("PySide6.QtCore.QStandardPaths.writableLocation", return_value=""):
             self.assert_rejected()
+
+    def test_blank_profile_never_selects_the_working_directory_or_default(self):
+        with (
+            patch("PySide6.QtCore.QStandardPaths.writableLocation") as default,
+            patch("firomm.venues.local_path") as local,
+        ):
+            for value in ("", "  ", "\t"):
+                with self.subTest(profile=value):
+                    self.assert_rejected("--profile", value)
+            default.assert_not_called()
+            local.assert_not_called()

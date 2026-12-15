@@ -11,10 +11,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from firomm.dashboard import export, snapshot
-from firomm.engine import Engine
+from firomm.engine import Engine, Tape
 from firomm.model import EPOCH, preset
 from firomm.store import Store, dumps, loads
-from firomm.venues import demo
+from firomm.venues import FIXTURES, demo
 
 
 def checkpoint(store):
@@ -113,6 +113,67 @@ class HistoryTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "changed"):
                 Engine.recover(store, dict(store.read(), digest="0" * 64))
+
+    def test_migrate_long_demo_preserving_cursor_and_audit_records(self):
+        with closing(Store(self.profile)) as store:
+            engine = Engine(self.config, store)
+            engine.start()
+            # Keep the journal but batch writes for this test. Stop inside
+            # a partial cycle just before the simulated NonKYC outage.
+            with patch.object(engine, "save"):
+                engine.advance(EPOCH + 809_125)
+            engine.save()
+            original = checkpoint(store)
+            fills = list(store.fills(1))
+            seen = store.db.execute("SELECT COUNT(*) FROM seen").fetchone()
+            self.assertGreater(len(fills), 100)
+            old = original.copy()
+            del old["demo_cycle"]
+            stream, digest = demo(), sha256()
+            for event in islice(stream, old["count"]):
+                digest.update(dumps(event).encode())
+            old["digest"] = digest.hexdigest()
+            self.assertNotEqual(original["digest"], old["digest"])
+            store.commit(old, [])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                Engine.recover(store, dict(store.read(), digest="0" * 64))
+            self.assertEqual(checkpoint(store), old)
+            after = list(islice(stream, 120))
+            for _ in range(2):
+                restored = Engine.recover(store, store.read())
+                self.assertEqual(restored.books, engine.books)
+                self.assertEqual(restored.broker.serial, engine.broker.serial)
+                self.assertEqual(restored.tape.count, original["count"])
+                self.assertEqual(restored.tape.prefix_digest, original["digest"])
+                self.assertEqual([restored.tape.pop() for _ in after], after)
+                self.assertEqual(list(store.fills(1)), fills)
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM seen").fetchone(), seen)
+                self.assertEqual(checkpoint(store)["demo_cycle"], original["demo_cycle"])
+
+    def test_demo_seek_verifies_cycle_and_is_bounded_after_one_day(self):
+        # The pre-cycle implementation hashed all 387,363 serialized events.
+        old = {
+            "now": EPOCH + 86_400_000,
+            "count": 387_363,
+            "digest": "dcab5dfa90e9d6fcc79ab5e9dab90062e9881dc462f82f95018cce4c91bd210d",
+        }
+        tape = Tape(self.config)
+        tape.seek_demo(old)
+        self.assertEqual(tape.next, next(demo(start=86_401)))
+        state = dict(old, demo_cycle=tape.demo_cycle, digest=tape.prefix_digest)
+        restored = Tape(self.config)
+        with patch.object(restored, "pop", wraps=restored.pop) as pop:
+            restored.seek_demo(state)
+        self.assertEqual(pop.call_count, tape.demo_cycle + 3)
+        self.assertEqual(restored.next, tape.next)
+        for bad in ({"count": old["count"] - 1}, {"now": EPOCH}, {"demo_cycle": 12}, {"digest": "bad"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "changed"):
+                Tape(self.config).seek_demo(dict(state, **bad))
+        with (
+            patch.dict(FIXTURES["NonKYC"]["snapshot"]["params"], sequence="334"),
+            self.assertRaisesRegex(ValueError, "changed"),
+        ):
+            Tape(self.config).seek_demo(state)
 
     def test_stale_partial_backup_does_not_block_a_healthy_profile(self):
         with closing(Store(self.profile)) as store:

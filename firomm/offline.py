@@ -12,6 +12,8 @@ from threading import BoundedSemaphore, Thread, local
 _access = local()
 _MEXC = ("api.mexc.com", "wbs-api.mexc.com")
 _NONKYC = ("api.nonkyc.io", "ws.nonkyc.io")
+_NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
+_LOCAL_TRANSLATION = ipaddress.IPv6Network("64:ff9b:1::/48")
 # The public feed and the one-shot account reader can resolve concurrently.
 # A stuck OS resolver keeps its slot until it actually returns.
 _resolvers = BoundedSemaphore(2)
@@ -66,6 +68,20 @@ def nonkyc_socket(host: str, timeout: float, *, remaining=None):
     return _socket(_NONKYC, host, timeout, remaining)
 
 
+def _public_address(host):
+    ip = ipaddress.ip_address(host)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id or ip in _LOCAL_TRANSLATION:
+            return False
+        if ip in _NAT64:
+            ip = ipaddress.IPv4Address(ip.packed[-4:])
+        elif ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip.is_site_local or ip.is_reserved:
+            return False
+    return ip.is_global and not ip.is_multicast
+
+
 def _socket(hosts, host, timeout, remaining):
     if host not in hosts or hosts != getattr(_access, "hosts", ()):
         raise PermissionError("Network access is disabled for this operation.")
@@ -95,11 +111,14 @@ def _socket(hosts, host, timeout, remaining):
         except Empty:
             continue
     for family, kind, proto, _, address in addresses[:4]:
-        ip = ipaddress.ip_address(address[0])
-        if not ip.is_global or ip.is_multicast or address[1] != 443:
+        if address[1] != 443 or (len(address) == 4 and address[3]) or not _public_address(address[0]):
             continue
         timeout = left()
-        sock = socket.socket(family, kind, proto)
+        _access.dialing = True
+        try:
+            sock = socket.socket(family, kind, proto)
+        finally:
+            _access.dialing = False
         try:
             sock.settimeout(timeout)
             _access.target = address
@@ -120,6 +139,8 @@ def _deny(event, args):
             event == "socket.__new__"
             and args[1] in (socket.AF_INET, socket.AF_INET6)
             and args[2] == socket.SOCK_STREAM
+            # TLS wraps the connected descriptor in a second Python object.
+            and (getattr(_access, "dialing", False) or isinstance(args[0], ssl.SSLSocket))
         ):
             return
         if (

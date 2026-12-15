@@ -5,11 +5,12 @@ from dataclasses import replace
 from decimal import Decimal as D
 from functools import partial
 from hashlib import sha256
+from itertools import islice
 
 from . import venues
 from .account import Account
 from .broker import TERMINAL, Broker, Latency
-from .model import MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
+from .model import EPOCH, MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
 from .risk import check_book, depth, down, exit_room, positive, up
 from .store import HISTORY_LIMIT, dumps
 from .strategy import Shock, range_plan, reference, scan, scheduled_plan
@@ -21,6 +22,8 @@ class Tape:
     def __init__(self, config, events=None):
         if config.live and events is None:
             raise ValueError(f"Live paper requires a fresh {config.venue} opening snapshot.")
+        self.demo = events is None and not config.replay
+        self.demo_cycle = 0
         source = sha256() if config.replay and events is None else None
         if events is None:
             events = (
@@ -39,7 +42,61 @@ class Tape:
 
     @property
     def prefix_digest(self):
+        if self.demo_cycle:
+            digest = self._digest.copy()
+            digest.update(str(self.count).encode())
+            return digest.hexdigest()
         return self._archived_digest or self._digest.hexdigest()
+
+    def seek_demo(self, state):
+        """Verify the opening and one whole cycle, then jump directly to the final cycle."""
+        now = state["now"]
+        while self.next.at <= now and not self.demo_cycle:
+            self.pop()
+        if self.demo_cycle:
+            periods = (now - EPOCH) // (1000 * venues.DEMO_PERIOD) - 1
+            if periods:
+                self.stream.close()
+                self.stream = venues.demo(start=(periods + 1) * venues.DEMO_PERIOD + 1)
+                self.next = next(self.stream)
+                self.count += periods * self.demo_cycle
+            while self.next.at <= now:
+                self.pop()
+        if self.count != state["count"] or state.get("demo_cycle", self.demo_cycle) != self.demo_cycle:
+            raise ValueError("Demo cursor changed. Restore the original checkpoint.")
+        expected = self.prefix_digest
+        if self.demo_cycle and "demo_cycle" not in state:
+            expected = self._legacy_demo_digest()
+        if expected != state["digest"]:
+            raise ValueError("Demo inputs changed. Restore the original simulation.")
+
+    def _legacy_demo_digest(self):
+        """Check every byte of the previous SHA-256 once, before migrating the cursor."""
+        events = venues.demo()
+        digest = sha256()
+        for event in islice(events, len(VENUES)):
+            digest.update(dumps(event).encode())
+        # Only two integers vary across cycles. Reuse the canonical JSON of
+        # one cycle instead of reconstructing and serializing each order book.
+        templates = []
+        for event in islice(events, self.demo_cycle):
+            row = dumps(event).encode().replace(b"%", b"%%")
+            row = row.replace(f'"at":{event.at}'.encode(), b'"at":%d')
+            seq = None
+            if isinstance(event, Book):
+                seq = event.seq
+                row = row.replace(f'"seq":{seq}'.encode(), b'"seq":%d')
+            templates.append((row, event.at, seq))
+        for index in range(len(VENUES), self.count, self.demo_cycle):
+            seconds = (index - len(VENUES)) // self.demo_cycle * venues.DEMO_PERIOD
+            ms = seconds * 1000
+            digest.update(
+                b"".join(
+                    row % (at + ms) if seq is None else row % (at + ms, seq + seconds)
+                    for row, at, seq in templates[: self.count - index]
+                )
+            )
+        return digest.hexdigest()
 
     @classmethod
     def stopped(cls, config, state, outcome):
@@ -84,7 +141,8 @@ class Tape:
                 with suppress(OSError, ValueError):
                     failed.close()
                 self.record_error = f"Recording stopped. {exc}"
-        self._digest.update(dumps(event).encode())
+        if not self.demo_cycle:
+            self._digest.update(dumps(event).encode())
         self.count += 1
         try:
             self.next = next(self.stream, None)
@@ -96,6 +154,9 @@ class Tape:
             self.next = None
         if self.next is None:
             self.outcome = self.error or "End of recording"
+        elif self.demo and not self.demo_cycle and self.next.at > EPOCH + 1000 * venues.DEMO_PERIOD:
+            self.demo_cycle = self.count - len(VENUES)
+            self._digest.update(dumps(venues.FIXTURES).encode())
         return event
 
 
@@ -103,7 +164,6 @@ class Engine:
     def __init__(self, config, store=None, *, events=None, latency=None, session=1):
         config.validate_source()
         self.config = config
-        self.demo = events is None and not config.replay and not config.live
         self.live_rules = venues.live_rules(config.venue) if config.live else None
         self.min_live_seq = 0
         if config.live and not self.live_rules:
@@ -112,6 +172,7 @@ class Engine:
         self.session = session
         self.broker = Broker(latency or Latency(), self.log, live=config.live)
         self.tape = Tape(config, events)
+        self.demo = self.tape.demo
         self.books = {}
         self.last_trade = {}
         self.shocks = {v: Shock() for v in (VENUES if config.cross else [config.venue])}
@@ -315,6 +376,8 @@ class Engine:
         )
         if self.config.replay:
             data["replay_outcome"] = self.tape.outcome
+        if self.tape.demo_cycle:
+            data["demo_cycle"] = self.tape.demo_cycle
         if self.config.scheduled:
             data["schedule_start"] = self.schedule_start
         if self.config.live:
@@ -419,6 +482,9 @@ class Engine:
             self.control = "Stopped"
         if self.config.live:
             self.tape = Tape(self.config, events=())
+        elif self.demo:
+            self.tape = Tape(self.config)
+            self.tape.seek_demo(state)
         elif self.config.replay and self.status == "Stopped":
             outcome = state.get("replay_outcome") or store.replay_outcome(state)
             self.tape = Tape.stopped(self.config, state, outcome)
@@ -494,6 +560,15 @@ class Engine:
                     f"Wait for current {self.config.venue} rules, fresh depth and a complete warm-up."
                 )
 
+    @property
+    def archive_loss(self) -> bool:
+        return (
+            self.control == "Stopped"
+            and (self.config.scheduled or self.config.replay or self.config.live)
+            and bool(self.account.latch)
+            and bool(self.account.missing or self.account.stale)
+        )
+
     def command(self, action, config=None):
         if action in ("pause", "stop", "emergency"):
             if self.control != "Stopped":
@@ -514,12 +589,7 @@ class Engine:
         elif action == "review":
             if self.broker.active or self.control == "Running":
                 raise ValueError("Pause and reconcile first.")
-            if (
-                self.control == "Stopped"
-                and (self.config.scheduled or self.config.replay or self.config.live)
-                and self.account.latch
-                and (self.account.missing or self.account.stale)
-            ):
+            if self.archive_loss:
                 # No later mark can arrive. Archive the operator's acknowledgement
                 # without rebasing losses or unlocking this stopped portfolio.
                 source = (
@@ -830,9 +900,7 @@ class Engine:
         for o in active:
             if o.state in ("cancel pending", "unknown"):
                 continue
-            budget = c.order_value / (2 if self.caution else 1)
-            if single:
-                budget /= 2
+            budget = c.order_cap(single=single, caution=self.caution)
             i = 0 if o.q.side == "buy" else 1
             share = c.participation if c.scheduled else D(".10")
             limit = min(depth(remaining[o.q.venue])[i], typical[i]) * share

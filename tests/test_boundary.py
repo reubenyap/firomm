@@ -36,7 +36,7 @@ def disallowed_reference(node):
         name = node.value
     else:
         return False
-    return name in {"__import__", "import_module", "QProcess", "QDesktopServices"}
+    return name in {"__import__", "import_module", "modules", "QProcess", "QDesktopServices"}
 
 
 class BoundaryTests(unittest.TestCase):
@@ -44,6 +44,8 @@ class BoundaryTests(unittest.TestCase):
         code = """
 from firomm.offline import enforce, mexc_network, mexc_socket, nonkyc_network, nonkyc_socket
 import socket
+from unittest.mock import patch
+from firomm.offline import client_tls
 enforce()
 for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
     try:
@@ -62,12 +64,18 @@ for network, dial, host, other_dial, other_host in (
                     lambda: dial(other_host, 2),
                     lambda: other_dial(other_host, 2),
                     lambda: dial(host + '.example.com', 2),
+                    socket.socket,
                     lambda: socket.socket().connect(('127.0.0.1', 443))):
         try:
             attempt()
         except PermissionError:
             continue
         raise AssertionError('unapproved request during a read')
+    answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+    with patch("socket.getaddrinfo", return_value=answer), patch.object(socket.socket, "connect"):
+        with dial(host, 2) as raw:
+            with client_tls().wrap_socket(raw, server_hostname=host, do_handshake_on_connect=False):
+                pass
 """
         subprocess.run([sys.executable, "-c", code], check=True)
 
@@ -76,6 +84,9 @@ for network, dial, host, other_dial, other_host in (
             "__import__('socket')",
             "loader = importlib.import_module",
             "getattr(builtins, '__import__')",
+            "sys.modules['socket']",
+            "from sys import modules as loaded",
+            "getattr(sys, 'modules')",
             "exec(source)",
             "from PySide6.QtCore import QProcess as Runner",
             "QtCore.QProcess.startDetached(command)",

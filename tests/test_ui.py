@@ -375,8 +375,36 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(w.cards[0][1].text(), "Unpriced")
         w.stop.click()
         self.wait(lambda: w.view.status == "Stopped")
+        self.assertFalse(w.review.isEnabled())
         self.start("Observe")
         self.assertFalse(w.view.config.live or w.feed.isEnabled())
+
+    def test_stopped_live_loss_can_only_be_acknowledged_once(self):
+        w = self.window
+        publish, book = self.connect_market("NonKYC")
+        self.start("Protected range")
+        peak = dict(w.view.metrics)["Peak / loss limit"]
+        publish(
+            replace(
+                book,
+                bids=((Decimal(".699"), Decimal(5000)),),
+                asks=((Decimal(".701"), Decimal(5000)),),
+                at=int(monotonic() * 1000),
+                seq=book.seq + 1,
+            )
+        )
+        self.wait(lambda: w.view.status == "Hard stop")
+        w.stop.click()
+        self.wait(lambda: w.view.status == "Stopped")
+        self.assertTrue(w.review.isEnabled())
+        with patch.object(w, "confirm", return_value=True) as confirm:
+            w.review.click()
+            self.assertIn("unpriced", confirm.call_args.args[0])
+        self.wait(lambda: not w.review.isEnabled())
+        self.assertEqual(w.view.status, "Stopped")
+        self.assertEqual(dict(w.view.metrics)["Peak / loss limit"], peak)
+        self.assertNotIn("Review required", w.notice.text())
+        self.assertTrue(w.configure.isEnabled())
 
     def test_live_schedule_defaults_and_stale_book(self):
         w = self.window

@@ -1015,7 +1015,7 @@ class Window(QMainWindow):
             usable and not view.route_frozen and view.status in ("Paused", "Suspended")
         )
         self.stop.setEnabled(view.status in ("Running", "Paused", "Suspended", "Hard stop"))
-        self.review.setEnabled(view.status in ("Stopped", "Paused", "Hard stop"))
+        self.review.setEnabled(bool(view.review_prompt) and not comparing)
         can_sell = usable and view.status == "Paused" and view.config.template != "Observe"
         self.loss.setEnabled(can_sell and not view.config.cross and not view.config.scheduled)
         self.hedge_panel.setVisible(view.hedge_waiting)
@@ -1094,20 +1094,9 @@ class Window(QMainWindow):
         )
 
     def review_stop(self):
-        message = (
-            "Confirm you have reviewed the fills, limits and losses. "
-            "This clears the buy streak. After a loss stop it also resets the "
-            "loss reference to current marked equity. Resume separately."
-        )
-        if self.view.status == "Stopped" and (
-            self.view.at_end or self.view.config.live or self.view.config.scheduled
-        ):
-            message = (
-                "Confirm you reviewed the final fills, limits and losses. If the last book "
-                "cannot price the holdings, the loss stop will be archived without resetting "
-                "equity. This simulation stays stopped. You can start a fresh simulation."
-            )
-        if self.confirm(message):
+        # A scheduled session can end while the confirmation dialog is open.
+        prompt = self.view.review_prompt
+        if prompt and self.confirm(prompt) and prompt == self.view.review_prompt:
             self.worker.send(Command("review"))
 
     def manage_keys(self):

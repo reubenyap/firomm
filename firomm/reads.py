@@ -1,7 +1,6 @@
 """Shared response limits and data types for read-only exchange requests."""
 
 import json
-import re
 import ssl
 import time
 from contextlib import closing
@@ -11,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 
 _LIMIT = 2 * 1024 * 1024
+_MAX_RETRY = 24 * 60 * 60
 
 
 class ReadError(ValueError):
@@ -49,12 +49,17 @@ def _unique(pairs):
 
 
 def _retry_after(value):
-    if re.fullmatch(r"[0-9]{1,9}", value):
-        return max(1, int(value))
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        # Bound the conversion even for an entire header of digits.
+        digits = value.lstrip("0") or "0"
+        if len(digits) > len(str(_MAX_RETRY)):
+            return _MAX_RETRY
+        return min(_MAX_RETRY, max(1, int(digits)))
     try:
         date = parsedate_to_datetime(value)
         if date.tzinfo is not None:
-            return max(1, int(date.timestamp() - time.time()) + 1)
+            return min(_MAX_RETRY, max(1, int(date.timestamp() - time.time()) + 1))
     except (ValueError, OverflowError, OSError, TypeError):
         pass
     return 60

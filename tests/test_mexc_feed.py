@@ -4,6 +4,7 @@ import json
 import unittest
 from copy import deepcopy
 from decimal import Decimal as D
+from threading import Event
 from unittest.mock import Mock, patch
 
 from websockets.datastructures import Headers
@@ -77,6 +78,8 @@ class PublicFeedTests(unittest.TestCase):
             except StopIteration:
                 self.market.stop()
                 raise TimeoutError
+            if callable(message):
+                message = message()
             if message is None:
                 raise TimeoutError
             return message
@@ -161,7 +164,10 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual(list(map(type, self.events)), [str])
 
     def test_clock_jump_interrupts_a_confirmed_book(self):
-        with patch.object(feed, "_CLOCK_INTERVAL", 1001):
+        with (
+            patch.object(feed, "_CLOCK_INTERVAL", 1001),
+            patch.object(feed.Refresh, "start", feed.Refresh.run),
+        ):
             self.drive(
                 [(10, ack(DEPTH)), (200, ack(DEALS)), (1001, None), (1010, PRINT)],
                 [change(11, 11, 200)],
@@ -170,10 +176,82 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual(self.read.call_args.args, ("time",))
 
     def test_quiet_socket_rechecks_rest_but_never_opens_without_a_bridge(self):
-        self.drive([(10, ack(DEPTH)), (50, ack(DEALS))] + [(i, None) for i in range(100, 20500, 100)])
+        with patch.object(feed.Refresh, "start", feed.Refresh.run):
+            self.drive(
+                [(10, ack(DEPTH)), (50, ack(DEALS))] + [(i, None) for i in range(100, 20500, 100)]
+            )
         self.assertEqual(self.read.call_count, 3 + 20)
         self.assertEqual(json.loads(self.ws.send.call_args.args[0]), {"method": "PING"})
         self.assertEqual(list(map(type, self.events)), [Rules, str])
+
+    def test_blocked_depth_cannot_mask_delta_or_freshen_its_replacement(self):
+        self._blocked_refresh("depth")
+
+    def test_blocked_clock_resample_does_not_prevent_updates(self):
+        self._blocked_refresh("time")
+
+    def _blocked_refresh(self, route):
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+        jobs = []
+        refresh = feed.Refresh
+
+        def track(*args):
+            job = refresh(*args)
+            jobs.append(job)
+            return job
+
+        def read(name):
+            if not jobs:
+                return self.data[name]
+            started.set()
+            release.wait(5)
+            if name == "time":
+                return {"serverTime": EPOCH + 1300}
+            return dict(self.changed_depth(), lastUpdateId=12)
+
+        def deliver_delta():
+            self.assertTrue(started.wait(2))
+            self.assertTrue(jobs[-1].is_alive())
+            return change(12, 12, 1900)
+
+        def complete():
+            self.assertEqual(self.events[-1].seq, 12)
+            release.set()
+            jobs[-1].join(2)
+            self.assertFalse(jobs[-1].is_alive())
+
+        # The initial book expires at 2200. Its successor arrives at 2000,
+        # before REST returns. REST has no authority to move that deadline.
+        self.read.side_effect = read
+        with (
+            patch.object(feed, "Refresh", side_effect=track),
+            patch.object(feed, "_CLOCK_INTERVAL", 1200 if route == "time" else 60000),
+        ):
+            self.drive(
+                [
+                    (10, ack(DEPTH)),
+                    (200, ack(DEALS)),
+                    (1200, None),
+                    (2000, deliver_delta),
+                    (2200 if route == "time" else 2250, complete),
+                    (2300, change(13, 13, 2300)),
+                ],
+                [change(11, 11, 200)],
+            )
+        self.assertEqual([job.route for job in jobs], [route])
+        self.assertEqual([b.seq for b in self.events if isinstance(b, Book)], [11, 12, 13])
+        self.assertEqual(self.events[2].expires_at, 3900)
+        self.assertFalse(any(isinstance(e, str) for e in self.events))
+
+    def test_failed_refresh_start_and_close_do_not_stop_retries(self):
+        self.ws.close.side_effect = RuntimeError("private detail")
+        with patch.object(feed.Refresh, "start", side_effect=RuntimeError("private detail")):
+            self.drive([(10, ack(DEPTH)), (200, ack(DEALS)), (1200, None)], [change(11, 11, 200)])
+        self.market.cancelled.wait.assert_called_once_with(1)
+        self.sock.return_value.close.assert_called_once()
+        self.assertIn("Reconnecting", self.events[-1])
+        self.assertNotIn("private detail", str(self.events))
 
     def test_print_before_delayed_first_gap_cannot_fill(self):
         self.drive([(10, ack(DEPTH)), (200, ack(DEALS)), (1010, PRINT), (1100, change(12, 13))])
@@ -270,9 +348,12 @@ class PublicFeedTests(unittest.TestCase):
         self.assertIsNone(stream.snapshot(self.data["depth"], 1100))
         book = stream.snapshot(dict(self.data["depth"], lastUpdateId=11), 2100)
         self.assertEqual((book.seq, book.expires_at), (13, 3000))
-        with self.assertRaises(ValueError):
-            stream.snapshot(self.data["depth"], 2900)
-        self.assertIsNone(stream.depth.book)
+        for seq in (10, 14):
+            self.assertIsNone(stream.snapshot(dict(self.data["depth"], lastUpdateId=seq), 2900))
+            self.assertEqual(stream.depth.book.seq, 13)
+            self.assertEqual(stream.expires_at, 3000)
+        with self.assertRaises(TimeoutError):
+            stream.check(3001)
 
     def test_ignore_presnapshot_prints_and_require_id_current_time_and_aggressor(self):
         stream = feed._Stream(venues.RULES["MEXC"], EPOCH, {})
@@ -412,7 +493,7 @@ class PublicFeedTests(unittest.TestCase):
         )
         with patch.object(feed, "defer_reads") as defer:
             self.market.run()
-            defer.assert_called_once_with(999999999)
+            defer.assert_called_once_with(86400)
         self.market.cancelled.wait.assert_called_once_with(3600)
 
     def test_long_service_retry_waits_for_the_full_delay(self):

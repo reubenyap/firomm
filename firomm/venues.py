@@ -261,10 +261,12 @@ class Mexc(Feed):
 
     def _decode(self, frame, at):
         if set(frame) == {"lastUpdateId", "bids", "asks"}:
+            # REST can race either side of the socket. A different sequence
+            # neither confirms our current depth nor repairs a missing delta.
+            if self.allow_snapshot and self.book and _integer(frame["lastUpdateId"]) != self.book.seq:
+                return None
             book = _book("MEXC", frame["bids"], frame["asks"], at, frame["lastUpdateId"])
             if self.allow_snapshot and not self.cache:
-                # A quiet subscribed stream can confirm an unchanged book.
-                # A different snapshot cannot repair a gap in the running stream.
                 if self.book and replace(self.book, at=book.at) != book:
                     raise ValueError("MEXC snapshot disagrees with the depth stream")
                 return book
@@ -346,8 +348,11 @@ class NonKYC(Feed):
         return _book("NonKYC", bids, asks, params["timestamp"], seq, previous)
 
 
-def demo() -> Iterator[Book | Trade]:
-    """One synthetic second per frame. Trades are sparse prints between snapshots."""
+DEMO_PERIOD = 360  # 36 s price moves, 120 s dislocations/outages and 8 s trade pattern.
+
+
+def demo(*, start=0) -> Iterator[Book | Trade]:
+    """Second zero opens the books. Seconds 1 through 360 repeat with new times and sequences."""
     mexc = Mexc()
     mexc.ingest(FIXTURES["MEXC"]["decoded"], EPOCH)
     bases = (
@@ -355,11 +360,13 @@ def demo() -> Iterator[Book | Trade]:
         Biconomy().ingest(FIXTURES["Biconomy"]["depth"], EPOCH),
         NonKYC().ingest(FIXTURES["NonKYC"]["snapshot"], EPOCH),
     )
-    for second in count():
+    for second in count(start):
         at = EPOCH + 1000 * second
-        phase = second % 120
+        # Keep all synthetic inputs periodic except the absolute time and sequence.
+        frame = 1 + (second - 1) % DEMO_PERIOD if second else 0
+        phase = frame % 120
         moves = (0, 1, 3, 5, 3, 1, 0, -1, -3, -5, -3, -1)
-        offsets = (moves[second // 3 % len(moves)],) * 3
+        offsets = (moves[frame // 3 % len(moves)],) * 3
         if 20 <= phase < 26:
             offsets = (0, 49, -32)
         if 50 <= phase < 56:
@@ -379,14 +386,14 @@ def demo() -> Iterator[Book | Trade]:
                 not down,
                 "disconnect" if down else "",
             )
-        if second and second % 2 == 0:
-            sell = second % 8 in (2, 4)
+        if frame and frame % 2 == 0:
+            sell = frame % 8 in (2, 4)
             for venue in connected:
                 yield Trade(
                     venue,
                     "sell" if sell else "buy",
                     D("0.541") if sell else D("0.559"),
-                    D(4 if second % 4 else 18),
+                    D(4 if frame % 4 else 18),
                     at,
                 )
 

@@ -187,6 +187,81 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertEqual((view.status, view.now), ("Stopped", e.schedule_end))
         self.assertFalse(view.live_ready)
 
+    def test_disconnected_schedule_ignores_wall_steps_in_both_directions(self):
+        e = self.launch_schedule()
+        self.w.handle(Command("disconnect"))
+        for shift in (3600, -3600):
+            with self.subTest(shift=shift):
+                before = self.time
+                self.w.wall = lambda shift=shift, before=before: (
+                    (EPOCH + self.time) / 1000 + (shift if self.time > before else 0)
+                )
+                view = self.run_loop((before + 500, "heartbeat"), (before + 500, "close"))
+                self.assertEqual((view.status, view.now), ("Paused", EPOCH + before + 500))
+                self.assertFalse(view.live_ready or e.broker.executions)
+        self.feed.assert_called_once()
+
+    def test_wall_jump_disconnect_and_reconnect_keep_the_schedule_clock(self):
+        e = self.launch_schedule()
+        self.w.wall = lambda: (EPOCH + self.time) / 1000 + (3600 if self.time else 0)
+        view = self.run_loop(
+            (500, "heartbeat"), (1000, "connect"), (1500, "heartbeat"), (1500, "close")
+        )
+        self.assertEqual((view.status, view.now), ("Paused", EPOCH + 1500))
+        self.assertEqual(self.w.market.offset, EPOCH)
+        self.assertEqual(self.feed.call_count, 2)
+        self.assertFalse(e.broker.active or e.broker.executions)
+        self.w.handle(Command("stop"))
+        self.publish(self.rules, replace(self.first, at=self.time))
+        self.w.handle(self.preview)
+        self.assertIsNone(self.w.preview_digest)
+        self.assertIn("reconnect", self.w.text)
+
+    def test_recovered_schedule_advances_if_system_clock_is_behind_checkpoint(self):
+        self.launch_schedule()
+        self.w.handle(Command("disconnect"))
+        store = self.w.store
+        self.w = Worker(self.profile, clock=lambda: self.time / 1000, wall=lambda: EPOCH / 1000 - 3600)
+        self.w.store = store
+        self.w.engine = Engine.recover(self.w.store, self.w.store.read())
+        view = self.run_loop((1000, "heartbeat"), (1000, "close"))
+        self.assertEqual((view.status, view.now), ("Paused", EPOCH + 1000))
+
+    def test_dead_reader_discards_pending_trades_and_reconnect_notice(self):
+        e = self.launch()
+        self.time = 500
+        self.feed.return_value.is_alive.return_value = False
+        self.feed.return_value.stop_reason = ""
+        self.publish(Trade("MEXC", "sell", D(".54"), D(100), 500), "Reconnecting.")
+        self.assertTrue(self.w.market.failed)
+        self.assertIn("reader stopped", self.w.market.status)
+        self.assertEqual(e.status, "Paused")
+        self.assertFalse(e.broker.executions or e.broker.active)
+
+    def test_access_refusal_survives_a_full_event_queue(self):
+        e = self.launch()
+        self.feed.return_value.is_alive.return_value = False
+        reason = self.feed.return_value.stop_reason = "MEXC access refused. Market data stopped."
+        self.publish(*([self.first] * 128), reason)
+        self.assertEqual(self.w.market.status, reason)
+        self.assertTrue(self.w.market.failed)
+        self.assertEqual(e.status, "Paused")
+
+    def test_thread_start_failure_does_not_halt_worker_or_leave_comparison_connected(self):
+        self.w.handle(Command("disconnect"))
+        with patch("firomm.nonkyc_feed.MarketFeed") as other:
+            other.return_value.start.side_effect = RuntimeError("private detail")
+            with self.assertRaisesRegex(ValueError, "Could not start the NonKYC reader"):
+                self.w.handle(Command("connect", path="Compare"))
+        self.assertIsNone(self.w.market)
+        self.assertIsNone(self.w.comparison)
+        self.assertEqual(self.feed.return_value.stop.call_count, 2)
+        self.feed.return_value.start.side_effect = RuntimeError("private detail")
+        view = self.run_loop((100, "connect"), (100, "close"))
+        self.assertIn("Could not start the MEXC reader", view.message)
+        self.assertNotIn("private detail", view.message)
+        self.assertIsNone(self.w.market)
+
     def test_expired_schedule_stops_on_first_view_after_recovery(self):
         e = self.launch_schedule()
         self.w.handle(Command("disconnect"))

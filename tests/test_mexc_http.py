@@ -336,6 +336,24 @@ class TransportTests(unittest.TestCase):
             api.read_account(self.entry, Event())
         self.assertEqual(self.client.request.call_count, 2)
 
+    def test_retry_after_seconds_and_dates_cannot_disable_reads_indefinitely(self):
+        for status, value in (
+            (429, "999999999"),
+            (418, "  1000000000 "),
+            (429, "9" * 5000),
+            (503, "Fri, 31 Dec 9999 23:59:59 GMT"),
+        ):
+            with self.subTest(status=status), patch.object(api, "_retry_at", 0):
+                self.response.status = status
+                self.response.getheader.return_value = value
+                with patch("time.monotonic", return_value=100):
+                    with self.assertRaises(api.MexcError) as raised:
+                        api.public_get("time")
+                    self.assertEqual(raised.exception.retry_after, 86400)
+                    self.assertEqual(api._retry_at, 86500)
+                with patch("time.monotonic", return_value=86500):
+                    api._budget(1)
+
     def test_invalid_payloads_and_errors_are_redacted(self):
         for fault in (OSError(self.entry.secret), b'{"code":0,"code":1}', b"x" * (_LIMIT + 1)):
             self.response.read.side_effect = [fault]
@@ -343,6 +361,33 @@ class TransportTests(unittest.TestCase):
                 api.public_get("time")
             self.assertFalse(self.entry.secret in str(raised.exception))
             self.assertFalse(self.entry.key in str(raised.exception))
+
+    def test_translated_destinations_must_also_be_public(self):
+        with (
+            mexc_network(),
+            patch("socket.getaddrinfo") as resolve,
+            patch("socket.socket") as create,
+        ):
+            for host in (
+                "64:ff9b::127.0.0.1",
+                "64:ff9b::192.168.1.1",
+                "64:ff9b::169.254.1.1",
+                "64:ff9b::224.0.0.1",
+                "64:ff9b:1::1",
+                "::ffff:224.0.0.1",
+                "::ffff:10.0.0.1",
+                "fec0::1",
+                "::7f00:1",
+            ):
+                resolve.return_value = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (host, 443, 0, 0))]
+                with self.subTest(host=host), self.assertRaises(OSError):
+                    mexc_socket("api.mexc.com", 5)
+            create.assert_not_called()
+            for host in ("64:ff9b::1.1.1.1", "2606:4700:4700::1111"):
+                address = (host, 443, 0, 0)
+                resolve.return_value = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", address)]
+                with mexc_socket("api.mexc.com", 5):
+                    create.return_value.connect.assert_called_with(address)
 
     def test_only_dns_bound_public_hosts_use_tls(self):
         self.assertTrue(client_tls().check_hostname)

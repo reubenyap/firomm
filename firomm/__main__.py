@@ -14,14 +14,17 @@ def main():
     from firomm.venues import local_path
     from firomm.worker import Worker
 
-    parser = argparse.ArgumentParser(description="FIRO paper desk with optional MEXC data")
-    parser.add_argument("--profile", type=Path, help="Local profile directory")
+    parser = argparse.ArgumentParser(description="FIRO paper desk with optional MEXC and NonKYC data")
+    parser.add_argument("--profile", help="Local profile directory")
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("FIRO Paper Desk")
     try:
-        path = args.profile or QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
-        if not path:
+        path = args.profile
+        if path is None:
+            path = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
+        # Path("") would select the current directory.
+        if not path.strip():
             raise ValueError("No local application directory")
         profile = local_path(Path(path) / "desk.sqlite").parent
     except (ValueError, OSError):

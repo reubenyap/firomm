@@ -7,7 +7,7 @@ from decimal import Decimal as D
 from .model import LIVE_VENUES, VENUES, Table, View
 from .risk import Fee, depth
 from .store import HISTORY_LIMIT
-from .strategy import compare_prices
+from .strategy import compare_prices, reference
 from .venues import CAPABILITIES, local_path
 
 
@@ -35,15 +35,16 @@ def preview(e):
         buy = c.template == "Buyback"
         unit = "USDT including fees" if buy else "FIRO"
         limit = c.price_limit or (c.upper if buy else c.lower)
+        _, single = reference(c, e.books, e.now)
+        cap = c.order_cap(single=single, caution=e.caution)
         details = [
             (
                 f"{c.schedule_amount} {unit} over {c.duration_min} minutes. "
                 f"{'Maximum bid' if buy else 'Minimum ask'} {limit} USDT/FIRO."
             ),
-            (
-                f"One maker order per minute at most. Up to {c.order_value} USDT and "
-                f"{c.participation:.2%} of same-side depth within 1% of mid."
-            ),
+            f"One maker order per minute at most. Up to {cap} USDT per order at current limits.",
+            f"Configured cap {c.order_value} USDT. A single valid book and caution each halve it.",
+            f"Depth limit {c.participation:.2%} of same-side depth within 1% of mid.",
             f"Fee ceiling {c.fee:.3%}. Protected sale floors apply. Pauses count toward the deadline.",
             "Unfilled amounts stay unfilled at the deadline. Real market impact is unknown.",
         ]
@@ -66,7 +67,8 @@ def preview(e):
             f"{c.template}   /   {source}   /   {c.venue} midpoint {e.books[c.venue].mid}",
             *(
                 [
-                    "Virtual funds only. No real orders. One book halves the order budget.",
+                    "Virtual funds only. No real orders."
+                    + ("" if c.scheduled else " One book halves the order budget."),
                     "Start within 30 seconds. Paper orders use the latest prices with these fixed limits.",
                 ]
                 if c.live
@@ -146,6 +148,28 @@ def comparison_table(routes):
         ),
         map(row, routes),
     )
+
+
+def review_prompt(e, marked):
+    if e.status not in ("Paused", "Stopped", "Hard stop") or e.broker.active:
+        return ""
+    if e.archive_loss:
+        return (
+            "Confirm you reviewed the final fills, limits and losses. The portfolio is unpriced. "
+            "Acknowledging the loss leaves the original loss references intact. This simulation "
+            "stays stopped. You can start a fresh simulation."
+        )
+    if not marked:
+        return ""
+    if e.account.latch:
+        next_step = "This simulation stays stopped." if e.status == "Stopped" else "Resume separately."
+        return (
+            "Confirm you reviewed the fills, limits and losses. This clears the buy streak "
+            f"and resets loss references to current marked equity. {next_step}"
+        )
+    if e.status == "Paused" and any(l.consecutive_buys or l.buy_hold for l in e.ledgers.values()):
+        return "Confirm you reviewed the fills. This clears the buy streak. Resume separately."
+    return ""
 
 
 def snapshot(e, **extras):
@@ -420,7 +444,11 @@ def snapshot(e, **extras):
         alerts.append(
             f"Frozen route. Holding {e.residual:+} FIRO for {(e.now - e.unmatched_at) // 1000} s."
         )
-    buy_hold = c.template == "Two-sided range" and any(l.buy_hold for l in e.ledgers.values())
+    buy_hold = (
+        c.template == "Two-sided range"
+        and e.control != "Stopped"
+        and any(l.buy_hold for l in e.ledgers.values())
+    )
     if buy_hold:
         alerts.append("Buy streak reached three. Pause and review before adding FIRO.")
     unresolved = [o.id for o in e.broker.active if o.state in ("unknown", "cancel pending")]
@@ -473,6 +501,7 @@ def snapshot(e, **extras):
         tuple(metrics),
         sheets,
         message="  ".join(filter(None, alerts)),
+        review_prompt=review_prompt(e, marked),
         now=e.now,
         recording=bool(e.tape.file),
         at_end=not c.live and e.tape.next is None,

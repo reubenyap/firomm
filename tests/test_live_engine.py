@@ -66,7 +66,7 @@ class LiveEngine(unittest.TestCase):
 
     def test_quiet_stream_snapshot_confirms_only_unchanged_depth(self):
         snapshot = FIXTURES["MEXC"]["depth"]
-        for difference in ({"lastUpdateId": 1}, {"lastUpdateId": 100}, {"bids": [["0.53", "25"]]}):
+        for difference in ({"bids": [["0.53", "25"]]}, {"asks": [["0.59", "30"]]}):
             feed = Mexc(allow_snapshot=True)
             first = feed.ingest(snapshot, EPOCH)
             self.assertEqual(feed.ingest(snapshot, EPOCH + 1), replace(first, at=EPOCH + 1))

@@ -19,7 +19,7 @@ from .venues import local_path, use_live_rules, write_event
 class Market:
     """One connection generation. Only the desk worker consumes its event queue."""
 
-    def __init__(self, venue, now, wall, generation):
+    def __init__(self, venue, offset, generation):
         if venue == "MEXC":
             from .mexc_feed import MarketFeed
         elif venue == "NonKYC":
@@ -29,7 +29,7 @@ class Market:
 
         self.venue = venue
 
-        self.offset = int(wall * 1000) - int(now * 1000)
+        self.offset = offset
         self.queue = Queue(maxsize=128)
         self.overflow = Event()
         self.feed = MarketFeed(self.publish)
@@ -37,7 +37,10 @@ class Market:
         self.status = "Connecting to FIRO/USDT…"
         self.generation = generation
         self.failed = False
-        self.feed.start()
+        try:
+            self.feed.start()
+        except RuntimeError:
+            raise ValueError(f"Could not start the {venue} reader. Try connecting again.") from None
 
     def publish(self, event):
         try:
@@ -57,10 +60,16 @@ class Market:
             return
         now = int(clock() * 1000) + self.offset
         active = engine.config.live and engine.control != "Stopped"
-        if self.overflow.is_set() or (active and engine.now > now + MAX_FEED_AGE):
+        failure = ""
+        if not self.feed.is_alive():
+            # A terminal refusal may have been dropped from a full queue.
+            failure = self.feed.stop_reason or f"{self.venue} reader stopped. Disconnect and reconnect."
+        elif self.overflow.is_set() or (active and engine.now > now + MAX_FEED_AGE):
+            failure = "Feed backlog or clock shift. Disconnect and reconnect."
+        if failure:
             self.failed = True
             self.rules = None
-            self.invalidate(engine, now, "Feed backlog or clock shift. Disconnect and reconnect.")
+            self.invalidate(engine, now, failure)
             self.feed.stop()
             return
         for _ in range(self.queue.qsize()):
@@ -152,6 +161,7 @@ class Worker(Thread):
         self.message = ""
         self.engine = None
         self.market = self.comparison = None
+        self.schedule_offset = None
         self.live_generation = 0
         self.live_preview = None
 
@@ -197,11 +207,13 @@ class Worker(Thread):
             "comparison": (books, {m.venue: m.rules for m in markets}, now),
         }
 
-    def live_book(self):
+    def live_book(self, *, opening=False):
         market = self.market
         if self.comparison or not market or not market.book or market.overflow.is_set():
             raise ValueError("Connect and wait for current single-venue depth.")
         now = int(self.clock() * 1000) + market.offset
+        if opening and abs(int(self.wall() * 1000) - now) > 2000:
+            raise ValueError("Clock changed. Disconnect and reconnect before a new simulation.")
         check_book(market.book, now)
         if (
             self.engine.config.live
@@ -279,17 +291,20 @@ class Worker(Thread):
             if e.config.live and e.control != "Stopped" and venue != e.config.venue:
                 raise ValueError(f"Reconnect to {e.config.venue} or stop the current simulation.")
             self.disconnect()
-            # Both comparison books use exactly the same monotonic-to-UTC offset.
-            now, wall = self.clock(), self.wall()
+            # Preserve the active schedule's time base across reconnects.
+            if e.config.live and e.config.scheduled and e.control != "Stopped":
+                offset = self.schedule_offset
+            else:
+                offset = int(self.wall() * 1000) - int(self.clock() * 1000)
             if venue == "Compare":
-                self.market = Market("MEXC", now, wall, self.live_generation)
+                self.market = Market("MEXC", offset, self.live_generation)
                 try:
-                    self.comparison = Market("NonKYC", now, wall, self.live_generation)
+                    self.comparison = Market("NonKYC", offset, self.live_generation)
                 except Exception:
                     self.disconnect()
                     raise
             else:
-                self.market = Market(venue, now, wall, self.live_generation)
+                self.market = Market(venue, offset, self.live_generation)
         elif cmd.action == "disconnect":
             self.disconnect()
         elif cmd.action == "preview":
@@ -306,7 +321,7 @@ class Worker(Thread):
                 ):
                     raise ValueError("Select the current data source and preview again.")
                 if cmd.config.live:
-                    book = self.live_book()
+                    book = self.live_book(opening=True)
                     use_live_rules({self.market.venue: self.market.rules})
                     candidate = Engine(cmd.config, events=[book], session=e.session + 1)
                     self.live_preview = (candidate.config, self.clock() + 30, self.market.generation)
@@ -337,7 +352,7 @@ class Worker(Thread):
             candidate = None
             try:
                 if cmd.config.live:
-                    book = self.live_book()
+                    book = self.live_book(opening=True)
                     config, deadline, generation = self.live_preview
                     if self.clock() >= deadline or generation != self.market.generation:
                         raise ValueError("Live preview expired. Preview the latest book.")
@@ -361,6 +376,9 @@ class Worker(Thread):
                 use_live_rules({e.config.venue: e.live_rules} if e.live_rules else {})
                 raise
             self.engine = candidate
+            self.schedule_offset = (
+                self.market.offset if self.market and candidate.config.scheduled else None
+            )
             self.preview_digest = self.request = self.live_preview = None
             self.text = ""
             e.tape.close()
@@ -410,9 +428,14 @@ class Worker(Thread):
             )
 
     def loop(self):
-        last = heartbeat = self.clock()
+        now = last = heartbeat = self.clock()
         start_ready = last
         then = wall = self.wall()
+        # After a restart use UTC once to account for downtime. Never let a
+        # subsequent wall-clock correction finish or freeze a running schedule.
+        e = self.engine
+        if e.config.live and e.config.scheduled and self.schedule_offset is None:
+            self.schedule_offset = max(e.now, int(wall * 1000)) - int(now * 1000)
         dirty = True
         while True:
             e = self.engine
@@ -422,9 +445,7 @@ class Worker(Thread):
                 and e.control != "Stopped"
                 and (not self.market or self.market.failed)
             ):
-                # No incoming ticks, including on recovery. A pause still
-                # consumes the schedule's wall time without reconnecting.
-                at = min(int(wall * 1000), e.schedule_end)
+                at = min(int(now * 1000) + self.schedule_offset, e.schedule_end)
                 if at > e.now:
                     e.live_tick(at)
                     dirty = True
