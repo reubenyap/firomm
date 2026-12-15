@@ -494,15 +494,21 @@ def _advance(event, last, versions):
 def record(path: str | Path, events: Iterable[Book | Trade], *, permitted=False):
     if permitted is not True:
         raise PermissionError("Recording requires permission and explicit local opt-in")
-    last = -1
+    target = local_path(path)
+    events = iter(events)
+    try:
+        first = next(events)
+    except StopIteration:
+        raise ValueError("Empty recording") from None
+    line = _encode_line(first)
     versions = {}
-    with local_path(path).open("xb", buffering=0) as stream:
+    last = _advance(first, -1, versions)
+    with target.open("xb", buffering=0) as stream:
+        _append_line(stream, line)
         for event in events:
             line = _encode_line(event)
             last = _advance(event, last, versions)
             _append_line(stream, line)
-    if last < 0:
-        raise ValueError("Empty recording")
 
 
 def _unique(pairs):

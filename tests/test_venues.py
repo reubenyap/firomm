@@ -192,6 +192,15 @@ class Replay(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "paper.jsonl"
 
+    def test_empty_or_invalid_first_event_leaves_path_available(self):
+        book = next(demo())
+        for events in ([], [replace(book, venue="other")]):
+            with self.assertRaises(ValueError):
+                record(self.path, iter(events), permitted=True)
+            self.assertFalse(self.path.exists())
+        record(self.path, iter([book]), permitted=True)
+        self.assertEqual(list(replay(self.path)), [book])
+
     def test_demo_and_permitted_recording_roundtrip(self):
         events = list(islice(demo(), 500))
         self.assertEqual(events, list(islice(demo(), 500)))
