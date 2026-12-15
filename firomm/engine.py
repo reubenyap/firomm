@@ -13,7 +13,7 @@ from .broker import TERMINAL, Broker, Latency
 from .model import EPOCH, MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
 from .risk import check_book, depth, down, exit_room, positive, up
 from .store import HISTORY_LIMIT, dumps
-from .strategy import Shock, range_plan, reference, scan, scheduled_plan
+from .strategy import Shock, range_plan, reference, scan, scheduled_plan, spread_shortfall
 
 
 class Tape:
@@ -158,6 +158,32 @@ class Tape:
             self.demo_cycle = self.count - len(VENUES)
             self._digest.update(dumps(venues.FIXTURES).encode())
         return event
+
+
+def retained(orders, plan, now, step):
+    """Pair resting orders with planned quotes so the pairs keep their queue position.
+
+    Exact prices come first, then the smallest drift. An unchanged price can
+    rest indefinitely. Up to 20 bp of drift is tolerated for 90 seconds. One
+    step absorbs size rounding. Returns the plan index kept by each order ID.
+    """
+    options = []
+    for o in orders:
+        tolerance = D(".002") if now - o.created < 90000 else 0
+        for n, q in enumerate(plan):
+            drift = abs(q.price / o.q.price - 1)
+            if (
+                not o.cancel_at
+                and q.side == o.q.side
+                and o.q.qty - o.done <= q.qty + step
+                and (not drift or drift < tolerance)
+            ):
+                options.append((drift, o.id, n))
+    kept = {}
+    for _, order_id, n in sorted(options):
+        if order_id not in kept and n not in kept.values():
+            kept[order_id] = n
+    return kept
 
 
 class Engine:
@@ -922,27 +948,22 @@ class Engine:
             self.broker.cancel(self.now, [o for o in active if o.q.side == "buy"])
         if self.now < self.reprice:
             return
-        # Keep each resting order that still matches the plan, so it retains its
-        # queue position. An unchanged price can rest indefinitely. Up to 20 bp
-        # of drift is tolerated for 90 seconds. One step absorbs size rounding.
-        missing, stale = list(self.candidates), []
+        step = venues.RULES[c.venue].step
+        kept = retained(active, self.candidates, self.now, step)
+        missing = [q for n, q in enumerate(self.candidates) if n not in kept.values()]
+        stale = [o for o in active if o.id not in kept]
+        # The plan checks each bid against its own ask. A refill must also clear
+        # fees and edge against an older order kept on the other side.
         for o in active:
-            drift = D(".002") if self.now - o.created < 90000 else 0
-            match = next(
-                (
-                    q
-                    for q in missing
-                    if not o.cancel_at
-                    and q.side == o.q.side
-                    and (q.price == o.q.price or abs(q.price / o.q.price - 1) < drift)
-                    and (o.q.qty - o.done) * o.q.price <= (q.qty + venues.RULES[q.venue].step) * q.price
-                ),
-                None,
-            )
-            if match:
-                missing.remove(match)
-            else:
-                stale.append(o)
+            for q in missing if o.id in kept else ():
+                if q.side == o.q.side:
+                    continue
+                bid, ask = (q.price, o.q.price) if q.side == "buy" else (o.q.price, q.price)
+                shortfall = spread_shortfall(c, min(q.qty, o.q.qty - o.done), bid, ask, step)
+                if shortfall:
+                    self.log("risk", f"{o.id} against the new {q.side} at {q.price}. {shortfall}")
+                    stale.append(o)
+                    break
         if stale:
             self.broker.cancel(self.now, stale)
             return
