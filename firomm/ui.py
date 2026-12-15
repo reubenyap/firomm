@@ -3,7 +3,7 @@
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from PySide6.QtCore import QDir, QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from .key_dialog import KeyDialog
+from .mexc_dialog import AccountDialog
 from .model import TEMPLATES, VENUES, Command, Config, Table, preset
 from .venues import CAPABILITIES
 from .worker import Worker
@@ -62,7 +63,7 @@ QPushButton#primary:hover { background: #a3f2dc; }
 QPushButton#danger { background: #682633; color: #fff0f3; border-color: #bd4e61; }
 QPushButton#danger:hover { background: #962c42; }
 QPushButton:disabled, QPushButton#primary:disabled { background: #202935; color: #8290a5; border-color: #2b3746; }
-QRadioButton { spacing: 10px; padding: 10px; }
+QRadioButton { spacing: 10px; padding: 4px 7px; }
 QRadioButton:checked { background: #1c3a38; border-color: #71d9c3; }
 QComboBox QAbstractItemView, QLineEdit, QTextEdit { background: #10171e; selection-background-color: #326359; }
 QFileDialog QAbstractItemView { background: #19212b; selection-background-color: #326359; }
@@ -191,7 +192,7 @@ class Sheet(QTableWidget):
             note = {
                 "Orders": "No paper orders yet.",
                 "Fills": "No simulated fills yet.",
-                "Scanner": "Use Observe or Cross-venue lab to compare routes.",
+                "Scanner": "Route comparisons require multiple offline books.",
                 "Candidates": "No eligible orders yet.",
                 "Activity": "Waiting for a simulation.",
                 "Lots": "No FIRO lots.",
@@ -283,6 +284,12 @@ class Depth(QWidget):
 
 
 # Percent fields are shown in human units and converted once, at the form boundary.
+SCHEDULE = (
+    ("schedule_amount", "FIRO to sell"),
+    ("duration_min", "Duration (minutes)"),
+    ("price_limit", "Min sale (USDT/FIRO)"),
+    ("participation", "Share of depth (%)"),
+)
 CORE = (
     ("budget", "Total incl. FIRO (USDT)"),
     ("inventory", "Starting FIRO"),
@@ -314,7 +321,7 @@ LAB = (
     ("restoration", "Restoration (USDT)"),
     ("risk_reserve", "Execution risk (USDT)"),
 )
-PERCENT = {"target", "daily_loss", "drawdown", "low", "high", "deadband", "fee"}
+PERCENT = {"target", "daily_loss", "drawdown", "low", "high", "deadband", "fee", "participation"}
 
 
 class Setup(QFrame):
@@ -322,6 +329,8 @@ class Setup(QFrame):
         super().__init__()
         self.send = send
         self.request_id = 0
+        self.connected = False
+        self.live_book = None
         self.setObjectName("setup")
         self.setFixedWidth(370)
         layout = QVBoxLayout(self)
@@ -357,8 +366,10 @@ class Setup(QFrame):
 
     def market_page(self):
         layout = self.page()
+        layout.setSpacing(5)
         self.source = QComboBox()
-        self.source.addItems(["Synthetic demo", "Local replay"])
+        self.source.addItems(["Synthetic demo", "Local replay", "Live MEXC / paper"])
+        self.source.model().item(2).setEnabled(False)
         self.venue = QComboBox()
         self.venue.addItems(VENUES)
         self.file = QLineEdit(readOnly=True, placeholderText="Choose a local recording")
@@ -377,10 +388,12 @@ class Setup(QFrame):
         for name, hint in zip(
             TEMPLATES,
             (
-                "Show candidates without fills.",
+                "Monitor estimates. No orders or fills.",
                 "One level per side · 10% FIRO target",
                 "Two levels per side · 20% FIRO target",
                 "Compare six pre-funded routes.",
+                "Sell FIRO gradually with lot protection.",
+                "Buy FIRO over time within a budget.",
             ),
             strict=True,
         ):
@@ -388,14 +401,51 @@ class Setup(QFrame):
             choice.toggled.connect(lambda checked, key=name: checked and self.load(preset(key)))
             self.templates[name] = choice
             layout.addWidget(choice)
-        layout.addWidget(
-            label("All venues are simulated. No exchange access or real orders.", "muted", True)
-        )
+        self.source_hint = label(style="muted", wrap=True)
+        layout.addWidget(self.source_hint)
         layout.addStretch()
+
+    @property
+    def live(self):
+        return self.source.currentIndex() == 2
+
+    def set_feed(self, connected, book):
+        # Reprice initial defaults once, without changing a form as the book moves.
+        changed = connected != self.connected
+        refresh = changed or bool(book) != bool(self.live_book)
+        self.connected = connected
+        self.live_book = book
+        if not refresh:
+            return
+        self.source.setEnabled(not connected)
+        self.source.model().item(2).setEnabled(bool(book))
+        self.pages.widget(0).setEnabled(not connected or bool(book))
+        if changed:
+            self.source.setCurrentIndex(2 if connected else 0)
+        elif book and not self.config.live:
+            self.load(preset(self.config.template))
+        if self.pages.currentIndex() != 2:
+            self.next.setEnabled(not connected or bool(book))
 
     def source_changed(self):
         for field in self.file, self.browse, self.permission:
-            field.setVisible(bool(self.source.currentIndex()))
+            field.setVisible(self.source.currentIndex() == 1)
+        self.venue.setEnabled(not self.live)
+        self.single.setEnabled(not self.live)
+        self.templates["Cross-venue lab"].setEnabled(not self.live)
+        self.templates["Cross-venue lab"].setVisible(not self.live)
+        self.source_hint.setText(
+            "MEXC only. One book halves order budgets. Disconnect to use demo or replay."
+            if self.live
+            else "Use Connect MEXC for optional public prices. Orders always use virtual funds."
+        )
+        if self.live:
+            self.venue.setCurrentText("MEXC")
+            if self.templates["Cross-venue lab"].isChecked():
+                self.templates["Observe"].setChecked(True)
+            self.load(preset(self.config.template))
+        elif self.config.live:
+            self.load(preset(self.config.template))
         for key in ("lower", "upper"):
             field = self.fields[key]
             if self.source.currentIndex() and field.text() == decimal_text(getattr(Config(), key)):
@@ -414,10 +464,12 @@ class Setup(QFrame):
     def limits_page(self):
         layout = self.page()
         self.fields = {}
+        self.schedule_hint = label(style="muted", wrap=True)
+        layout.addWidget(self.schedule_hint)
         self.advanced = QCheckBox("Edit advanced settings")
         self.extras = QWidget()
         self.routes = QWidget()
-        for pane, fields in ((None, CORE), (self.extras, EXTRA), (self.routes, LAB)):
+        for pane, fields in ((None, SCHEDULE + CORE), (self.extras, EXTRA), (self.routes, LAB)):
             form = QFormLayout(pane)
             form.setContentsMargins(0, 0, 0, 0)
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
@@ -428,18 +480,17 @@ class Setup(QFrame):
                 self.fields[key] = field
                 form.addRow(title, field)
             if pane is None:
+                self.core = form
                 layout.addLayout(form)
-                self.fields["basis"].setPlaceholderText("Unknown")
                 self.fields["lower"].setPlaceholderText("Opening mid − 10%")
                 self.fields["upper"].setPlaceholderText("Opening mid + 10%")
-                layout.addWidget(
-                    label(
-                        "Leave cost blank for unknown basis. Protected lots may stay unsold indefinitely. "
-                        "100 basis points (bp) = 1%.",
-                        "muted",
-                        True,
-                    )
+                self.cost_hint = label(
+                    "Leave cost blank for unknown basis. Protected lots may stay unsold indefinitely. "
+                    "100 basis points (bp) = 1%.",
+                    "muted",
+                    True,
                 )
+                layout.addWidget(self.cost_hint)
                 layout.addWidget(self.advanced)
             elif pane is self.extras:
                 self.single = QCheckBox("Allow one book at half size")
@@ -454,24 +505,75 @@ class Setup(QFrame):
                 layout.addWidget(pane)
         for key in "max_qty", "buy_budget":
             self.fields[key].setPlaceholderText("Automatic")
+        self.fields["duration_min"].setToolTip("1 to 10,080 whole minutes.")
+        self.fields["participation"].setToolTip("Above 0% and at most 10% of visible depth per order.")
         self.advanced.toggled.connect(self.show_advanced)
         layout.addStretch()
+
+    def schedule_fields(self):
+        scheduled = self.config.scheduled
+        selling = self.config.template == "Liquidation"
+        self.schedule_hint.setVisible(scheduled)
+        self.cost_hint.setVisible(not scheduled)
+        self.advanced.setText(
+            "Per-order cap and advanced settings" if scheduled else "Edit advanced settings"
+        )
+        self.fields["basis"].setPlaceholderText("Required" if selling else "Unknown")
+        for key, title in SCHEDULE:
+            field = self.fields[key]
+            self.core.setRowVisible(field, scheduled)
+            if self.config.template == "Buyback":
+                if key == "schedule_amount":
+                    title = "Spend (USDT incl. fees)"
+                elif key == "price_limit":
+                    title = "Max buy (USDT/FIRO)"
+            self.core.labelForField(field).setText(title)
+            field.setAccessibleName(title)
+        self.core.setRowVisible(self.fields["target"], not scheduled)
+        extra = self.extras.layout()
+        for key in ("deadband", "widths", "skew_bp", "adverse_bp", "latency_bp", "edge_bp"):
+            extra.setRowVisible(self.fields[key], not scheduled)
+        extra.setRowVisible(self.fields["buy_budget"], not selling)
+        extra.setRowVisible(self.ordinary, not scheduled)
+        if not scheduled:
+            return
+        self.fields["price_limit"].setPlaceholderText("Lower price" if selling else "Upper price")
+        protection = (
+            "Sales respect both the minimum price and each lot’s protected floor. Enter the cost basis."
+            if selling
+            else "The budget includes fees. No order can exceed the maximum buy price."
+        )
+        self.schedule_hint.setText(
+            f"{protection} The depth cap applies within 1% of the midpoint. "
+            "Maker orders may still be unfilled when the schedule ends."
+        )
 
     def show_advanced(self):
         self.extras.setVisible(self.advanced.isChecked())
         self.routes.setVisible(self.advanced.isChecked() and self.config.template == "Cross-venue lab")
 
     def reset(self, config, *, saved=False):
+        if config.live != self.connected:
+            config, saved = Config(), False
         self.templates[config.template].setChecked(True)
         self.venue.setCurrentText(config.venue)
-        self.source.setCurrentIndex(int(bool(config.replay)))
+        self.source.setCurrentIndex(2 if self.connected else int(bool(config.replay)))
         self.source_changed()
         self.file.setText(config.replay)
         self.load(config, saved=saved)
         self.go(0)
 
     def load(self, config, *, saved=False):
+        if self.live and self.live_book and not saved:
+            mid = self.live_book.mid
+            qty = (config.budget * config.target / mid).quantize(Decimal(".0001"), rounding=ROUND_DOWN)
+            if config.template == "Buyback":
+                qty = Decimal(0)
+            elif config.template == "Liquidation":
+                config = replace(config, schedule_amount=min(config.schedule_amount, qty))
+            config = replace(config, live=True, venue="MEXC", inventory=qty, basis=mid)
         self.config = config
+        self.schedule_fields()
         for key, field in self.fields.items():
             value = getattr(config, key)
             if key in PERCENT:
@@ -486,12 +588,15 @@ class Setup(QFrame):
             else:
                 field.setText(decimal_text(value))
         self.route_kind.setCurrentText(config.route_kind.upper())
-        self.ordinary.setChecked(config.ordinary)
-        self.single.setChecked(config.single)
+        self.ordinary.setChecked(config.ordinary and not config.scheduled)
+        self.single.setChecked(self.live or config.single)
         self.advanced.setChecked(False)
         self.show_advanced()
+        self.pages.widget(1).verticalScrollBar().setValue(0)
 
     def read(self):
+        if self.live and not self.live_book:
+            raise ValueError("Wait for a fresh MEXC book before previewing.")
         values = {}
         for key, field in self.fields.items():
             if key == "widths":
@@ -506,6 +611,7 @@ class Setup(QFrame):
                 "buy_budget",
                 "lower",
                 "upper",
+                "price_limit",
             ):
                 values[key] = None
             else:
@@ -515,27 +621,29 @@ class Setup(QFrame):
             preset(self.config.template),
             **values,
             venue=self.venue.currentText(),
-            replay=self.file.text() if self.source.currentIndex() else "",
+            replay=self.file.text() if self.source.currentIndex() == 1 else "",
+            live=self.live,
             route_kind=self.route_kind.currentText().lower(),
-            ordinary=self.ordinary.isChecked(),
-            single=self.single.isChecked(),
+            ordinary=self.ordinary.isChecked() and not self.config.scheduled,
+            single=self.live or self.single.isChecked(),
         )
         derived = draft.derive()
-        automatic = ("buy_budget",) if draft.replay else ("max_qty", "buy_budget")
+        automatic = ("buy_budget",) if draft.replay or draft.live else ("max_qty", "buy_budget")
         return replace(
             draft, **{key: getattr(derived, key) for key in automatic if values[key] is None}
         )
 
     def go(self, index):
         self.pages.setCurrentIndex(index)
-        mode = "REPLAY" if self.source.currentIndex() else "PAPER"
+        mode = ("PAPER", "REPLAY", "MEXC PAPER")[self.source.currentIndex()]
         self.step.setText(f"{mode} SETUP     /     {index + 1} OF 3")
-        self.title.setText(("Choose a market", "Set your limits", "Review simulation")[index])
+        limits = f"{self.config.template} limits" if self.config.scheduled else "Set your limits"
+        self.title.setText(("Choose a market", limits, "Review simulation")[index])
         self.error.hide()
         self.back.setText("Close" if index == 0 else "Back")
         self.next.setText(("Set limits", "Preview orders", "Start")[index])
         self.next.setShortcut(QKeySequence("Ctrl+Return"))
-        self.next.setEnabled(index != 2)
+        self.next.setEnabled(index != 2 and (not self.connected or bool(self.live_book)))
         self.next.setToolTip(self.next.text() + " (Ctrl+Return)")
 
     def previous(self):
@@ -548,7 +656,9 @@ class Setup(QFrame):
     def advance(self):
         index = self.pages.currentIndex()
         if index == 0:
-            if self.source.currentIndex() and not (self.file.text() and self.permission.isChecked()):
+            if self.source.currentIndex() == 1 and not (
+                self.file.text() and self.permission.isChecked()
+            ):
                 self.error.setText("Choose a local recording and confirm permission to replay it.")
                 self.error.show()
                 return
@@ -561,7 +671,7 @@ class Setup(QFrame):
                 self.error.show()
                 return
             self.go(2)
-            self.preview.setPlainText("Checking limits and simulated fills…")
+            self.preview.setPlainText("Checking limits and estimating orders…")
             self.request_id += 1
             self.send(Command("preview", self.draft, request_id=self.request_id))
         elif self.next.isEnabled():
@@ -574,6 +684,7 @@ class Window(QMainWindow):
         super().__init__()
         self.worker = worker
         self.view = None
+        self.account_dialog = None
         self.setWindowTitle("FIRO / USDT   ·   Paper desk")
         self.setStyleSheet(STYLE)
         screen = self.screen().availableGeometry()
@@ -599,10 +710,23 @@ class Window(QMainWindow):
                 self.emergency,
             )
         )
+        self.feed_status = label(style="subhead", wrap=True)
+        self.feed_status.hide()
+        layout.addWidget(self.feed_status)
         self.notice = label(style="warning", wrap=True)
         self.notice.hide()
         self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.notice)
+        self.hedge_panel = QWidget()
+        self.hedge_time = label(style="warning", wrap=True)
+        self.hold = button("Hold and continue", lambda: worker.send(Command("hold")))
+        self.hedge = button("Simulate hedge…", self.loss_dialog, style="danger")
+        decisions = row(self.hedge_time, self.hold, self.hedge)
+        decisions.setContentsMargins(0, 0, 0, 0)
+        decisions.setStretch(0, 1)
+        self.hedge_panel.setLayout(decisions)
+        self.hedge_panel.hide()
+        layout.addWidget(self.hedge_panel)
         self.setup = Setup(worker.send)
         self.setup.hide()
         body = QHBoxLayout()
@@ -616,7 +740,7 @@ class Window(QMainWindow):
         self.stop = button("Stop and cancel bot orders", lambda: worker.send(Command("stop")), "Ctrl+K")
         self.review = button("Review stop", self.review_stop)
         self.loss = button("Loss exit lab", self.loss_dialog)
-        self.loss.setToolTip("Pause and reconcile first. Observe cannot simulate a sale.")
+        self.loss.setToolTip("For range templates, pause and reconcile before simulating a sale.")
         self.actions = QWidget()
         buttons = row(self.configure, self.pause, self.resume, self.stop, None, self.review, self.loss)
         buttons.setContentsMargins(0, 0, 0, 0)
@@ -645,13 +769,15 @@ class Window(QMainWindow):
         self.tabs.addTab(overview, "Overview")
         for name in ("Venues", "Candidates"):
             sheet = self.sheets[name] = Sheet()
-            markets.addWidget(label(name, "subhead"))
+            heading = label(name, "subhead")
+            markets.addWidget(heading)
             markets.addWidget(sheet)
             if name == "Venues":
                 sheet.setMaximumHeight(132)
                 self.depth = Depth()
                 markets.addWidget(self.depth, 1)
             else:
+                self.candidates_heading = heading
                 sheet.setMaximumHeight(166)
         for name in (
             "Portfolio",
@@ -668,13 +794,22 @@ class Window(QMainWindow):
         self.export = button("Export CSV", self.export_csv, "Ctrl+E")
         self.record = button("Record locally", self.record_local)
         self.keys = button("API keys", self.manage_keys)
+        self.feed = button("Connect MEXC", self.toggle_feed)
+        self.account = button("Read account", self.read_account)
+        self.feed.setEnabled(False)
+        self.account.setEnabled(False)
+        self.account.setToolTip(
+            "Read-only MEXC check. Requires a healthy connection and separate authorization."
+        )
         self.keys.setEnabled(False)
         self.export.setEnabled(False)
         self.record.setEnabled(False)
         layout.addLayout(
             row(
-                label("Offline only   /   Virtual funds", "muted"),
+                label("Virtual funds   /   No real orders", "muted"),
                 None,
+                self.feed,
+                self.account,
                 button("Help", self.help, "F1"),
                 self.keys,
                 self.record,
@@ -711,10 +846,58 @@ class Window(QMainWindow):
         self.setup.reset(self.view.config, saved=not self.view.first_run)
         self.setup.show()
 
+    def toggle_feed(self):
+        if self.view.live_status:
+            self.worker.send(Command("disconnect"))
+        elif self.confirm(
+            "Connect to MEXC for public FIRO/USDT prices? Paper only. No real orders. "
+            "No API key is needed.\n\n"
+            "By choosing Yes, I confirm I am in an eligible jurisdiction, outside Malaysia "
+            "and all other restricted locations. I am authorized to use this data and "
+            "agree to follow MEXC's current terms.\n\n"
+            "If unsure, choose No. This consent applies only to this connection."
+        ):
+            self.worker.send(Command("connect"))
+
+    def read_account(self):
+        dialog = self.account_dialog = AccountDialog(self, self.worker.profile)
+        try:
+            dialog.exec()
+        finally:
+            self.account_dialog = None
+            dialog.deleteLater()
+
+    def show_feed(self, view, previous):
+        connected = bool(view.live_status)
+        book = view.live_book if connected and view.live_ready and view.status != "Error" else None
+        self.setup.set_feed(connected, book)
+        self.feed.setText("Disconnect MEXC" if connected else "Connect MEXC")
+        self.feed.setEnabled(
+            connected
+            or view.status in ("Ready", "Stopped")
+            or (view.config.live and view.status != "Error")
+        )
+        self.account.setEnabled(bool(book))
+        # The worker publishes only the latest view. A gap can be followed by
+        # a new healthy book between two UI polls.
+        if self.account_dialog and (not book or view.live_generation != previous.live_generation):
+            self.account_dialog.reject()
+        self.feed_status.setVisible(connected or (view.config.live and view.status != "Error"))
+        color = "" if book else "color: #ffcd86;"
+        if self.feed_status.styleSheet() != color:
+            self.feed_status.setStyleSheet(color)
+        detail = view.live_status or "Disconnected. Connect MEXC for current prices."
+        if book:
+            detail += (
+                f"    /    Bid {book.bids[0][0]:f}    Ask {book.asks[0][0]:f}    Mid {book.mid:f} USDT"
+            )
+        self.feed_status.setText(f"MEXC   /   {detail}")
+
     def show_depth(self):
         # Give the order and venue tables priority on shorter laptop displays.
+        required = 285 if self.candidates_heading.isHidden() else 430
         self.depth.setVisible(
-            bool(self.depth.sides) and self.tabs.height() >= 430 and self.tabs.width() >= 470
+            bool(self.depth.sides) and self.tabs.height() >= required and self.tabs.width() >= 470
         )
 
     def poll(self):
@@ -722,10 +905,27 @@ class Window(QMainWindow):
         if view is None:
             return
         previous, self.view = self.view, view
+        self.show_feed(view, previous)
         self.mode.setText(view.mode)
-        self.status.setText(view.status)
-        self.context.setText(f"{view.config.venue}  /  {view.config.template}")
-        self.utc.setText(datetime.fromtimestamp(view.now / 1000, UTC).strftime("%d %b %H:%M:%S UTC"))
+        held = view.buy_hold and view.status == "Running"
+        self.status.setText("Running · buys held" if held else view.status)
+        watching = bool(view.live_status) and not view.config.live
+        show_candidates = not watching and not view.route_frozen
+        self.candidates_heading.setVisible(show_candidates)
+        self.candidates_heading.setText(
+            "Observe   /   Estimated orders only" if view.config.template == "Observe" else "Candidates"
+        )
+        self.sheets["Candidates"].setVisible(show_candidates)
+        self.sheets["Venues"].setMaximumHeight(75 if watching or view.config.live else 132)
+        self.context.setText(
+            "MEXC  /  Prices only" if watching else f"{view.config.venue}  /  {view.config.template}"
+        )
+        stamp = view.live_book.at if watching and view.live_book else view.now
+        self.utc.setText(
+            ""
+            if watching and not view.live_ready
+            else datetime.fromtimestamp(stamp / 1000, UTC).strftime("%d %b %H:%M:%S UTC")
+        )
         self.notice.setText(view.message)
         self.notice.setVisible(bool(view.message))
         ready = view.status in ("Ready", "Stopped")
@@ -733,29 +933,43 @@ class Window(QMainWindow):
             self.new_simulation()
         elif not ready:
             self.setup.hide()
-        if (
-            self.setup.isVisible()
-            and self.setup.pages.currentIndex() == 2
-            and view.request_id == self.setup.request_id
-            and view.preview_config == self.setup.draft
-            and view.preview
-        ):
-            if self.setup.preview.toPlainText() != view.preview:
+        # Restored sessions may never have shown the setup wizard.
+        self.actions.setVisible(self.setup.isHidden() and view.status != "Error")
+        if self.setup.isVisible() and self.setup.pages.currentIndex() == 2:
+            matched = (
+                view.request_id == self.setup.request_id and view.preview_config == self.setup.draft
+            )
+            if matched and view.preview and self.setup.preview.toPlainText() != view.preview:
                 self.setup.preview.setPlainText(view.preview)
-            self.setup.next.setEnabled(view.valid)
+            self.setup.next.setEnabled(
+                matched
+                and bool(view.preview)
+                and view.valid
+                and (not self.setup.live or view.live_ready)
+            )
         self.configure.setEnabled(ready)
         self.pause.setEnabled(view.status in ("Running", "Suspended"))
-        self.resume.setEnabled(not view.at_end and view.status in ("Paused", "Suspended"))
+        usable = not view.at_end and (not view.config.live or view.live_ready)
+        self.resume.setEnabled(
+            usable and not view.route_frozen and view.status in ("Paused", "Suspended")
+        )
         self.stop.setEnabled(view.status in ("Running", "Paused", "Suspended", "Hard stop"))
         self.review.setEnabled(view.status in ("Stopped", "Paused", "Hard stop"))
-        self.loss.setEnabled(
-            not view.at_end and view.config.template != "Observe" and view.status == "Paused"
-        )
+        can_sell = usable and view.status == "Paused" and view.config.template != "Observe"
+        self.loss.setEnabled(can_sell and not view.config.cross and not view.config.scheduled)
+        self.hedge_panel.setVisible(view.hedge_waiting)
+        self.hedge.setEnabled(can_sell and view.config.cross and view.hedge_waiting)
+        if view.hedge_waiting:
+            self.hedge_time.setText(
+                f"Paper clock paused. {view.hedge_remaining_ms / 1000:.3f} simulated seconds left "
+                "to submit a hedge. Holding skips this hedge and lets prices update. The route stays frozen."
+            )
         self.record.setText("Stop recording" if view.recording else "Record locally")
         self.record.setEnabled(
-            view.recording or (not view.at_end and view.status in ("Running", "Paused"))
+            view.recording
+            or (not view.config.live and not view.at_end and view.status in ("Running", "Paused"))
         )
-        self.export.setEnabled(view.status != "Error")
+        self.export.setEnabled(view.status != "Error" and not watching)
         self.keys.setEnabled(view.status != "Error")
         if (
             previous
@@ -785,14 +999,15 @@ class Window(QMainWindow):
         self.sheets["Portfolio"].display(Table("Portfolio", ("Measure", "Value"), view.metrics))
         for table in view.tables:
             if table.name == "Ladder":
+                venue = "MEXC" if watching else view.config.venue
                 healthy = any(
-                    r[0] == view.config.venue and r[1] == "Healthy"
+                    r[0] == venue and r[1] == "Healthy"
                     for t in view.tables
                     if t.name == "Venues"
                     for r in t.rows
                 )
                 if healthy:
-                    self.depth.display(view.config.venue, table.rows)
+                    self.depth.display(venue, table.rows)
                 else:
                     self.depth.sides = ()
                 self.show_depth()
@@ -823,32 +1038,47 @@ class Window(QMainWindow):
             "This clears the buy streak. After a loss stop it also resets the "
             "loss reference to current marked equity. Resume separately."
         )
-        if self.view.status == "Stopped" and self.view.at_end:
+        if self.view.status == "Stopped" and (
+            self.view.at_end or self.view.config.live or self.view.config.scheduled
+        ):
             message = (
                 "Confirm you reviewed the final fills, limits and losses. If the last book "
                 "cannot price the holdings, the loss stop will be archived without resetting "
-                "equity. This replay stays stopped. You can start a fresh simulation."
+                "equity. This simulation stays stopped. You can start a fresh simulation."
             )
         if self.confirm(message):
             self.worker.send(Command("review"))
 
     def manage_keys(self):
-        dialog = KeyDialog(self, self.worker.profile, self.view.config.venue, self.view.mode)
+        venue = "MEXC" if self.view.live_status else self.view.config.venue
+        dialog = KeyDialog(self, self.worker.profile, venue, self.view.mode)
         try:
             dialog.exec()
         finally:
             dialog.deleteLater()
 
     def loss_dialog(self):
+        hedge = self.view.config.cross
+        action = self.hedge if hedge else self.loss
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"{self.mode.text()}   /   Bounded loss simulation")
+        title = "Simulate hedge" if hedge else "Bounded loss simulation"
+        dialog.setWindowTitle(f"{self.mode.text()}   /   {title}")
         layout = QVBoxLayout(dialog)
         dialog.setMinimumWidth(410)
+        if hedge:
+            layout.addWidget(
+                label(
+                    "The paper clock waits for your decision. Only excess FIRO from the "
+                    "unmatched buy can be sold.",
+                    "subhead",
+                    True,
+                )
+            )
         layout.addWidget(
             label(
-                "This paper sale may go below the protected floor. Quantity and loss caps are "
-                "cumulative for this session. A hedge can only reduce excess FIRO within five "
-                "seconds of a mismatch.",
+                "This paper sale may go below the protected floor. Quantity and loss caps apply "
+                "across all venues for this session. The fixed range, minimum FIRO weight and "
+                "safety holds still apply.",
                 "warning",
                 True,
             )
@@ -861,25 +1091,38 @@ class Window(QMainWindow):
         layout.addLayout(form)
         confirm = QCheckBox("I allow this paper sale at a loss.")
         layout.addWidget(confirm)
-        submit = button("Simulate sale", dialog.accept, style="danger")
-        submit.setEnabled(False)
-        confirm.toggled.connect(submit.setEnabled)
-        layout.addLayout(row(button("Cancel", dialog.reject), None, submit))
-        accepted = dialog.exec()
-        dialog.deleteLater()
-        if accepted:
+        error = label(style="warning", wrap=True)
+        error.hide()
+        layout.addWidget(error)
+
+        def submit_sale():
+            if not action.isEnabled():
+                error.setText("The desk changed. Cancel and review the current status.")
+                error.show()
+                return
             try:
                 cfg = replace(
                     self.view.config,
-                    exit_confirmed=True,
+                    exit_confirmed=confirm.isChecked(),
                     exit_qty=number(qty, "quantity"),
                     exit_price=number(price, "minimum price"),
                     exit_loss=number(loss, "loss limit"),
                 )
+                if min(cfg.exit_qty, cfg.exit_price, cfg.exit_loss) <= 0:
+                    raise ValueError("Quantity, minimum price and loss limit must all be positive.")
             except ValueError as exc:
-                QMessageBox.warning(self, "Check loss limits", str(exc))
+                error.setText(str(exc))
+                error.show()
                 return
+            dialog.accept()
             self.worker.send(Command("exit", cfg))
+
+        submit = button("Simulate sale", submit_sale, style="danger")
+        submit.setEnabled(False)
+        confirm.toggled.connect(submit.setEnabled)
+        layout.addLayout(row(button("Cancel", dialog.reject), None, submit))
+        dialog.exec()
+        dialog.deleteLater()
 
     def save_path(self, title, extension):
         return choose_file(self, title, extension, save=True)
@@ -904,8 +1147,15 @@ class Window(QMainWindow):
         limits = "\n".join(f"{venue}   /   {note}" for venue, note in CAPABILITIES.items())
         QMessageBox.information(
             self,
-            "FIRO / USDT   /   Offline desk",
-            f"All orders and balances are simulated.\n\n{limits}\n\n"
+            "FIRO / USDT   /   Paper desk",
+            "All desk balances and orders are simulated. Observe shows estimates only, "
+            "without paper orders or fills.\n\n"
+            "Connect MEXC to use public prices if eligible. Start a new simulation when the "
+            "book is fresh. One book halves the order budget. Preview limits expire after "
+            "30 seconds. Go back and preview again to refresh them.\n\n"
+            "A stale feed blocks paper starts and resumes. Disconnect to return to offline "
+            "sources. Live data cannot be recorded. Read account is a separate read-only check.\n\n"
+            f"{limits}\n\n"
             "Pause and Stop cancel bot orders and retain inventory. A sleeping laptop cannot "
             "cancel orders. Loss limits cannot prevent further losses.\n\n"
             "F12   Emergency stop across all venues\n"

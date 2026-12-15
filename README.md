@@ -1,10 +1,10 @@
 # FIRO Paper Desk
 
-A native, offline FIRO/USDT simulator for Windows and macOS. The first screen shows **PAPER**, three synthetic order books and the Observe template. Nothing is sent to an exchange. No keys, wallets, accounts or hosted services are needed.
+A FIRO/USDT paper trading app for Windows and macOS. It opens offline with three synthetic books and the Observe template. Eligible users can opt into MEXC prices or inspect a read-only account snapshot. All strategy orders, fills and funds are simulated.
 
 ## Run from source
 
-Install [uv](https://docs.astral.sh/uv/) and run these commands from the repository root in PowerShell or a macOS terminal. The initial dependency sync requires internet access. The application runs offline.
+Install [uv](https://docs.astral.sh/uv/) and run these commands from the repository root in PowerShell or a macOS terminal. The initial dependency sync requires internet access. The `--offline` option below applies to uv. The desktop starts disconnected.
 
 ```sh
 uv sync --locked --python 3.11
@@ -15,9 +15,10 @@ To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in Pow
 
 1. Leave Observe selected and choose **Set limits**, **Preview orders**, then **Start**. Observe never fills. The initial 1,000 USDT includes FIRO valued at the starting midpoint. Selling that FIRO into the simulated bids costs fees and consumes depth, so marked equity starts slightly lower.
 2. Choose **Stop and cancel bot orders**, then **New simulation** and **Protected range** to see simulated partial fills. A new simulation starts a separate virtual portfolio and retains the old journal.
-3. Press **F12** to stop all bot orders across the current profile. Check the Orders tab until reconciliation finishes. No stop sells your inventory.
+3. To simulate a gradual sale or purchase, choose [Liquidation or Buyback](docs/operator.md#liquidation-and-buyback). Set the amount, duration, price limit and maximum share of visible depth. These strategies can finish with some or all of the target unfilled.
+4. Press **F12** to stop all bot orders across the current profile. Check the Orders tab until reconciliation finishes. No stop sells your inventory.
 
-The **API keys** button opens an optional [encrypted local vault](docs/operator.md#encrypted-api-keys). It uses a separate passphrase. The paper simulator cannot access, validate or send the stored entries. Leave the vault empty for practice.
+For live paper trading, read the [eligibility and connection instructions](docs/operator.md#live-mexc-prices) first. **Connect MEXC** requests public prices without a key. Only **Read account** can use a MEXC key from the optional [encrypted local vault](docs/operator.md#encrypted-api-keys). This build has been tested with simulated exchange responses. Exchange compatibility is unverified.
 
 Read the [operator guide](docs/operator.md) for replay, safeguards, accounting and recovery. The [capability matrix](docs/capabilities.md) distinguishes venue documentation from fixture assumptions. See the [synthetic comparison](docs/simulation.md) and [decision log](docs/decisions.md) for evidence and limits.
 
@@ -38,8 +39,21 @@ The Qt tests select the offscreen platform, run the actual single-writer worker 
 
 Run the sync command first. Run PyInstaller on each target OS with a native Python interpreter for the desired architecture. Use a fresh output directory for each build.
 
+On macOS, build the app bundle with this command.
+
 ```sh
 uv run --locked pyinstaller --clean --windowed --onedir --name FiroPaper --add-data "firomm/presets.v1.json:firomm" --add-data "firomm/fixtures/spot.v1.json:firomm/fixtures" --exclude-module PySide6.QtNetwork firomm/__main__.py
 ```
 
-Windows produces `dist/FiroPaper/FiroPaper.exe`. Keep the entire directory together. Start it with `.\dist\FiroPaper\FiroPaper.exe` in PowerShell. On macOS run `open dist/FiroPaper.app`. The command above builds a local development package. Before public distribution, review Qt and other dependency licenses, include the applicable notices, sign Windows builds and use Developer ID signing, notarization and stapling on macOS. No distributor identity or signing credentials are used here.
+On Windows, excluding the QtNetwork Python binding still collects an unused TUIO touch plugin and its native networking library. These PowerShell commands generate a local build specification and filter out both native files before packaging. Run them from the repository root in a fresh checkout. They replace the generated `FiroPaper.spec`.
+
+```powershell
+uv run --locked --offline pyi-makespec --windowed --onedir --name FiroPaper --add-data "firomm/presets.v1.json:firomm" --add-data "firomm/fixtures/spot.v1.json:firomm/fixtures" --exclude-module PySide6.QtNetwork firomm/__main__.py
+if ($LASTEXITCODE) {throw 'No Windows build specification'}
+$spec = Get-Content -Raw -LiteralPath 'FiroPaper.spec'
+$filter = "a.binaries = [row for row in a.binaries if not row[0].lower().endswith(('qtuiotouchplugin.dll', 'qt6network.dll'))]"
+$spec.Replace('pyz = PYZ(a.pure)', "$filter`npyz = PYZ(a.pure)") | Set-Content -LiteralPath 'FiroPaper.spec' -Encoding utf8
+uv run --locked --offline pyinstaller --log-level WARN --noconfirm FiroPaper.spec
+```
+
+Windows produces `dist/FiroPaper/FiroPaper.exe`. Keep the remaining directory together. Start it with `.\dist\FiroPaper\FiroPaper.exe` in PowerShell. On macOS run `open dist/FiroPaper.app`. The command above builds a local development package. Before public distribution, review Qt and other dependency licenses, include the applicable notices, sign Windows builds and use Developer ID signing, notarization and stapling on macOS. No distributor identity or signing credentials are used here.

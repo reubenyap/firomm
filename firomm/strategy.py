@@ -7,7 +7,19 @@ from math import lcm
 from statistics import median
 
 from .model import VENUES, Book, Config, Quote
-from .risk import BP, ZERO, Fee, Ledger, check_book, depth, down, sweep, up
+from .risk import (
+    BP,
+    ZERO,
+    Fee,
+    Ledger,
+    accounting_precision,
+    check_book,
+    depth,
+    down,
+    positive,
+    sweep,
+    up,
+)
 from .venues import RULES, restoration
 
 
@@ -73,6 +85,97 @@ def prices(reference_price: D, z: D, skew_bp: D, width_bp: D, tick: D):
 def _preview(ledger: Ledger) -> Ledger:
     # Reservation changes do not mutate lots, fills or existing locks.
     return replace(ledger, reserves=ledger.reserves.copy(), order_ids=ledger.order_ids.copy())
+
+
+@accounting_precision
+def scheduled_plan(
+    config: Config,
+    ledger: Ledger,
+    books: dict[str, Book],
+    now: int,
+    caution: bool,
+    typical,
+    due: D,
+    *,
+    remaining: dict[str, Book] | None = None,
+) -> tuple[tuple[Quote, ...], tuple[str, ...]]:
+    """Preview one passive order from released FIRO or fee-inclusive USDT."""
+    try:
+        if not config.scheduled or config.ordinary or config.exit_confirmed:
+            raise ValueError("Scheduled orders require maker-only simulation without loss exits.")
+        if not positive(due):
+            raise ValueError("No scheduled amount is due yet.")
+        if not positive(config.participation) or config.participation > D(".10"):
+            raise ValueError("The share of visible depth must be above 0% and at most 10%.")
+        if any(r.quote.strategy == "schedule" for r in ledger.reserves.values()):
+            raise ValueError("Wait for the previous scheduled order to settle.")
+        _, single = reference(config, books, now)
+        venue = config.venue
+        book = (books if remaining is None else remaining).get(venue)
+        if not book or not book.bids or not book.asks:
+            raise ValueError(f"{venue} snapshot liquidity exhausted")
+        check_book(book, now)
+        rules, fee = RULES[venue], Fee(config.fee)
+        buy = config.template == "Buyback"
+        side = 0 if buy else 1
+        current = depth(book)[side]
+        size_cap = min(current, typical[side] if typical else current) * config.participation
+        gross = sum(r.remaining * r.quote.price for r in ledger.reserves.values())
+        headroom = config.budget * D(".02") - gross
+        if headroom <= 0:
+            raise ValueError(f"Open orders worth {gross} USDT use the 2% limit.")
+        budget = config.order_value / (2 if single else 1) / (2 if caution else 1)
+        bid, ask = book.bids[0][0], book.asks[0][0]
+        improve = rules.tick if ask - bid >= 2 * rules.tick else ZERO
+        limit = config.price_limit
+        if limit is not None and (not positive(limit) or not config.lower <= limit <= config.upper):
+            raise ValueError(f"Price limit {limit} outside {config.lower} to {config.upper}")
+        if buy:
+            price = down(min(bid + improve, limit or config.upper), rules.tick)
+            if price < config.lower or price <= 0:
+                raise ValueError(
+                    f"Passive bid {price} below the bracket minimum {config.lower}. "
+                    "Buyback improves the best bid by at most one tick."
+                )
+            locked = ledger.cash - ledger.free_cash
+            funds = min(due, budget, ledger.free_cash, config.buy_budget - ledger.spent - locked)
+            if funds <= 0:
+                raise ValueError("No free USDT or acquisition budget remains.")
+            reserved = sum(r.remaining for r in ledger.reserves.values() if r.quote.side == "buy")
+            capacity = config.max_qty - ledger.firo - reserved
+            if capacity <= 0:
+                raise ValueError(f"The {config.max_qty} FIRO ceiling is already committed.")
+            unit_cost = fee.flows(True, D(1), price)[1]
+            qty = down(min(size_cap, capacity, funds / unit_cost, headroom / price), rules.step)
+        else:
+            price = up(max(ask - improve, limit or config.lower), rules.tick)
+            if price > config.upper:
+                raise ValueError(
+                    f"Passive ask {price} above the bracket maximum {config.upper}. "
+                    "Liquidation improves the best ask by at most one tick."
+                )
+            size_cap = min(size_cap, due)
+            budget = min(budget, headroom)
+            free = ZERO
+            for floor, _, amount in sorted(ledger.floors(config, fee, venue), key=lambda row: row[0]):
+                if floor > config.upper:
+                    if not free:
+                        raise ValueError(f"Lot floor {floor} above ceiling {config.upper}")
+                    break
+                price = max(price, floor)
+                free += amount
+                if free >= down(min(size_cap, budget / price), rules.step):
+                    break
+            if not free:
+                raise ValueError(f"No free known-basis lots among {ledger.free_firo} FIRO")
+            qty = down(min(size_cap, free, budget / price), rules.step)
+        if qty <= 0:
+            raise ValueError(f"Below {rules.step} FIRO after schedule, inventory and depth limits.")
+        quote = Quote(venue, "buy" if buy else "sell", price, qty, "maker", "schedule")
+        _preview(ledger).reserve("preview/schedule", quote, config, book, now, typical=typical)
+        return (quote,), ()
+    except ValueError as error:
+        return (), (str(error),)
 
 
 def range_plan(
@@ -249,6 +352,10 @@ def _probe(config, ledgers, books, now, fees, funding, src, dst, amount, remaini
         )
         if edge <= 50 or surplus <= D(".10"):
             raise ValueError(f"Need >50 bp and >0.10 USDT, got {edge:.2f} bp / {surplus:.5f}")
+        if config.template == "Observe":
+            return replace(
+                route, reason="Meets price and cost thresholds. Observe only, balances unchecked."
+            )
         for leg, book, fee in ((buy, a, buy_fee), (sell, b, sell_fee)):
             if leg.venue not in ledgers:
                 raise ValueError(f"No separate paper balance for {leg.venue}")
@@ -319,10 +426,14 @@ class Shock:
         five = [p for _, p in self.closes]
         fast = abs(mid / minute - 1)
         slow = abs(mid / five[0] - 1)
-        volatility = sum(((b / a - 1) ** 2 for a, b in pairwise(five)), ZERO).sqrt()
-        caution = slow >= D(".01") or bool(
-            self.vols and volatility > 2 * median(r[1] for r in self.vols)
-        )
+        volatility = sum((((b - a) / a) ** 2 for a, b in pairwise(five)), ZERO).sqrt()
+        caution = slow >= D(".01")
+        if self.vols:
+            # A flat baseline cannot distinguish a single price increment
+            # from a burst of volatility. Ignore up to one tick in that case.
+            prior = median(r[1] for r in self.vols)
+            threshold = 2 * prior if prior else RULES[book.venue].tick / five[0]
+            caution |= volatility > threshold
         failure = ""
         if fast >= D(".01") or slow >= D(".02"):
             failure = f"Midpoint moved {fast:.3%} in 60 s and {slow:.3%} in 5 min"

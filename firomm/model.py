@@ -7,7 +7,14 @@ from decimal import Decimal as D
 from pathlib import Path
 
 VENUES = ("MEXC", "Biconomy", "NonKYC")
-TEMPLATES = ("Observe", "Protected range", "Two-sided range", "Cross-venue lab")
+TEMPLATES = (
+    "Observe",
+    "Protected range",
+    "Two-sided range",
+    "Cross-venue lab",
+    "Liquidation",
+    "Buyback",
+)
 EPOCH = 1796083200000
 MAX_FEED_AGE = 2000
 
@@ -105,17 +112,29 @@ class Config:
     exit_price: D = D(0)
     exit_loss: D = D(0)
     exit_confirmed: bool = False
+    live: bool = False
+    schedule_amount: D = D(0)
+    duration_min: D = D(30)
+    price_limit: D | None = None
+    participation: D = D(".05")
 
     def derive(self, price: D = D(".55")) -> "Config":
+        buy_budget = self.budget * (self.high - self.target)
+        if self.scheduled:
+            buy_budget = self.schedule_amount if self.template == "Buyback" else D(0)
         return replace(
             self,
             max_qty=(self.budget * self.high / price).quantize(D(".0001"), rounding=ROUND_DOWN),
-            buy_budget=self.budget * (self.high - self.target),
+            buy_budget=buy_budget,
         )
 
     @property
     def cross(self) -> bool:
         return self.template == "Cross-venue lab"
+
+    @property
+    def scheduled(self) -> bool:
+        return self.template in ("Liquidation", "Buyback")
 
     def local(self) -> "Config":
         if not self.cross:
@@ -128,7 +147,16 @@ class Config:
             buy_budget=self.buy_budget / 3,
         )
 
+    def validate_source(self) -> None:
+        if type(self.live) is not bool or (
+            self.live and (self.venue != "MEXC" or self.single is not True or self.replay or self.cross)
+        ):
+            raise ValueError(
+                "Live paper requires MEXC, single-book opt-in and no replay or cross-venue lab."
+            )
+
     def validate(self, price: D) -> None:
+        self.validate_source()
         fields = (*vars(self).values(), *self.widths)
         if any(
             isinstance(n, D)
@@ -146,7 +174,23 @@ class Config:
             raise ValueError("Enter a positive basis or leave it unknown.")
         if not 0 < self.lower < price < self.upper:
             raise ValueError(f"Initial midpoint {price} must be inside the positive fixed bracket.")
-        if (
+        if self.scheduled:
+            if not 0 <= self.low < self.high <= 1:
+                raise ValueError("Keep the inventory limits in ascending order within 0% to 100%.")
+            if self.ordinary or self.exit_confirmed:
+                raise ValueError("Scheduled trades require maker-only simulation without loss exits.")
+            if not 0 < self.participation <= D(".10") or self.schedule_amount <= 0:
+                raise ValueError("Use a positive amount and a depth limit above 0% and at most 10%.")
+            if not 1 <= self.duration_min <= 10080 or self.duration_min % 1:
+                raise ValueError("Use 1 to 10,080 whole minutes.")
+            if self.price_limit is not None and not self.lower <= self.price_limit <= self.upper:
+                raise ValueError("Keep the execution price limit inside the fixed bracket.")
+            if self.template == "Liquidation":
+                if not self.basis or self.schedule_amount > self.inventory:
+                    raise ValueError("Specify a known basis and enough starting FIRO for the sale.")
+            elif self.schedule_amount > min(self.buy_budget, self.budget - self.inventory * price):
+                raise ValueError("Buyback including fees must fit free USDT and the acquisition limit.")
+        elif (
             not 0
             <= self.low
             < self.target - self.deadband
@@ -224,3 +268,11 @@ class View:
     recording: bool = False
     request_id: int = 0
     at_end: bool = False
+    live_status: str = ""
+    live_ready: bool = False
+    live_book: Book | None = None
+    live_generation: int = 0
+    buy_hold: bool = False
+    route_frozen: bool = False
+    hedge_waiting: bool = False
+    hedge_remaining_ms: int = 0

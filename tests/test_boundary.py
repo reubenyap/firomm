@@ -335,10 +335,8 @@ with mexc_network():
                 with self.assertRaisesRegex(ValueError, "reconcile"):
                     worker.handle(Command("review"))
                 e.advance(e.now + 500)
-                with self.assertRaisesRegex(ValueError, "complete executable mark"):
-                    worker.handle(Command("review"))
-                worker.handle(Command("stop"))
                 self.assertEqual(e.status, "Stopped")
+                self.assertTrue(e.account.latch)
                 fresh = preset("Observe")
                 worker.handle(Command("preview", fresh))
                 self.assertIsNone(worker.preview_digest)

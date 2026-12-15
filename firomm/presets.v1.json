@@ -2,5 +2,7 @@
   "Observe": {},
   "Protected range": {"target": 0.10, "low": 0.05, "high": 0.15, "deadband": 0.02, "widths": [100], "gain_bp": 50},
   "Two-sided range": {"inventory": 363.6363, "target": 0.20, "low": 0.10, "high": 0.30, "deadband": 0.03, "widths": [75,125], "gain_bp": 30},
-  "Cross-venue lab": {"inventory": 363.6363, "target": 0.20, "low": 0.05, "high": 0.40, "deadband": 0.03, "gain_bp": 0, "route_budget": 50, "route_kind": "ioc"}
+  "Cross-venue lab": {"inventory": 363.6363, "target": 0.20, "low": 0.05, "high": 0.40, "deadband": 0.03, "gain_bp": 0, "route_budget": 50, "route_kind": "ioc"},
+  "Liquidation": {"schedule_amount": 90, "duration_min": 30, "low": 0, "gain_bp": 0},
+  "Buyback": {"schedule_amount": 50, "duration_min": 30, "inventory": 0, "low": 0, "gain_bp": 0}
 }

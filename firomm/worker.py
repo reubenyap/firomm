@@ -2,16 +2,120 @@
 
 import time
 from contextlib import closing
+from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Thread
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 
 from .dashboard import export, preview, snapshot
 from .engine import Engine
-from .model import Command, Config, View
+from .model import MAX_FEED_AGE, Book, Command, Config, LiveTrade, Rules, Trade, View
 from .risk import check_book
 from .store import Store
-from .venues import local_path, write_event
+from .venues import local_path, use_mexc_rules, write_event
+
+
+class Market:
+    """One connection generation. Only the desk worker consumes its event queue."""
+
+    def __init__(self, now, wall, generation):
+        from .mexc_feed import MarketFeed
+
+        self.offset = int(wall * 1000) - int(now * 1000)
+        self.queue = Queue(maxsize=128)
+        self.overflow = Event()
+        self.feed = MarketFeed(self.publish)
+        self.book = self.rules = None
+        self.status = "Connecting to FIRO/USDT…"
+        self.generation = generation
+        self.failed = False
+        self.feed.start()
+
+    def publish(self, event):
+        try:
+            self.queue.put_nowait(event)
+        except Full:
+            self.overflow.set()
+
+    def invalidate(self, engine, now, message):
+        self.generation += 1
+        self.book = None
+        self.status = message
+        if engine.config.live and engine.control != "Stopped":
+            engine.live_tick(max(now, engine.now), "disconnect")
+
+    def update(self, engine, clock):
+        if self.failed:
+            return
+        now = int(clock() * 1000) + self.offset
+        active = engine.config.live and engine.control != "Stopped"
+        if self.overflow.is_set() or (active and engine.now > now + MAX_FEED_AGE):
+            self.failed = True
+            self.rules = None
+            self.invalidate(engine, now, "Feed backlog or clock shift. Disconnect and reconnect.")
+            self.feed.stop()
+            return
+        for _ in range(self.queue.qsize()):
+            event = self.queue.get_nowait()
+            if isinstance(event, str):
+                self.invalidate(engine, now, event)
+                self.rules = None
+                continue
+            if isinstance(event, Rules):
+                if self.rules and event != self.rules:
+                    self.invalidate(engine, now, "FIRO rules changed. Waiting for fresh depth.")
+                if active and event != engine.live_rules:
+                    self.invalidate(engine, now, "FIRO rules changed. Stop and start a new simulation.")
+                elif not self.book:
+                    self.status = "Waiting for a matching FIRO/USDT depth update."
+                self.rules = event
+                continue
+            if not self.rules or not isinstance(event, (Book, Trade)):
+                continue
+            if active and self.rules != engine.live_rules:
+                continue
+            at = event.at + self.offset
+            if at > now:
+                now = int(clock() * 1000) + self.offset
+            # Preserve source deadlines and execution times even if the
+            # simulation clock has advanced since the reader queued the event.
+            expires = at + MAX_FEED_AGE
+            if isinstance(event, Book):
+                expires = event.valid_until + self.offset
+                event = replace(event, at=at, expires_at=expires)
+            elif isinstance(event, LiveTrade):
+                executed = event.executed_at + self.offset
+                if (
+                    not 0 <= executed <= at
+                    or type(event.uncertainty_ms) is not int
+                    or not 0 <= event.uncertainty_ms <= at - executed
+                ):
+                    self.invalidate(engine, now, "Invalid MEXC trade time. Waiting for fresh depth.")
+                    continue
+                expires = executed + MAX_FEED_AGE
+                event = replace(event, executed_at=executed)
+            if not at <= now <= expires or (active and engine.now > expires):
+                self.invalidate(engine, now, "Delayed MEXC data. Waiting for a fresh book.")
+                continue
+            if self.book and (at if isinstance(event, Book) else now) > self.book.valid_until:
+                self.invalidate(engine, at, "MEXC depth stale. Waiting for a fresh book.")
+            if isinstance(event, Book):
+                self.book = event
+                self.status = "Live prices   /   Virtual funds"
+            if active and self.book:
+                if type(event) is Trade and at < engine.now:
+                    continue
+                stamp = max(at, engine.now)
+                engine.live_tick(stamp, replace(event, at=stamp))
+                if engine.control != "Stopped" and not engine.books["MEXC"].healthy:
+                    self.book = None
+                    self.generation += 1
+                    self.status = "Book invalid. Waiting for a new MEXC snapshot."
+        if self.book and now > self.book.valid_until:
+            self.invalidate(engine, now, "MEXC depth stale. Waiting for a fresh book.")
+        if active and now > engine.now and (self.book or engine.config.scheduled):
+            engine.live_tick(now)
 
 
 class Worker(Thread):
@@ -21,6 +125,7 @@ class Worker(Thread):
         self.clock = clock
         self.wall = wall
         self.commands = Queue()
+        self._setup_beats = None
         self.views = Queue(maxsize=1)
         self.preview_digest = None
         self.request_id = 0
@@ -28,8 +133,39 @@ class Worker(Thread):
         self.text = ""
         self.message = ""
         self.engine = None
+        self.market = None
+        self.live_generation = 0
+        self.live_preview = None
+
+    def disconnect(self):
+        if self.market:
+            self.market.feed.stop()
+            self.market.invalidate(self.engine, self.engine.now, "Disconnected")
+            self.live_generation = self.market.generation
+            self.market = None
+        self.preview_digest = self.live_preview = None
+        self.text = ""
+
+    def live_book(self):
+        market = self.market
+        if not market or not market.book or market.overflow.is_set():
+            raise ValueError("Connect and wait for current MEXC depth.")
+        now = int(self.clock() * 1000) + market.offset
+        check_book(market.book, now)
+        if (
+            self.engine.config.live
+            and self.engine.control != "Stopped"
+            and self.engine.live_rules != market.rules
+        ):
+            raise ValueError("MEXC rules changed. Stop and create a new simulation.")
+        return market.book
 
     def send(self, command: Command):
+        # Record arrival on the UI thread. A long recording hash can keep
+        # the worker from processing an otherwise healthy heartbeat queue.
+        beats = self._setup_beats
+        if command.action == "heartbeat" and beats is not None:
+            beats.append(self.clock())
         self.commands.put(command)
 
     def poll(self):
@@ -48,6 +184,8 @@ class Worker(Thread):
 
     def recording(self, path):
         e = self.engine
+        if path and (self.market or e.config.live):
+            raise ValueError("Recording MEXC market data is disabled.")
         if e.tape.file:
             recording = e.tape.file
             e.tape.file = None
@@ -68,11 +206,10 @@ class Worker(Thread):
             target = local_path(path)
             if target.suffix.lower() != ".jsonl":
                 raise ValueError("Use a new .jsonl file.")
-            recording = target.open("x", encoding="utf8")
+            recording = target.open("xb", buffering=0)
             try:
                 for b in sorted(e.books.values(), key=lambda b: b.at):
                     write_event(recording, b)
-                recording.flush()
             except Exception:
                 recording.close()
                 raise
@@ -82,41 +219,77 @@ class Worker(Thread):
     def handle(self, cmd):
         e = self.engine
         self.message = ""
-        if cmd.action == "preview":
+        if cmd.action == "connect":
+            if self.market or (not e.config.live and e.status not in ("Ready", "Stopped")):
+                raise ValueError("Stop the current simulation before connecting.")
+            self.disconnect()
+            self.market = Market(self.clock(), self.wall(), self.live_generation)
+        elif cmd.action == "disconnect":
+            self.disconnect()
+        elif cmd.action == "preview":
             self.request_id = cmd.request_id
             self.request = cmd.config
-            self.preview_digest = None
+            self.preview_digest = self.live_preview = None
             try:
                 if e.status not in ("Ready", "Stopped") or e.account.latch:
                     raise ValueError("Stop, resolve orders and review any loss stop first.")
-                candidate = Engine(cmd.config, session=e.session + 1)
+                if cmd.config.live != bool(self.market):
+                    raise ValueError("Select the current data source and preview again.")
+                if cmd.config.live:
+                    book = self.live_book()
+                    use_mexc_rules(self.market.rules)
+                    candidate = Engine(cmd.config, events=[book], session=e.session + 1)
+                    self.live_preview = (candidate.config, self.clock() + 30, self.market.generation)
+                else:
+                    use_mexc_rules(None)
+                    candidate = Engine(cmd.config, session=e.session + 1)
                 with closing(candidate.tape):
                     self.text = preview(candidate)
                 self.preview_digest = candidate.tape.preview_digest
             except (ValueError, OSError, ArithmeticError) as exc:
                 self.text = str(exc)
+                self.live_preview = None
+            finally:
+                use_mexc_rules(e.live_rules)
         elif cmd.action == "start":
             if (
                 self.preview_digest is None
                 or cmd.request_id != self.request_id
                 or cmd.config != self.request
                 or e.status not in ("Ready", "Stopped")
+                or e.account.latch
+                or cmd.config.live != bool(self.market)
             ):
                 raise ValueError("Preview the current settings before starting.")
             self.recording("")
-            candidate = Engine(cmd.config, self.store, session=e.session + 1)
+            candidate = None
             try:
-                if (
-                    preview(candidate) != self.text
-                    or candidate.tape.preview_digest != self.preview_digest
-                ):
-                    raise ValueError("Opening data changed. Preview again.")
+                if cmd.config.live:
+                    book = self.live_book()
+                    config, deadline, generation = self.live_preview
+                    if self.clock() >= deadline or generation != self.market.generation:
+                        raise ValueError("MEXC preview expired. Preview the latest book.")
+                    use_mexc_rules(self.market.rules)
+                    candidate = Engine(config, self.store, events=[book], session=e.session + 1)
+                    # Paper orders cannot arrive before the operator presses Start.
+                    candidate.now = int(self.clock() * 1000) + self.market.offset
+                    check_book(book, candidate.now)
+                else:
+                    use_mexc_rules(None)
+                    candidate = Engine(cmd.config, self.store, session=e.session + 1)
+                    if (
+                        preview(candidate) != self.text
+                        or candidate.tape.preview_digest != self.preview_digest
+                    ):
+                        raise ValueError("Opening data changed. Preview again.")
                 candidate.start()
             except Exception:
-                candidate.tape.close()
+                if candidate:
+                    candidate.tape.close()
+                use_mexc_rules(e.live_rules)
                 raise
             self.engine = candidate
-            self.preview_digest = self.request = None
+            self.preview_digest = self.request = self.live_preview = None
             self.text = ""
             e.tape.close()
         elif cmd.action == "export":
@@ -125,14 +298,18 @@ class Worker(Thread):
         elif cmd.action == "record":
             self.recording(cmd.path)
         else:
+            if e.config.live and cmd.action in ("resume", "exit"):
+                self.live_book()
             if e.control == "Ready":
                 e.store = self.store
             e.command(cmd.action, cmd.config)
             if cmd.action in ("stop", "emergency"):
                 # Even a failed recording flush must leave the stop committed.
-                self.preview_digest = self.request = None
+                self.preview_digest = self.request = self.live_preview = None
                 self.text = ""
                 self.recording("")
+                if cmd.action == "emergency":
+                    self.disconnect()
 
     def run(self):
         try:
@@ -143,6 +320,8 @@ class Worker(Thread):
                 try:
                     self.loop()
                 finally:
+                    if self.market:
+                        self.market.feed.stop()
                     self.engine.tape.close()
         except Exception as exc:  # noqa: BLE001 - all worker failures must surface on the desk
             config = self.engine.config if self.engine else Config()
@@ -159,9 +338,22 @@ class Worker(Thread):
     def loop(self):
         last = heartbeat = self.clock()
         start_ready = last
-        then = self.wall()
+        then = wall = self.wall()
         dirty = True
         while True:
+            e = self.engine
+            if (
+                e.config.live
+                and e.config.scheduled
+                and e.control != "Stopped"
+                and (not self.market or self.market.failed)
+            ):
+                # No incoming ticks, including on recovery. A pause still
+                # consumes the schedule's wall time without reconnecting.
+                at = min(int(wall * 1000), e.schedule_end)
+                if at > e.now:
+                    e.live_tick(at)
+                    dirty = True
             if dirty:
                 self.publish(
                     snapshot(
@@ -171,6 +363,10 @@ class Worker(Thread):
                         request_id=self.request_id,
                         preview_config=self.request,
                         message=self.message,
+                        live_status=self.market.status if self.market else "",
+                        live_ready=bool(self.market and self.market.book),
+                        live_book=self.market.book if self.market else None,
+                        live_generation=self.market.generation if self.market else self.live_generation,
                     )
                 )
                 dirty = False
@@ -181,7 +377,6 @@ class Worker(Thread):
             now = self.clock()
             wall = self.wall()
             elapsed = now - last
-            e = self.engine
             jump = elapsed > 2 or elapsed < 0 or abs(wall - then - elapsed) > 2
             if jump or (heartbeat is not None and now - heartbeat > 3):
                 heartbeat = None
@@ -193,21 +388,42 @@ class Worker(Thread):
                     dirty = True
                 if jump:
                     last, then = now, wall
+                    if self.market:
+                        self.disconnect()
+                        self.message = "Clock changed. Reconnect to MEXC manually."
+                        dirty = True
             if cmd and cmd.action == "close":
                 if e.control != "Ready":
                     if e.control == "Running":
                         e.command("pause")
                     e.save()
                 return
+            if self.market and (not cmd or cmd.action not in ("stop", "emergency", "disconnect")):
+                self.market.update(e, self.clock)
+                if self.live_preview:
+                    _, deadline, generation = self.live_preview
+                    if now >= deadline or generation != self.market.generation or not self.market.book:
+                        self.live_preview = self.preview_digest = None
+                        self.text = "MEXC preview expired. Go back and preview fresh prices."
+                        dirty = True
+                dirty |= now - last >= 0.20
             if cmd and cmd.action == "heartbeat":
                 if not jump:
                     if heartbeat is None:
                         # Ready desks have no advancing tape on which to warm up.
                         start_ready = now + 5
-                        if e.control == "Paused":
+                        if e.control == "Paused" and not e.hedge_waiting:
                             e.warm_until = max(e.warm_until, e.now + 5000)
                     heartbeat = now
             elif cmd:
+                if (
+                    cmd.action in ("preview", "start")
+                    and cmd.config
+                    and cmd.config.replay
+                    and not self.market
+                    and e.status in ("Ready", "Stopped")
+                ):
+                    self._setup_beats = []
                 try:
                     if cmd.action in ("start", "resume", "exit") and (
                         heartbeat is None or (cmd.action != "resume" and now < start_ready)
@@ -218,17 +434,45 @@ class Worker(Thread):
                     self.handle(cmd)
                 except (ValueError, ArithmeticError, OSError) as exc:
                     self.message = str(exc)
+                finally:
+                    beats, self._setup_beats = self._setup_beats, None
                 dirty = True
+                if beats is not None and heartbeat is not None:
+                    # Exclude verified preparation time from the replay clock.
+                    # Keep normal interlocks on sleep, clock skew or a stalled UI.
+                    finished, after = self.clock(), self.wall()
+                    samples = [now, *beats, finished]
+                    if (
+                        samples[1] - heartbeat <= 3
+                        and all(0 <= b - a <= 2 for a, b in pairwise(samples))
+                        and abs(after - wall - (finished - now)) <= 2
+                    ):
+                        if beats:
+                            heartbeat = beats[-1]
+                        last, then = finished, after
+                        continue
                 if self.engine is not e:
                     last, then = now, wall
                     continue
             if now - last >= 0.20:
-                if e.control != "Ready" and (e.status != "Stopped" or e.account.latch):
+                if (
+                    not e.config.live
+                    and e.control != "Ready"
+                    and (
+                        e.status != "Stopped"
+                        or (e.account.latch and not e.config.replay and not e.config.scheduled)
+                    )
+                ):
                     recording = e.tape.file is not None
-                    e.advance(e.now + round((now - last) * 1000))
+                    e.advance(e.now + round((now - last) * 1000), wait_for_hedge=True)
                     if recording and e.tape.file is None:
                         self.message = (
                             "Recording stopped after a write failure. Check Activity for details."
                         )
+                    elif recording and e.status == "Stopped":
+                        try:
+                            self.recording("")
+                        except OSError:
+                            self.message = "Could not finish the local recording. Check the file."
                     dirty = True
                 last, then = now, wall

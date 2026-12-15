@@ -6,6 +6,7 @@ from decimal import Decimal as D
 
 from .model import VENUES, Table, View
 from .risk import Fee, depth
+from .store import HISTORY_LIMIT
 from .venues import CAPABILITIES, local_path
 
 
@@ -15,6 +16,7 @@ def utc(at):
 
 def preview(e):
     c = e.config
+    source = "Live MEXC / PAPER" if c.live else "REPLAY" if c.replay else "PAPER"
     total = D(0)
     for v, l in e.ledgers.items():
         bids = [q for q in e.candidates if q.venue == v and q.side == "buy"]
@@ -28,11 +30,24 @@ def preview(e):
         f"{q.venue}   {q.kind.upper()}   {q.side.upper()}   {q.qty} FIRO at {q.price} USDT"
         for q in e.candidates
     ]
-    return "\n".join(
-        [
-            f"{c.template}   /   {'REPLAY' if c.replay else 'PAPER'}   /   {c.venue} midpoint {e.books[c.venue].mid}",
-            f"Budget {c.budget} USDT including {c.inventory} FIRO. Starting sale value plus cash {e.account.equity:.4f}.",
-            f"Fixed range {c.lower} to {c.upper}. Ceiling {c.max_qty} FIRO. Buy headroom {c.buy_budget} USDT.",
+    if c.scheduled:
+        buy = c.template == "Buyback"
+        unit = "USDT including fees" if buy else "FIRO"
+        limit = c.price_limit or (c.upper if buy else c.lower)
+        details = [
+            (
+                f"{c.schedule_amount} {unit} over {c.duration_min} minutes. "
+                f"{'Maximum bid' if buy else 'Minimum ask'} {limit} USDT/FIRO."
+            ),
+            (
+                f"One maker order per minute at most. Up to {c.order_value} USDT and "
+                f"{c.participation:.2%} of same-side depth within 1% of mid."
+            ),
+            f"Fee ceiling {c.fee:.3%}. Protected sale floors apply. Pauses count toward the deadline.",
+            "Unfilled amounts stay unfilled at the deadline. Real market impact is unknown.",
+        ]
+    else:
+        details = [
             (
                 f"Simulated fee ceiling {c.fee:.3%} per side. Adverse selection {c.adverse_bp} bp, "
                 f"latency {c.latency_bp} bp, required edge {c.edge_bp} bp. 100 bp = 1%."
@@ -44,6 +59,21 @@ def preview(e):
                 if c.cross
                 else "Quote currency fees. Maker-only unless ordinary limit was selected. Strict lot protection applies."
             ),
+        ]
+    return "\n".join(
+        [
+            f"{c.template}   /   {source}   /   {c.venue} midpoint {e.books[c.venue].mid}",
+            *(
+                [
+                    "Virtual funds only. No real orders. One book halves the order budget.",
+                    "Start within 30 seconds. Paper orders use the latest prices with these fixed limits.",
+                ]
+                if c.live
+                else []
+            ),
+            f"Budget {c.budget} USDT including {c.inventory} FIRO. Starting sale value plus cash {e.account.equity:.4f}.",
+            f"Fixed range {c.lower} to {c.upper}. Ceiling {c.max_qty} FIRO. Buy headroom {c.buy_budget} USDT.",
+            *details,
             "",
             "Proposed orders" + (" (display only)" if c.template == "Observe" else ""),
             *(orders or ["No eligible orders yet."]),
@@ -60,16 +90,40 @@ def table(name, headers, rows):
     return Table(name, headers, tuple(tuple(map(str, r)) for r in rows))
 
 
+def market_metrics(book):
+    labels = (
+        "Best bid (USDT)",
+        "Best ask (USDT)",
+        "Mid (USDT)",
+        "Spread (bp)",
+        "Bid FIRO within 1%",
+        "Ask FIRO within 1%",
+    )
+    if not book:
+        return [(caption, "Unavailable") for caption in labels]
+    bid, ask = book.bids[0][0], book.asks[0][0]
+    values = (bid, ask, book.mid, f"{(ask - bid) * 10000 / book.mid:.2f}", *depth(book))
+    return list(zip(labels, map(str, values), strict=True))
+
+
 def snapshot(e, **extras):
     a = e.account
     c = e.config
+    public = c.live or bool(extras.get("live_status"))
+    book = extras.get("live_book") if extras.get("live_ready") else None
+    if public and (not book or not book.healthy or not book.bids or not book.asks):
+        extras.update(live_ready=False, live_book=None)
+        book = None
     metrics = []
     lots = []
     balances = []
     cash = realized = cost = D(0)
     fees = {}
     oldest = None
-    next_sell = min((q.price for q in e.candidates if q.side == "sell"), default=None)
+    candidates = () if public and not book else e.candidates
+    stopped = c.live and e.status == "Stopped"
+    reason = "Stopped. The paper portfolio is no longer priced." if stopped else e.reason
+    next_sell = min((q.price for q in candidates if q.side == "sell"), default=None)
     unknown = False
     for v, l in a.ledgers.items():
         cash += l.cash
@@ -90,11 +144,11 @@ def snapshot(e, **extras):
         free = {lot.id: n for lot, n in l.available()}
         eligible = {lot.id: p for p, lot, _ in l.floors(c, Fee(c.fee), v)}
         for lot in l.lots:
+            oldest = lot.at if oldest is None else min(oldest, lot.at)
             if lot.cost is None:
                 unknown = True
             else:
                 cost += lot.qty * lot.cost
-                oldest = lot.at if oldest is None else min(oldest, lot.at)
             p = eligible.get(lot.id)
             lots.append(
                 (
@@ -107,9 +161,11 @@ def snapshot(e, **extras):
                     (e.now - lot.at) // 1000,
                 )
             )
-    marked = not (a.missing or a.stale)
+    marked = not (stopped or a.missing or a.stale or (c.live and not book))
     comparable = marked and not a.benchmark_missing
     caution = "Caution. Probes suspended." if c.cross else "Caution. Half size, 50% wider."
+    if c.scheduled:
+        caution = "Caution. Per-order cap halved."
     metrics.extend(
         [
             ("Equity (USDT)", f"{a.equity:,.4f}" if marked else "Unpriced"),
@@ -126,7 +182,10 @@ def snapshot(e, **extras):
             ("Unpriced FIRO", f"{a.missing:.6f}"),
             ("Daily loss / limit", f"{a.daily:.3%} / {c.daily_loss:.2%}"),
             ("Peak / loss limit", f"{a.peak:.4f} USDT / {c.drawdown:.2%}"),
-            ("Inventory range", f"{c.low:.1%} to {c.high:.1%}, target {c.target:.1%}"),
+            (
+                "Inventory range",
+                f"{c.low:.1%} to {c.high:.1%}" + ("" if c.scheduled else f", target {c.target:.1%}"),
+            ),
             ("Absolute FIRO ceiling", str(c.max_qty)),
             ("Acquisition budget", f"{c.buy_budget} USDT"),
             ("Oldest protected lot", f"{(e.now - oldest) // 1000} s" if oldest is not None else "None"),
@@ -139,36 +198,48 @@ def snapshot(e, **extras):
                 "Unmatched FIRO",
                 f"{e.residual:+} for {(e.now - e.unmatched_at) // 1000 if e.residual else 0} s",
             ),
-            ("Recovery", e.reason or (caution if e.caution else "Clear")),
+            ("Recovery", reason or (caution if e.caution else "Clear")),
         ]
     )
     venues = []
     levels = []
-    for v in VENUES:
-        b = e.books.get(v)
+    for v in ("MEXC",) if public else VENUES:
+        b = book if public else e.books.get(v)
         if not b:
-            venues.append((v, "Absent", "", "", "", "", "", CAPABILITIES[v]))
+            venues.append(
+                (v, "Unavailable" if public else "Absent", "", "", "", "", "", CAPABILITIES[v])
+            )
             continue
-        valid = b.healthy and e.now - b.at <= 2000
+        valid = b.healthy and (public or 0 <= e.now - b.at <= 2000)
         venues.append(
             (
                 v,
                 "Healthy" if valid else b.reason or "Stale",
-                e.now - b.at,
-                utc(e.last_trade.get(v)),
+                utc(b.at) if public else e.now - b.at,
+                utc(e.last_trade.get(v)) if c.live or not public else "",
                 b.mid if valid else "Unavailable",
                 *(depth(b) if valid else ("", "")),
                 CAPABILITIES[v],
             )
         )
-        for side, rows in (("Bid", b.bids), ("Ask", b.asks)):
-            levels.extend((v, side, format(p, "f"), format(q, "f")) for p, q in rows)
+        if valid:
+            for side, rows in (("Bid", b.bids), ("Ask", b.asks)):
+                levels.extend((v, side, format(p, "f"), format(q, "f")) for p, q in rows)
     orders = list(e.broker.orders.values())
     fills = e.broker.executions
     sheets = (
         table(
             "Venues",
-            ("Venue", "Feed", "Age (ms)", "Last trade UTC", "Mid", "Bid depth", "Ask depth", "Access"),
+            (
+                "Venue",
+                "Feed",
+                "Book UTC" if public else "Age (ms)",
+                "Last trade UTC",
+                "Mid",
+                "Bid depth",
+                "Ask depth",
+                "Access",
+            ),
             venues,
         ),
         table(
@@ -200,7 +271,7 @@ def snapshot(e, **extras):
             (
                 (o.id, o.q.venue, o.q.strategy, o.q.side, o.state, o.q.price, o.q.qty, o.done, o.ahead)
                 for o in [o for o in orders if o.active]
-                + [o for o in orders if not o.active][-100:][::-1]
+                + [o for o in orders if not o.active][-HISTORY_LIMIT:][::-1]
             ),
         ),
         table(
@@ -217,7 +288,7 @@ def snapshot(e, **extras):
                     f["fee"],
                     f["currency"],
                 )
-                for f in reversed(fills[-100:])
+                for f in reversed(fills[-HISTORY_LIMIT:])
             ),
         ),
         table("Ladder", ("Venue", "Side", "USDT", "FIRO"), levels),
@@ -259,6 +330,7 @@ def snapshot(e, **extras):
                     r.reason or "Eligible",
                 )
                 for r in e.routes
+                if not public
             ),
         ),
         table("Activity", ("UTC", "Event", "Detail"), ((utc(t), k, s) for t, k, s in e.activity)),
@@ -266,27 +338,54 @@ def snapshot(e, **extras):
         table(
             "Candidates",
             ("Venue", "Side", "Type", "Price", "FIRO", "Decision"),
-            [(q.venue, q.side, q.kind, q.price, q.qty, "Proposed") for q in e.candidates]
-            + [("", "", "", "", "", s) for s in e.skipped],
+            [
+                (
+                    q.venue,
+                    q.side,
+                    q.kind,
+                    q.price,
+                    q.qty,
+                    "Estimated" if c.template == "Observe" else "Proposed",
+                )
+                for q in candidates
+            ]
+            + [("", "", "", "", "", s) for s in e.skipped if not stopped],
         ),
     )
-    alerts = [a.latch or e.reason]
+    alerts = [a.latch or reason]
+    if c.scheduled:
+        unit = "USDT" if c.template == "Buyback" else "FIRO"
+        progress = f"{e.schedule_done:.5f} / {c.schedule_amount} {unit}"
+        left = f"{c.schedule_amount - e.schedule_done:.5f} {unit}"
+        seconds = max(0, (e.schedule_end - e.now + 999) // 1000)
+        time = "Finished" if e.status == "Stopped" else f"{seconds // 60} min {seconds % 60} s left"
+        alerts.append(f"{c.template} {progress}. {left} remaining. {time}.")
+        metrics.extend([("Schedule progress", progress), ("Remaining", left), ("Schedule time", time)])
     if e.residual:
         alerts.append(
             f"Frozen route. Holding {e.residual:+} FIRO for {(e.now - e.unmatched_at) // 1000} s."
         )
-    if c.template == "Two-sided range" and any(l.buy_hold for l in e.ledgers.values()):
+    buy_hold = c.template == "Two-sided range" and any(l.buy_hold for l in e.ledgers.values())
+    if buy_hold:
         alerts.append("Buy streak reached three. Pause and review before adding FIRO.")
     unresolved = [o.id for o in e.broker.active if o.state in ("unknown", "cancel pending")]
     if unresolved:
         alerts.append("Reconciling " + ", ".join(unresolved))
-    if not e.tape.next:
-        alerts.append(e.tape.error or "End of recording")
+    if not c.live and not e.tape.next:
+        alerts.append(e.tape.outcome or e.tape.error or "End of recording")
     if e.caution:
         alerts.append(caution)
+    if public and not c.live:
+        # A connection can precede a session. Do not present the dormant
+        # demo/replay's positions, trades or route suggestions as MEXC data.
+        metrics = market_metrics(book)
+        sheets = tuple(
+            t if t.name in ("Venues", "Ladder") else Table(t.name, t.headers, ()) for t in sheets
+        )
+        alerts = [a.latch]
     alerts.append(extras.pop("message", ""))
     return View(
-        "REPLAY" if c.replay else "PAPER",
+        "REPLAY" if c.replay and not public else "PAPER",
         e.status,
         e.status == "Ready",
         c,
@@ -295,7 +394,11 @@ def snapshot(e, **extras):
         message="  ".join(filter(None, alerts)),
         now=e.now,
         recording=bool(e.tape.file),
-        at_end=e.tape.next is None,
+        at_end=not c.live and e.tape.next is None,
+        buy_hold=buy_hold and (not public or c.live),
+        route_frozen=bool(e.residual),
+        hedge_waiting=e.hedge_waiting,
+        hedge_remaining_ms=e.hedge_remaining_ms if e.hedge_waiting else 0,
         **extras,
     )
 
@@ -308,5 +411,6 @@ def export(e, path):
         out = csv.writer(f)
         fields = ("at", "venue", "side", "price", "qty", "fee", "currency", "partial")
         out.writerow(fields)
-        for fill in e.broker.executions:
+        fills = e.store.fills(e.session) if e.store else e.broker.executions
+        for fill in fills:
             out.writerow([fill[k] for k in fields])

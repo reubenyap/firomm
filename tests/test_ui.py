@@ -2,7 +2,9 @@
 
 import os
 import unittest
+from dataclasses import replace
 from decimal import Decimal
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -11,11 +13,13 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QPushButton
 
 from firomm.key_dialog import KeyDialog
-from firomm.model import TEMPLATES, Table, View, preset
+from firomm.mexc_dialog import AccountDialog
+from firomm.model import EPOCH, TEMPLATES, Book, Table, Trade, View, preset
 from firomm.ui import Window
+from firomm.venues import RULES, demo, record
 from firomm.worker import Worker
 
 
@@ -47,6 +51,9 @@ class DesktopTests(unittest.TestCase):
         self.window.close()
         self.worker.close()
         self.assertFalse(self.worker.is_alive())
+        # processEvents() alone leaves closed dialogs queued for the next modal loop.
+        self.window.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def wait(self, condition):
         deadline = monotonic() + 6
@@ -121,6 +128,246 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(setup.next.isEnabled())
         self.wait(setup.next.isEnabled)
         self.assertGreater(w.view.request_id, previous.request_id)
+
+    def test_scheduled_limits_and_protection(self):
+        w = self.window
+        setup = w.setup
+        fields = setup.fields
+        setup.templates["Liquidation"].click()
+        setup.next.click()
+        setup.advanced.click()
+        self.assertTrue(fields["schedule_amount"].isVisible())
+        self.assertEqual(fields["price_limit"].placeholderText(), "Lower price")
+        self.assertFalse(fields["buy_budget"].isVisible())
+        self.assertFalse(setup.ordinary.isVisible())
+        for key in "target", "widths", "skew_bp", "deadband", "edge_bp", "adverse_bp", "latency_bp":
+            self.assertFalse(fields[key].isVisible(), key)
+        for key in "order_value", "fee", "gain_bp", "buffer", "max_qty", "low", "high":
+            self.assertTrue(fields[key].isVisible(), key)
+        fields["basis"].clear()
+        setup.next.click()
+        self.wait(lambda: w.view.preview_config == setup.draft)
+        self.assertIn("basis", setup.preview.toPlainText())
+        self.assertFalse(setup.next.isEnabled())
+        setup.back.click()
+        setup.back.click()
+        setup.templates["Buyback"].click()
+        setup.next.click()
+        setup.advanced.click()
+        self.assertTrue(fields["buy_budget"].isVisible())
+        self.assertIn("USDT", fields["schedule_amount"].accessibleName())
+        self.assertEqual(fields["price_limit"].placeholderText(), "Upper price")
+        fields["schedule_amount"].setText("42.5")
+        fields["duration_min"].setText("75")
+        fields["price_limit"].setText(".53")
+        fields["participation"].setText("3.5")
+        draft = setup.read()
+        self.assertEqual(draft.buy_budget, draft.schedule_amount)
+        self.assertEqual(draft.schedule_amount, Decimal("42.5"))
+        self.assertEqual(draft.duration_min, 75)
+        self.assertEqual(draft.price_limit, Decimal(".53"))
+        self.assertEqual(draft.participation, Decimal(".035"))
+        self.assertFalse(draft.ordinary)
+        setup.back.click()
+        setup.templates["Protected range"].click()
+        setup.next.click()
+        setup.advanced.click()
+        self.assertFalse(fields["schedule_amount"].isVisible())
+        self.assertTrue(setup.ordinary.isVisible() and fields["widths"].isVisible())
+
+    def test_scheduled_paper_sessions_do_not_allow_loss_exits(self):
+        w = self.window
+        for template, side in (("Liquidation", "sell"), ("Buyback", "buy")):
+            with self.subTest(template=template):
+                self.start(template)
+                orders = w.sheets["Orders"].table.rows
+                self.assertEqual([row[2:4] for row in orders], [("schedule", side)])
+                w.pause.click()
+                self.wait(lambda: w.view.status == "Paused")
+                self.assertFalse(w.loss.isEnabled())
+                self.assertFalse(w.hedge_panel.isVisible())
+                w.stop.click()
+                self.wait(lambda: w.view.status == "Stopped")
+
+    def connect_market(self):
+        w = self.window
+        market = self.enterContext(patch("firomm.mexc_feed.MarketFeed"))
+        with patch.object(w, "confirm", return_value=True) as confirm:
+            w.feed.click()
+        self.assertIn("Malaysia", confirm.call_args.args[0])
+        self.wait(lambda: bool(w.view.live_status))
+        self.assertFalse(w.account.isEnabled())
+        self.assertFalse(w.setup.next.isEnabled())
+        self.assertFalse(w.sheets["Ladder"].rowCount())
+        self.assertFalse(w.sheets["Scanner"].rowCount())
+        self.assertEqual(w.cards[0][1].text(), "Unavailable")
+        publish = market.call_args.args[0]
+        publish(RULES["MEXC"])
+        book = Book(
+            "MEXC",
+            ((Decimal(".799"), Decimal(5000)),),
+            ((Decimal(".801"), Decimal(5000)),),
+            int(monotonic() * 1000),
+            seq=1,
+        )
+        publish(book)
+        self.wait(lambda: w.view.live_ready)
+        return publish, book
+
+    def test_live_paper_flow_with_moving_book_and_disconnect(self):
+        w, setup = self.window, self.window.setup
+        self.assertFalse(setup.source.model().item(2).isEnabled())
+        with patch.object(w, "confirm", return_value=False), patch.object(self.worker, "send") as send:
+            w.feed.click()
+            send.assert_not_called()
+        setup.venue.setCurrentText("NonKYC")
+        setup.templates["Cross-venue lab"].click()
+        setup.source.setCurrentIndex(1)
+        setup.file.setText("prior.jsonl")
+        publish, book = self.connect_market()
+        self.assertTrue(w.account.isEnabled())
+        self.assertEqual(w.sheets["Venues"].rowCount(), 1)
+        self.assertEqual(w.sheets["Ladder"].rowCount(), 2)
+        self.assertIn("0.799", w.feed_status.text())
+        self.assertEqual(setup.source.currentText(), "Live MEXC / paper")
+        self.assertFalse(setup.venue.isEnabled())
+        self.assertFalse(setup.templates["Cross-venue lab"].isEnabled())
+        self.assertTrue(setup.templates["Observe"].isChecked())
+        setup.templates["Protected range"].click()
+        draft = setup.read()
+        self.assertTrue(draft.live and draft.single)
+        self.assertFalse(draft.replay or draft.cross)
+        self.assertEqual(draft.venue, "MEXC")
+        self.assertEqual(draft.inventory, Decimal(125))
+        self.assertEqual(draft.basis, book.mid)
+        self.assertIsNone(draft.lower)
+        self.assertIsNone(draft.upper)
+        self.assertIsNone(draft.max_qty)
+        setup.next.click()
+        setup.next.click()
+        self.wait(setup.next.isEnabled)
+        preview = setup.preview.toPlainText()
+        self.assertIn("30 seconds", preview)
+        self.assertIn("No real orders", preview)
+        moved = replace(
+            book, bids=((Decimal(".7992"), Decimal(5000)),), at=int(monotonic() * 1000), seq=2
+        )
+        publish(moved)
+        self.wait(lambda: w.view.live_book and w.view.live_book.seq == 2)
+        self.assertEqual(setup.preview.toPlainText(), preview)
+        setup.next.click()
+        self.wait(lambda: w.view.status == "Running")
+        self.assertEqual(w.view.mode, "PAPER")
+        self.assertTrue(w.view.config.live)
+        self.assertFalse(w.view.at_end or w.record.isEnabled())
+        self.assertEqual(w.view.config.lower, Decimal(".72"))
+        self.assertEqual(w.view.config.max_qty, Decimal("187.5"))
+        self.assertFalse(w.sheets["Scanner"].rowCount())
+        w.feed.click()
+        self.wait(lambda: w.view.status == "Paused" and not w.view.live_status)
+        self.assertFalse(w.record.isEnabled() or w.resume.isEnabled() or w.loss.isEnabled())
+        self.assertFalse(w.sheets["Ladder"].rowCount())
+        self.assertFalse(any(row[-1] == "Proposed" for row in w.sheets["Candidates"].table.rows))
+        self.assertFalse(w.account.isEnabled())
+        self.assertEqual(w.cards[0][1].text(), "Unpriced")
+        w.stop.click()
+        self.wait(lambda: w.view.status == "Stopped")
+        self.start("Observe")
+        self.assertFalse(w.view.config.live or w.feed.isEnabled())
+
+    def test_live_schedule_defaults_and_stale_book(self):
+        w = self.window
+        setup = w.setup
+        publish, book = self.connect_market()
+        higher = replace(
+            book,
+            seq=2,
+            bids=((Decimal("1.999"), Decimal(5000)),),
+            asks=((Decimal("2.001"), Decimal(5000)),),
+            at=int(monotonic() * 1000),
+        )
+        publish(higher)
+        self.wait(lambda: w.view.live_book and w.view.live_book.seq == 2)
+        setup.templates["Liquidation"].click()
+        sale = setup.read()
+        self.assertEqual(sale.inventory, 50)
+        self.assertEqual(sale.schedule_amount, sale.inventory)
+        self.assertEqual(sale.basis, higher.mid)
+        setup.templates["Buyback"].click()
+        setup.next.click()
+        setup.fields["schedule_amount"].setText("30")
+        draft = setup.read()
+        self.assertEqual(draft.inventory, 0)
+        self.assertTrue(draft.live and draft.single)
+        publish("Stale market")
+        self.wait(lambda: not w.view.live_ready)
+        self.assertFalse(setup.next.isEnabled())
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            setup.read()
+        publish(RULES["MEXC"])
+        publish(replace(book, seq=3, at=int(monotonic() * 1000)))
+        self.wait(lambda: w.view.live_ready)
+        self.assertEqual(setup.read(), draft)
+
+    def test_live_preview_expires_and_account_closes_on_emergency(self):
+        w = self.window
+        publish, book = self.connect_market()
+        w.setup.next.click()
+        w.setup.next.click()
+        self.wait(w.setup.next.isEnabled)
+        publish("Stale market")
+        self.wait(lambda: not w.view.live_ready)
+        self.assertFalse(w.setup.next.isEnabled() or w.account.isEnabled())
+        self.assertIn("expired", w.setup.preview.toPlainText())
+        self.assertFalse(w.sheets["Ladder"].rowCount())
+        publish(RULES["MEXC"])
+        publish(replace(book, at=int(monotonic() * 1000)))
+        self.wait(lambda: w.view.live_ready)
+        self.assertFalse(w.setup.next.isEnabled())
+
+        def emergency():
+            dialog = self.app.activeModalWidget()
+            try:
+                self.assertIsInstance(dialog, AccountDialog)
+                QTest.keyClick(dialog.phrase, Qt.Key_F12)
+                self.assertTrue(dialog.cancelled.is_set())
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, emergency)
+        w.account.click()
+        self.wait(lambda: w.view.status == "Stopped" and not w.view.live_status)
+        self.assertFalse(w.account.isEnabled())
+        with patch.object(w, "confirm", return_value=False) as confirm:
+            w.feed.click()
+        confirm.assert_called_once()
+
+    def test_account_closes_on_stale_or_disconnected_feed(self):
+        w = self.window
+        offline = w.view
+        self.connect_market()
+
+        def lose_connection(update):
+            dialog = self.app.activeModalWidget()
+            try:
+                with patch.object(w, "worker") as updates:
+                    updates.poll.return_value = update
+                    w.poll()
+                    self.assertTrue(dialog.cancelled.is_set())
+            finally:
+                dialog.reject()
+
+        live = w.view
+        stale = replace(live, live_ready=False, live_book=None)
+        reconnected = replace(live, live_generation=live.live_generation + 1)
+        for update in (stale, offline, reconnected):
+            self.assertTrue(w.account.isEnabled())
+            QTimer.singleShot(0, lambda current=update: lose_connection(current))
+            w.account.click()
+            self.assertEqual(w.account.isEnabled(), update.live_ready)
+            with patch.object(w, "worker") as updates:
+                updates.poll.return_value = live
+                w.poll()
 
     def test_access_note_updates_with_unchanged_venue(self):
         sheet = self.window.sheets["Venues"]
@@ -205,6 +452,18 @@ class DesktopTests(unittest.TestCase):
                 self.assertFalse(text.encode() in data, path.name)
                 self.assertFalse(text in repr(w.view))
 
+    def test_new_vault_confirmation_accepts_canonically_equivalent_text(self):
+        w = self.window
+        dialog = KeyDialog(w, self.profile, w.view.config.venue, w.view.mode)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        prefix = os.urandom(24).hex()
+        dialog.phrase.setText(prefix + "e\u0301")
+        dialog.confirm.setText(prefix + "\u00e9")
+        dialog.unlock.click()
+        self.assertTrue(dialog.vault.unlocked)
+        self.assertFalse(dialog.phrase.text() or dialog.confirm.text())
+
     def test_locked_dialog_masks_and_requires_confirmation(self):
         w = self.window
         dialog = KeyDialog(w, self.profile, w.view.config.venue, w.view.mode)
@@ -248,6 +507,36 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(dialog.vault.path.exists())
         self.assertFalse(dialog.vault.unlocked)
 
+    def test_restored_sessions_show_actions_and_accept_shortcuts_without_setup(self):
+        def reopen(status):
+            self.close_window()
+            self.open_window()
+            w = self.window
+            self.assertEqual(w.view.status, status)
+            self.assertFalse(w.setup.isVisible())
+            self.assertTrue(w.actions.isVisible())
+            for action in (w.configure, w.pause, w.resume, w.stop, w.review, w.loss):
+                self.assertTrue(action.isVisible(), action.text())
+                center = action.mapTo(w, action.rect().center())
+                self.assertIs(w.childAt(center), action)
+            return w
+
+        self.start("Protected range")
+        self.window.pause.click()
+        self.wait(lambda: self.window.view.status == "Paused")
+        w = reopen("Paused")
+        self.wait(lambda: "Reconciling" not in w.notice.text())
+        QTest.keyClick(w, Qt.Key_R, Qt.ControlModifier)
+        self.wait(lambda: w.view.status in ("Suspended", "Running"))
+        QTest.keyClick(w, Qt.Key_P, Qt.ControlModifier)
+        self.wait(lambda: w.view.status == "Paused")
+        QTest.keyClick(w, Qt.Key_K, Qt.ControlModifier)
+        self.wait(lambda: w.view.status == "Stopped")
+        w = reopen("Stopped")
+        QTest.keyClick(w, Qt.Key_N, Qt.ControlModifier)
+        self.wait(w.setup.isVisible)
+        self.assertFalse(w.actions.isVisible())
+
     def test_offline_lifecycle(self):
         w = self.window
         self.assertEqual(w.mode.text(), "PAPER")
@@ -268,6 +557,7 @@ class DesktopTests(unittest.TestCase):
         w = self.window
         self.assertEqual(w.status.text(), "Stopped")
         self.assertFalse(w.setup.isVisible())
+        self.assertTrue(w.configure.isVisible())
         w.configure.click()
         w.setup.fields["budget"].setText("2000")
         limits = w.setup.read()
@@ -275,20 +565,10 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(limits.buy_budget, w.view.config.buy_budget)
         w.setup.back.click()
         path = self.profile / "fills.csv"
-
-        def save_file():
-            picker = self.app.activeModalWidget()
-            if isinstance(picker, QFileDialog):
-                picker.selectFile(str(path))
-                picker.accept()
-
-        QTimer.singleShot(50, save_file)
-        fallback = QTimer()
-        fallback.timeout.connect(lambda: self.app.activeModalWidget().reject())
-        fallback.start(2000)
-        w.export.click()
-        fallback.stop()
-        self.wait(lambda: path.exists() and path.stat().st_size)
+        with patch("firomm.ui.choose_file", return_value=str(path)) as choose:
+            w.export.click()
+        choose.assert_called_once_with(w, "Export redacted paper fills", "csv", save=True)
+        self.wait(lambda: "Saved fills" in w.notice.text())
         contents = path.read_text(encoding="utf8").splitlines()
         self.assertEqual(contents[0], "at,venue,side,price,qty,fee,currency,partial")
         self.assertGreater(len(contents), 1)
@@ -301,6 +581,7 @@ class DesktopTests(unittest.TestCase):
         w = self.window
         path = self.profile / "book.jsonl"
         self.start("Observe")
+        self.assertIn("Estimated orders", w.candidates_heading.text())
         with (
             patch.object(w, "save_path", return_value=str(path)),
             patch.object(w, "confirm", return_value=True),
@@ -326,3 +607,93 @@ class DesktopTests(unittest.TestCase):
         self.assertFalse(w.record.isEnabled())
         w.emergency.click()
         self.wait(lambda: w.status.text() == "Stopped")
+
+    def start_replay(self, template, books, updates):
+        path = self.profile / "decisions.jsonl"
+        later = [replace(b, seq=b.seq + 1 + i, at=b.at + i * 1000) for i in range(1, 7) for b in books]
+        record(path, books + updates + later, permitted=True)
+        setup = self.window.setup
+        setup.source.setCurrentIndex(1)
+        setup.file.setText(str(path))
+        setup.permission.setChecked(True)
+        self.start(template)
+
+    def test_running_buy_hold_after_three_executions(self):
+        w = self.window
+        sells = [
+            Trade("MEXC", "sell", Decimal(".54"), Decimal(1), EPOCH + dt) for dt in (300, 500, 700)
+        ]
+        self.start_replay("Two-sided range", list(islice(demo(), 3)), sells)
+        self.wait(lambda: w.view.buy_hold)
+        self.assertEqual(w.sheets["Fills"].rowCount(), 3)
+        self.assertEqual(w.view.status, "Running")
+        self.assertIn("buys held", w.status.text())
+        w.pause.click()
+        self.wait(lambda: w.view.status == "Paused" and "Reconciling" not in w.notice.text())
+        with patch.object(w, "confirm", return_value=True):
+            w.review.click()
+        self.wait(lambda: not w.view.buy_hold)
+        self.assertEqual(w.view.status, "Paused")
+
+    def start_mismatch(self):
+        # The demo's first profitable route loses its sell bid between arrivals.
+        books = [b for b in islice(demo(), 100) if isinstance(b, Book) and b.at == EPOCH + 20000]
+        sell = next(b for b in books if b.venue == "Biconomy")
+        bids = tuple((p - Decimal(".002"), q) for p, q in sell.bids)
+        moved = replace(sell, bids=bids, at=sell.at + 200, seq=sell.seq + 1)
+        self.start_replay("Cross-venue lab", books, [moved])
+        self.wait(lambda: self.window.view.hedge_waiting)
+
+    def test_hedge_shows_rejection_and_accepts_a_corrected_sale(self):
+        w = self.window
+        self.start_mismatch()
+        self.assertTrue(w.hedge_panel.isVisible())
+        self.assertFalse(w.resume.isEnabled() or w.loss.isEnabled())
+        self.assertTrue(w.stop.isVisible() and w.stop.isEnabled() and w.hedge.isEnabled())
+        self.assertIn(f"{w.view.hedge_remaining_ms / 1000:.3f}", w.hedge_time.text())
+        now = w.view.now
+        QTest.qWait(350)
+        self.assertEqual(w.view.now, now)
+
+        def enter(price):
+            dialog = self.app.activeModalWidget()
+            try:
+                qty, limit, loss = dialog.findChildren(QLineEdit)
+                submit = next(b for b in dialog.findChildren(QPushButton) if b.objectName() == "danger")
+                qty.setText("50")
+                limit.setText(price)
+                loss.setText("0")
+                self.assertFalse(submit.isEnabled())
+                dialog.findChild(QCheckBox).click()
+                submit.click()
+                self.assertTrue(dialog.isVisible())
+                self.assertTrue(any("positive" in x.text() for x in dialog.findChildren(QLabel)))
+                self.assertEqual(qty.text(), "50")
+                loss.setText("2")
+                submit.click()
+                self.assertFalse(dialog.isVisible())
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, lambda: enter(".40"))
+        w.hedge.click()
+        self.wait(lambda: "Loss exit rejected" in w.notice.text())
+        self.assertIn("outside", w.notice.text())
+        self.assertEqual(w.view.now, now)
+        self.assertTrue(w.view.hedge_waiting)
+        QTimer.singleShot(0, lambda: enter(".54"))
+        w.hedge.click()
+        self.wait(lambda: w.sheets["Fills"].rowCount() == 2)
+        self.assertFalse(w.hedge_panel.isVisible())
+        self.assertEqual(w.view.status, "Paused")
+
+    def test_holding_resumes_only_the_market_clock(self):
+        w = self.window
+        self.start_mismatch()
+        now = w.view.now
+        w.hold.click()
+        self.wait(lambda: not w.view.hedge_waiting and w.view.now > now)
+        self.assertFalse(w.hedge_panel.isVisible())
+        self.assertFalse(w.resume.isEnabled() or w.loss.isEnabled())
+        self.assertEqual(w.view.status, "Paused")
+        self.assertEqual(w.sheets["Fills"].rowCount(), 1)

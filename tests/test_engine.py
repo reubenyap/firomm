@@ -7,14 +7,14 @@ from decimal import Decimal as D
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from firomm.broker import Latency
 from firomm.dashboard import preview, snapshot
 from firomm.engine import Engine
 from firomm.model import EPOCH, TEMPLATES, Quote, Trade, preset
 from firomm.store import Store, dumps, loads
-from firomm.venues import demo, record
+from firomm.venues import demo, record, replay, write_event
 
 PROTECTED = preset("Protected range")
 CROSS = preset("Cross-venue lab")
@@ -87,6 +87,27 @@ class ExecutionLiquidityTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
+    def test_oldest_protected_lot_includes_unknown_starting_basis(self):
+        e = Engine(replace(PROTECTED, basis=None))
+        e.start()
+        self.assertEqual(dict(snapshot(e).metrics)["Oldest protected lot"], "0 s")
+        e.advance(EPOCH + 9000)
+        self.assertGreater(len(e.ledgers["MEXC"].lots), 1)
+        metrics = dict(snapshot(e).metrics)
+        self.assertEqual(metrics["Oldest protected lot"], "9 s")
+        self.assertEqual(metrics["Open P&L"], "Unknown")
+
+    def test_observe_separates_price_opportunity_from_execution(self):
+        e = Engine(preset("Observe"))
+        e.start()
+        e.advance(EPOCH + 20_000)
+        tables = {t.name: t.rows for t in snapshot(e).tables}
+        route = next(r for r in tables["Scanner"] if r[:3] == ("NonKYC", "Biconomy", "50"))
+        self.assertIn("Meets price and cost thresholds", route[-1])
+        self.assertIn("Observe only", route[-1])
+        self.assertTrue(any(r[-1] == "Estimated" for r in tables["Candidates"]))
+        self.assertFalse(e.broker.orders or e.broker.executions)
+
     def test_delay_and_invalid_successor(self):
         for args in ({"submit": 0}, {"second_leg": -1}, {"cancel": 0}):
             with self.assertRaisesRegex(ValueError, "positive"):
@@ -405,8 +426,8 @@ class RecoveryTests(unittest.TestCase):
             s.close()
         s = Store(self.path)
         Engine.recover(s, s.read())
-        self.assertTrue((self.path / "backup-v1.sqlite").exists())
-        s.db.execute("PRAGMA user_version=2")
+        self.assertTrue((self.path / "backup-v2.sqlite").exists())
+        s.db.execute("PRAGMA user_version=3")
         s.close()
         with self.assertRaisesRegex(RuntimeError, "newer"):
             Store(self.path)
@@ -414,7 +435,7 @@ class RecoveryTests(unittest.TestCase):
     def test_bad_state_preserves_last_working_backup(self):
         with closing(Store(self.path)) as store:
             Engine(PROTECTED, store).start()
-        backup = self.path / "backup-v1.sqlite"
+        backup = self.path / "backup-v2.sqlite"
         with closing(Store(self.path)) as store:
             Engine.recover(store, store.read())
             previous = backup.read_bytes()
@@ -451,6 +472,34 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(recovered.books, e.books)
             self.assertEqual(recovered.tape.count, 6)
             self.assertTrue(any("disk full" in s for _, _, s in recovered.activity))
+
+    def test_partial_recording_write_leaves_only_complete_lines(self):
+        for failure in ("exception", "short write", "flush"):
+            path = self.path / f"{failure}.jsonl"
+            engine = Engine(PROTECTED)
+            engine.start()
+            with self.subTest(failure=failure), path.open("xb", buffering=0) as output:
+                for book in opening():
+                    write_event(output, book)
+                engine.tape.file = output
+
+                def partial(line, write=output.write, fault=failure):
+                    size = write(line[:15])
+                    if fault == "exception":
+                        raise OSError("disk full")
+                    return size
+
+                fault = (
+                    patch.object(output, "flush", side_effect=OSError("disk full"))
+                    if failure == "flush"
+                    else patch.object(output, "write", side_effect=partial)
+                )
+                with fault:
+                    engine.advance(EPOCH + 1000)
+                self.assertIsNone(engine.tape.file)
+                self.assertEqual(engine.tape.count, 6)
+                self.assertTrue(any(k == "recording error" for _, k, _ in engine.activity))
+            self.assertEqual(list(replay(path)), opening())
 
     def test_recovery_at_each_transition(self):
         for time in (0, 151, 2100, 4200, 8000):
@@ -511,7 +560,7 @@ class RecoveryTests(unittest.TestCase):
         record(path, islice(demo(), 9), permitted=True)
         with path.open("a") as file:
             file.write("{}\n")
-        e = Engine(replace(PROTECTED, replay=str(path)), s)
+        e = Engine(replace(PROTECTED, replay=str(path)), s, session=2)
         e.start()
         e.advance(EPOCH + 3000)
         self.assertEqual(e.status, "Paused")

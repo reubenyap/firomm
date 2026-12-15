@@ -186,6 +186,20 @@ class CrossTests(TestCase):
 
 
 class ShockTests(TestCase):
+    def test_flat_history_ignores_one_tick_but_keeps_the_move_interlocks(self):
+        for venue, tick in (("MEXC", D(".0001")), ("NonKYC", D(".00001"))):
+            alarm = Shock()
+            for second in range(301):
+                at = second * 1000
+                alarm.update(book(venue=venue, at=at), at)
+            self.assertEqual(alarm.vols, [[300000, 0]])
+            for direction in (-1, 1):
+                probe = Shock.from_dict(asdict(alarm))
+                mid = D(".55") + direction * tick
+                self.assertEqual(probe.update(book(mid, venue, at=301000), 301000), (False, ""))
+                self.assertEqual(probe.update(book(venue=venue, at=302000), 302000), (True, ""))
+            self.assertIn("60 s", alarm.update(book(".56", venue, at=301000), 301000)[1])
+
     def test_intrasecond_reversal_counts_only_the_close(self):
         alarm = Shock()
         alarm.update(book("1"), 0)

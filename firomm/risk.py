@@ -127,7 +127,7 @@ def walk(levels, qty: D) -> D:
 
 
 def check_book(book: Book, now: int) -> None:
-    if not book.healthy or not 0 <= now - book.at <= 2000:
+    if not book.healthy or not book.at <= now <= book.valid_until:
         raise ValueError(f"{book.venue} {book.reason or 'stale or disconnected'} ({now - book.at} ms)")
     for levels, sign in ((book.bids, 1), (book.asks, -1)):
         if not levels or any(not positive(p) or not positive(q) for p, q in levels):
@@ -165,9 +165,27 @@ class Reservation:
     loss: D = ZERO
 
 
+@accounting_precision
+def exit_room(config: Config, ledgers) -> tuple[D, D]:
+    """Deduct fills and still-reserved exits from the operator's session caps."""
+    quantity, loss = config.exit_qty, config.exit_loss
+    for ledger in ledgers:
+        quantity -= ledger.exit_used
+        loss -= ledger.exit_loss
+        for lock in ledger.reserves.values():
+            if lock.quote.strategy in ("exit", "hedge"):
+                quantity -= lock.remaining
+                loss -= lock.loss
+    return quantity, loss
+
+
 @dataclass
 class Ledger:
     """One profile and venue. All nonterminal intents keep their reservations."""
+
+    # The persistent writer supplies a lookup after commit. It isn't part
+    # of the serialized ledger or the isolated copies used for quote previews.
+    archived = None
 
     cash: D
     lots: list[Lot] = field(default_factory=list)
@@ -259,12 +277,13 @@ class Ledger:
     def _select(self, config, charge, quote, needed, proceeds, hedge_order_id):
         exit_order = quote.strategy in ("exit", "hedge")
         if exit_order:
-            open_exits = [r for r in self.reserves.values() if r.quote.strategy in ("exit", "hedge")]
-            total = self.exit_used + sum(r.remaining for r in open_exits) + quote.qty
             if not config.exit_confirmed or quote.kind not in ("ioc", "fok"):
                 raise ValueError("A bounded exit needs separate confirmation and immediate execution")
-            if quote.price < config.exit_price or total > config.exit_qty:
-                raise ValueError(f"Exit exceeds {config.exit_qty} FIRO or is below {config.exit_price}")
+            quantity, allowance = exit_room(config, (self,))
+            if quote.qty > quantity:
+                raise ValueError(f"Only {max(ZERO, quantity)} FIRO remains under the session exit cap.")
+            if quote.price < config.exit_price:
+                raise ValueError(f"Exit price {quote.price} is below the minimum {config.exit_price}.")
             if charge.currency != "FIRO" and charge.quantum and charge.rate:
                 # An improved price can push the fee across a rounding boundary.
                 extra = charge.quantum * charge.fx * quote.qty / RULES[quote.venue].step
@@ -289,14 +308,16 @@ class Ledger:
             if not remaining:
                 break
         if remaining:
+            if exit_order:
+                raise ValueError(f"Short {remaining} FIRO in free eligible lots with known basis.")
             detail = next(
                 (f"next floor {p}" for p, _, _ in floors if p > quote.price),
                 "insufficient free lots with known basis",
             )
             raise ValueError(f"Short {remaining} eligible FIRO at {quote.price}, {detail}")
-        if exit_order and loss + self.exit_loss + sum(r.loss for r in open_exits) > config.exit_loss:
+        if exit_order and loss > allowance:
             raise ValueError(
-                f"Loss {loss} exceeds remaining allowance of {config.exit_loss - self.exit_loss}"
+                f"Loss of up to {loss} USDT exceeds the remaining session allowance of {allowance} USDT."
             )
         return shares, loss
 
@@ -366,7 +387,11 @@ class Ledger:
     ):
         """All checks precede mutation. The caller journals the intent and lock together."""
         check_book(book, now)
-        if not order_id or order_id in self.order_ids:
+        if (
+            not order_id
+            or order_id in self.order_ids
+            or (self.archived and self.archived("order", order_id) is True)
+        ):
             raise ValueError(f"Duplicate or empty order ID {order_id}")
         if quote.venue != book.venue or book.venue not in RULES or self.venue not in ("", book.venue):
             raise ValueError("Wrong venue for order")
@@ -448,7 +473,7 @@ class Ledger:
     @accounting_precision
     def fill(self, order_id: str, trade_id: str, qty: D, price: D, now: int) -> bool:
         # Ledger scope is exactly one profile, venue and FIRO/USDT market.
-        if trade_id in self.fills:
+        if trade_id in self.fills or (self.archived and self.archived("fill", trade_id) is True):
             return False
         if not trade_id or order_id not in self.reserves:
             raise ValueError("Missing trade ID or order reservation")

@@ -3,21 +3,24 @@
 from contextlib import suppress
 from dataclasses import replace
 from decimal import Decimal as D
+from functools import partial
 from hashlib import sha256
 
 from . import venues
 from .account import Account
-from .broker import Broker, Latency
-from .model import VENUES, Book, Config, Quote
-from .risk import check_book, depth, down, up
-from .store import dumps
-from .strategy import Shock, range_plan, reference, scan
+from .broker import TERMINAL, Broker, Latency
+from .model import MAX_FEED_AGE, VENUES, Book, Config, LiveTrade, Quote, Rules
+from .risk import check_book, depth, down, exit_room, positive, up
+from .store import HISTORY_LIMIT, dumps
+from .strategy import Shock, range_plan, reference, scan, scheduled_plan
 
 
 class Tape:
     """One scheduling lookahead. Verify the recording and consumed prefix separately."""
 
     def __init__(self, config, events=None):
+        if config.live and events is None:
+            raise ValueError("Live paper requires a fresh MEXC opening snapshot.")
         source = sha256() if config.replay and events is None else None
         if events is None:
             events = (
@@ -25,16 +28,42 @@ class Tape:
             )
         self.stream = iter(events)
         self.count = 0
-        self.digest = sha256()
+        self._digest = sha256()
+        self._archived_digest = None
         self.next = next(self.stream, None)
         self.recording_hash = source.hexdigest() if source is not None else None
         self.file = None
         self.error = ""
+        self.outcome = ""
         self.record_error = ""
 
     @property
+    def prefix_digest(self):
+        return self._archived_digest or self._digest.hexdigest()
+
+    @classmethod
+    def stopped(cls, config, state, outcome):
+        # A terminal cursor never consumes another event. Keep its original
+        # fingerprints without reopening a file the operator may have moved.
+        tape = cls(config, events=())
+        tape.count = state["count"]
+        tape.recording_hash = state.get("recording_hash")
+        tape._archived_digest = state["digest"]
+        tape.outcome = outcome or "Replay stopped."
+        if tape.outcome.startswith("Replay halted"):
+            tape.error = tape.outcome
+        return tape
+
+    def retire(self):
+        if self.next is not None:
+            self.next = None
+            self.outcome = "Replay stopped before the end."
+            if hasattr(self.stream, "close"):
+                self.stream.close()
+
+    @property
     def preview_digest(self):
-        return self.recording_hash, self.digest.digest()
+        return self.recording_hash, self.prefix_digest
 
     def close(self):
         if self.file:
@@ -49,13 +78,13 @@ class Tape:
             try:
                 venues.write_event(self.file, event)
             except (OSError, ValueError) as exc:
-                # A failed export must not drop or repeat the input. Never
-                # append to a potentially incomplete final line.
+                # Even if rolling back the line failed, stop only the output.
+                # The simulator must consume the source event exactly once.
                 failed, self.file = self.file, None
-                with suppress(OSError):
+                with suppress(OSError, ValueError):
                     failed.close()
                 self.record_error = f"Recording stopped. {exc}"
-        self.digest.update(dumps(event).encode())
+        self._digest.update(dumps(event).encode())
         self.count += 1
         try:
             self.next = next(self.stream, None)
@@ -65,15 +94,23 @@ class Tape:
         if self.next and self.next.at < event.at:
             self.error = "Replay halted. Out-of-order event."
             self.next = None
+        if self.next is None:
+            self.outcome = self.error or "End of recording"
         return event
 
 
 class Engine:
     def __init__(self, config, store=None, *, events=None, latency=None, session=1):
+        config.validate_source()
         self.config = config
+        self.demo = events is None and not config.replay and not config.live
+        self.live_rules = venues.live_mexc_rules() if config.live else None
+        self.min_live_seq = 0
+        if config.live and not self.live_rules:
+            raise ValueError("Live paper requires current MEXC symbol rules.")
         self.store = store
         self.session = session
-        self.broker = Broker(latency or Latency(), self.log)
+        self.broker = Broker(latency or Latency(), self.log, live=config.live)
         self.tape = Tape(config, events)
         self.books = {}
         self.last_trade = {}
@@ -89,6 +126,8 @@ class Engine:
         self.pair = []
         self.residual = D(0)
         self.unmatched_at = 0
+        self.hold_residual = False
+        self.deferred_warmup = False
         self.routes = ()
         self.candidates = ()
         self.skipped = ()
@@ -102,23 +141,20 @@ class Engine:
 
     def _open(self, config):
         self.log("configuration", config)
-        while self.tape.next:
-            self.now = self.tape.next.at
-            self._consume()
-            need = 3 if config.cross else 1 if config.single else 2
-            available = {v for v, b in self.books.items() if b.healthy and 0 <= self.now - b.at <= 2000}
-            if config.venue in available and len(available) >= need:
-                break
-            if self.tape.count > 10000:
-                raise ValueError("Missing opening snapshots in the first 10,000 events.")
+        if self.demo:
+            self.log("demo", {"generator": 1, "fixtures": 1})
+        if config.live:
+            opening = self.tape.next
+            if not isinstance(opening, Book) or not self._valid_live(opening.at, opening):
+                raise ValueError("Live paper requires a fresh MEXC opening snapshot.")
+            self.books["MEXC"] = self.tape.pop()
+            if self.tape.next or self.tape.error:
+                raise ValueError("Supply only the opening MEXC snapshot for live paper.")
+            self.now = opening.at
         else:
-            if len(self.books) == 1 and not config.single:
-                raise ValueError("Only one book found. Single-book paper mode requires opt-in.")
-            raise ValueError("No opening book for the selected venues.")
+            self._read_opening(config)
         for v in self.shocks:
             check_book(self.books[v], self.now)
-        if config.replay and not self.tape.next:
-            raise ValueError(self.tape.error or "Recording ends at the opening snapshots.")
         local_mid = self.books[config.venue].mid
         if config.lower is None or config.upper is None:
             initial, _ = reference(replace(config, lower=D(0), upper=D("1e12")), self.books, self.now)
@@ -135,18 +171,68 @@ class Engine:
             self.log("derived limits", config)
         config.validate(price)
         self.account = Account.setup(config, self.books, self.now)
+        self.schedule_start = self.now
         self.log("opening", self.account.ledgers)
         self._evaluate(True)
         if self.reason:
             raise ValueError(self.reason)
+
+    def _read_opening(self, config):
+        while self.tape.next:
+            self.now = self.tape.next.at
+            self._consume()
+            need = 3 if config.cross else 1 if config.single else 2
+            available = {v for v, b in self.books.items() if b.healthy and 0 <= self.now - b.at <= 2000}
+            if config.venue in available and len(available) >= need:
+                break
+            if self.tape.count > 10000:
+                raise ValueError("Missing opening snapshots in the first 10,000 events.")
+        else:
+            if len(self.books) == 1 and not config.single:
+                raise ValueError("Only one book found. Single-book paper mode requires opt-in.")
+            raise ValueError("No opening book for the selected venues.")
+        if config.replay and not self.tape.next:
+            raise ValueError(self.tape.error or "Recording ends at the opening snapshots.")
 
     @property
     def ledgers(self):
         return self.account.ledgers
 
     @property
+    def schedule_end(self):
+        return self.schedule_start + int(self.config.duration_min) * 60_000
+
+    @property
+    def schedule_done(self):
+        # Scheduled sessions are one-sided and prohibit manual loss exits.
+        ledger = self.ledgers[self.config.venue]
+        if self.config.template == "Buyback":
+            return ledger.spent
+        return self.config.inventory - ledger.firo
+
+    @property
+    def hedge_remaining_ms(self):
+        return self.unmatched_at + 5000 - self.now - self.broker.latency.submit
+
+    @property
+    def hedge_waiting(self):
+        return (
+            self.config.cross
+            and self.residual > 0
+            and self.control == "Paused"
+            and not self.hold_residual
+            and not self.reason
+            and not self.account.latch
+            and not self.broker.active
+            and self.tape.next is not None
+            and self.hedge_remaining_ms >= 0
+        )
+
+    @property
     def status(self):
-        if self.control == "Stopped":
+        if self.control == "Stopped" or (
+            self.config.live and self.config.scheduled and self.now >= self.schedule_end
+        ):
             return "Stopping" if self.broker.active else "Stopped"
         if self.account.latch:
             return "Hard stop"
@@ -155,12 +241,27 @@ class Engine:
         return self.control
 
     def log(self, kind, data):
+        # A rejection can identify a terminal order or a failed risk check.
+        # Identify the order before redacting live diagnostics.
+        closed = self.broker.orders.get(data) if kind in TERMINAL else None
+        if self.config.live:
+            # Market-derived diagnostics can contain individual prices or sizes.
+            # Retain simulated orders and fills, never the feed or transport text.
+            if kind in ("input", "plan"):
+                return
+            if kind in ("interlock", "reason", "risk", "rejected"):
+                data = "Live paper safety check"
+            elif kind == "safety" and self.reason:
+                data = "Live paper safety hold"
         # Freeze at event time, before another transition changes the lock.
         if self.store:
             from .store import loads
 
-            self.pending.append((self.now, kind, loads(dumps(data))))
-        if kind in ("configuration", "opening", "input", "plan", "checkpoint"):
+            if closed:
+                self.pending.append((self.now, "closed", replace(closed, ahead=D(0))))
+            else:
+                self.pending.append((self.now, kind, loads(dumps(data))))
+        if kind in ("configuration", "demo", "opening", "input", "plan", "checkpoint"):
             return
         if kind == "intent":
             q = data["reservation"].quote
@@ -172,6 +273,8 @@ class Engine:
         self.activity = ([[self.now, kind, msg]] + self.activity)[:100]
 
     def save(self):
+        if self.config.replay and self.status == "Stopped":
+            self.tape.retire()
         if not self.store:
             return
         data = {
@@ -179,7 +282,6 @@ class Engine:
             for k in (
                 "session",
                 "config",
-                "account",
                 "books",
                 "shocks",
                 "last_trade",
@@ -193,21 +295,59 @@ class Engine:
                 "pair",
                 "residual",
                 "unmatched_at",
+                "hold_residual",
                 "activity",
             )
         }
+        # Only open orders and the legs of an unresolved pair are needed
+        # for settlement. Completed orders and fills live in the journal.
+        orders = {k: o for k, o in self.broker.orders.items() if o.active or k in self.pair}
+        balances = {v: replace(l, order_ids={}, fills={}) for v, l in self.ledgers.items()}
         data.update(
+            account=replace(self.account, ledgers=balances),
             serial=self.broker.serial,
-            orders=self.broker.orders,
-            executions=self.broker.executions,
+            orders=orders,
             consumed=self.broker.consumed,
             latency=self.broker.latency,
             count=self.tape.count,
-            digest=self.tape.digest.hexdigest(),
+            digest=self.tape.prefix_digest,
             recording_hash=self.tape.recording_hash,
         )
-        self.store.commit(data, self.pending)
+        if self.config.replay:
+            data["replay_outcome"] = self.tape.outcome
+        if self.config.scheduled:
+            data["schedule_start"] = self.schedule_start
+        if self.config.live:
+            shock = self.shocks["MEXC"]
+            data.update(
+                live_rules=self.live_rules,
+                min_live_seq=self.min_live_seq,
+                books={},
+                last_trade={},
+                last_ref=D(0),
+                reason="",
+                shocks={"MEXC": Shock(until=shock.until, reason="Cooldown" if shock.until else "")},
+                orders={k: replace(o, ahead=D(0)) for k, o in orders.items()},
+                count=0,
+                digest="",
+            )
+        identifiers = (
+            (self.session, venue, kind, identifier)
+            for venue, ledger in self.ledgers.items()
+            for kind, keys in (("order", ledger.order_ids), ("fill", ledger.fills))
+            for identifier in keys
+        )
+        self.store.commit(data, self.pending, identifiers=identifiers)
         self.pending.clear()
+        for venue, ledger in self.ledgers.items():
+            ledger.archived = partial(self.store.seen, self.session, venue)
+            ledger.order_ids.clear()
+            ledger.fills.clear()
+        del self.broker.executions[:-HISTORY_LIMIT]
+        if len(self.broker.orders) > HISTORY_LIMIT:
+            closed = [k for k in self.broker.orders if k not in orders]
+            for key in closed[:-HISTORY_LIMIT]:
+                del self.broker.orders[key]
 
     @classmethod
     def recover(cls, store, state):
@@ -233,10 +373,48 @@ class Engine:
         ):
             setattr(self, key, state[key])
         self.config = Config(**{**state["config"], "widths": tuple(state["config"]["widths"])})
-        self.broker = Broker(Latency(**state["latency"]), self.log)
+        self.config.validate_source()
+        self.schedule_start = state["schedule_start"] if self.config.scheduled else self.now
+        if type(self.schedule_start) is not int or self.schedule_start > self.now:
+            raise ValueError("Invalid start time in the schedule checkpoint.")
+        self.hold_residual = state.get("hold_residual", False)
+        self.deferred_warmup = False
+        self.demo = not self.config.live and not self.config.replay
+        self.live_rules = Rules(**state["live_rules"]) if self.config.live else None
+        self.broker = Broker(Latency(**state["latency"]), self.log, live=self.config.live)
         self.broker.restore(state)
-        if self.control == "Stopped" and not self.broker.active and self.config.replay:
+        if state.get("legacy_orders"):
+            for order in self.broker.orders.values():
+                if not order.active:
+                    self.pending.append((order.created, "closed", replace(order, ahead=D(0))))
+        self.account = Account.restore(state["account"])
+        self.min_live_seq = state.get("min_live_seq", 0)
+        # Older live checkpoints discarded taker deductions. A prior exit
+        # or ordinary limit fill may have used the first book we see.
+        if (
+            self.config.live
+            and "min_live_seq" not in state
+            and not self.broker.consumed
+            and (self.ledgers["MEXC"].exit_used or (self.config.ordinary and self.broker.executions))
+        ):
+            self.min_live_seq = None
+        locked = {k for l in self.ledgers.values() for k in l.reserves}
+        if locked != {o.id for o in self.broker.orders.values() if o.active}:
+            raise ValueError("Checkpoint reservation mismatch. Restore the profile backup.")
+        if (
+            self.config.replay
+            and self.control == "Paused"
+            and not locked
+            and store.replay_outcome(state) == "End of recording"
+        ):
+            # Older releases paused at EOF. Only a matching clean end in
+            # this session's journal can establish completion without input.
+            self.control = "Stopped"
+        if self.config.live:
             self.tape = Tape(self.config, events=())
+        elif self.config.replay and self.status == "Stopped":
+            outcome = state.get("replay_outcome") or store.replay_outcome(state)
+            self.tape = Tape.stopped(self.config, state, outcome)
         else:
             self.tape = Tape(self.config)
             if self.config.replay:
@@ -255,7 +433,7 @@ class Engine:
                     self.tape.close()
                     raise ValueError("Recording truncated. Restore the original local recording.")
                 self.tape.pop()
-            if self.tape.digest.hexdigest() != state["digest"]:
+            if self.tape.prefix_digest != state["digest"]:
                 self.tape.close()
                 raise ValueError("Recording changed. Restore the original local recording.")
             if self.tape.next and self.tape.next.at <= self.now:
@@ -266,15 +444,22 @@ class Engine:
             for v, b in state["books"].items()
         }
         self.shocks = {v: Shock.from_dict(d) for v, d in state["shocks"].items()}
-        self.account = Account.restore(state["account"])
-        locked = {k for l in self.ledgers.values() for k in l.reserves}
-        if locked != {o.id for o in self.broker.orders.values() if o.active}:
-            raise ValueError("Checkpoint reservation mismatch. Restore the profile backup.")
+        self._stop_completed_replay()
         if self.control != "Stopped":
             self.control = "Paused"
-            self.warm_until = max(self.now + 5000, self.warm_until)
-        self.broker.cancel(self.now)
-        self.log("recovery", "Reconciling local orders. Resume manually after warm-up.")
+            if self.hedge_waiting and (self.demo or state.get("recording_hash")):
+                self.deferred_warmup = True
+            else:
+                self.warm_until = max(self.now + 5000, self.warm_until)
+        if self.config.live:
+            venues.use_mexc_rules(self.live_rules)
+            self._disconnect()
+        else:
+            self.broker.cancel(self.now)
+        if self.config.replay and self.status == "Stopped":
+            self.log("recovery", "Stopped replay restored.")
+        else:
+            self.log("recovery", "Reconciling local orders. Resume manually after warm-up.")
         self._evaluate(False)
         store.confirm_recovery()
         self.save()
@@ -283,46 +468,70 @@ class Engine:
     def start(self):
         if self.control != "Ready":
             raise ValueError("Start requires a fresh preview.")
+        self._require_live_ready()
+        self.schedule_start = self.now
         self.control = "Running"
         self.log("start", self.config.template)
         self._evaluate(False)
         self.save()
 
+    def _require_live_ready(self):
+        if self.config.live:
+            check_book(self.books["MEXC"], self.now)
+            if self.reason or self.now < self.warm_until or venues.live_mexc_rules() != self.live_rules:
+                raise ValueError("Wait for current MEXC rules, fresh depth and a complete warm-up.")
+
     def command(self, action, config=None):
         if action in ("pause", "stop", "emergency"):
             if self.control != "Stopped":
                 self.control = "Paused" if action == "pause" else "Stopped"
-            self.broker.cancel(self.now)
+            if self.config.live and self.control == "Stopped":
+                self._disconnect()
+            else:
+                self.broker.cancel(self.now)
         elif action == "resume":
             if self.control not in ("Paused", "Running") or self.broker.active or self.account.latch:
                 raise ValueError("Resolve orders and review any latched loss before resuming.")
-            if self.residual or not self.tape.next:
+            self._require_live_ready()
+            if self.residual or (not self.config.live and not self.tape.next):
                 raise ValueError("Route frozen or recording ended. Stop before a new simulation.")
             self.control = "Running"
-            self.reprice = 0
+            if not self.config.scheduled:
+                self.reprice = 0
         elif action == "review":
             if self.broker.active or self.control == "Running":
                 raise ValueError("Pause and reconcile first.")
             if (
                 self.control == "Stopped"
-                and self.config.replay
-                and self.tape.next is None
+                and (self.config.scheduled or self.config.replay or self.config.live)
                 and self.account.latch
                 and (self.account.missing or self.account.stale)
             ):
                 # No later mark can arrive. Archive the operator's acknowledgement
                 # without rebasing losses or unlocking this stopped portfolio.
+                source = (
+                    "live paper" if self.config.live else "replay" if self.config.replay else "schedule"
+                )
                 self.log(
                     "loss acknowledgement",
-                    f"{self.account.latch} Acknowledged at unpriced replay end. New simulation only.",
+                    f"{self.account.latch} Acknowledged at unpriced {source} end. New simulation only.",
                 )
                 self.account.latch = ""
             else:
                 self.account.review()
                 for ledger in self.ledgers.values():
                     ledger.buy_hold = False
+        elif action == "hold":
+            if not self.hedge_waiting:
+                raise ValueError("No pending hedge decision.")
+            self.hold_residual = True
         elif action == "exit":
-            self._exit(config)
+            try:
+                self._exit(config)
+            except ValueError as exc:
+                self.log("rejected", str(exc))
+                self.save()
+                raise ValueError(f"Loss exit rejected. {exc}") from exc
         else:
             raise ValueError("Unsupported command.")
         self.log(action, self.control)
@@ -330,6 +539,14 @@ class Engine:
         self.save()
 
     def interrupt(self, reason):
+        if self.config.live:
+            self.live_tick(self.now, reason)
+            return
+        if self.hedge_waiting:
+            self.deferred_warmup = True
+            self.log("interlock", reason)
+            self.save()
+            return
         if self.control == "Running":
             self.control = "Paused"
         self.warm_until = self.now + 5000
@@ -339,28 +556,45 @@ class Engine:
         self.save()
 
     def _exit(self, request):
-        if (
-            self.control != "Paused"
-            or self.broker.active
-            or self.account.latch
-            or self.reason
-            or not self.tape.next
-        ):
-            raise ValueError("Pause, reconcile and resolve all safety holds first.")
+        if self.config.scheduled:
+            raise ValueError("Scheduled strategies cannot use the loss exit lab.")
+        if self.control != "Paused" or self.broker.active:
+            raise ValueError("Pause and wait for all paper orders to settle first.")
+        if self.account.latch or self.reason:
+            raise ValueError(self.account.latch or self.reason)
+        if not self.config.live and not self.tape.next:
+            raise ValueError("The recording has ended.")
+        self._require_live_ready()
+        if request is None:
+            raise ValueError("Confirm the exit quantity, minimum price and maximum loss first.")
         c = replace(self.config, **{k: v for k, v in vars(request).items() if k.startswith("exit_")})
         if (
-            not c.exit_confirmed
+            c.exit_confirmed is not True
             or c.template == "Observe"
-            or not all(n.is_finite() and n > 0 for n in (c.exit_price, c.exit_loss, c.exit_qty))
+            or not all(positive(n) for n in (c.exit_price, c.exit_loss, c.exit_qty))
         ):
             raise ValueError("A separate simulation requires positive bounds and confirmation.")
         v = c.venue
         if c.cross:
-            if self.residual <= 0 or self.now + self.broker.latency.submit > self.unmatched_at + 5000:
-                raise ValueError("Only a long residual can be hedged within 5 seconds.")
+            if self.residual <= 0:
+                raise ValueError("Only a positive unmatched FIRO balance can be hedged.")
+            if self.hold_residual:
+                raise ValueError("You chose to hold the unmatched balance.")
+            if self.hedge_remaining_ms < 0:
+                raise ValueError("The hedge must arrive within 5 seconds of the mismatch.")
             v = self.broker.orders[self.pair[0]].q.venue
         rules = venues.RULES[v]
-        qty = min(c.exit_qty - self.ledgers[v].exit_used, self.residual if c.cross else c.exit_qty)
+        qty, allowance = exit_room(c, self.ledgers.values())
+        if qty < rules.step:
+            raise ValueError(f"Less than {rules.step} FIRO remains under the session exit cap.")
+        if allowance < 0:
+            raise ValueError("The loss cap is below the session's already committed exit losses.")
+        if c.cross:
+            if self.residual < rules.step:
+                raise ValueError(
+                    f"Unmatched {self.residual} FIRO is below the {v} step of {rules.step}."
+                )
+            qty = min(qty, self.residual)
         q = Quote(
             v,
             "sell",
@@ -377,6 +611,7 @@ class Engine:
             self.books,
             self.now,
             hedge_order_id=self.pair[0] if c.cross else None,
+            raise_on_rejection=True,
         )
         if c.cross and orders:
             self.pair.append(orders[0].id)
@@ -387,16 +622,17 @@ class Engine:
             if self.tape.record_error:
                 self.log("recording error", self.tape.record_error)
                 self.tape.record_error = ""
-            self.log(
-                "input",
-                event
-                if not self.config.replay
-                else {
-                    "venue": event.venue,
-                    "index": self.tape.count,
-                    "digest": self.tape.digest.hexdigest(),
-                },
-            )
+            if not self.demo:
+                self.log(
+                    "input",
+                    event
+                    if not self.config.replay
+                    else {
+                        "venue": event.venue,
+                        "index": self.tape.count,
+                        "digest": self.tape.prefix_digest,
+                    },
+                )
             if isinstance(event, Book):
                 self.books[event.venue] = event
             else:
@@ -420,9 +656,16 @@ class Engine:
         if not amount:
             self.pair = []
             self.unmatched_at = 0
+            self.hold_residual = False
 
     def _safety(self, material, remaining):
         self._reconcile_pair()
+        # A verified offline decision is frozen in simulation time. Spend the
+        # restart cooldown only after the decision and any pending hedge settle.
+        if self.deferred_warmup and not self.broker.active and not self.hedge_waiting:
+            if self.control != "Stopped":
+                self.warm_until = max(self.now + 5000, self.warm_until)
+            self.deferred_warmup = False
         marked = self.account.mark(self.books, self.config, self.now, remaining)
         failure = ""
         trusted = None
@@ -461,6 +704,33 @@ class Engine:
             return "Warming up after an interruption", None
         return "", trusted
 
+    def _schedule(self, ledger, remaining, typical):
+        c = self.config
+        if self.control == "Stopped":
+            return (), ("Schedule stopped.",)
+        if self.now + self.broker.latency.cancel >= self.schedule_end:
+            self.broker.cancel(self.now)
+            return (), ("Finishing the schedule.",)
+        if self.broker.active:
+            if self.now + self.broker.latency.cancel >= self.reprice:
+                self.broker.cancel(self.now)
+            return (), ("Waiting for the scheduled order to settle.",)
+        if self.now < self.reprice:
+            return (), ("Waiting for the next scheduled minute.",)
+        # Each minute unlocks another share. Only fills count against it.
+        minute = 1 + (self.now - self.schedule_start) // 60_000
+        released = c.schedule_amount * minute / c.duration_min
+        return scheduled_plan(
+            c,
+            ledger,
+            self.books,
+            self.now,
+            self.caution,
+            typical,
+            min(c.schedule_amount, released) - self.schedule_done,
+            remaining=remaining,
+        )
+
     def _evaluate(self, material):
         previous = self.reason
         caution = self.caution
@@ -470,6 +740,23 @@ class Engine:
         self.reason, trusted = self._safety(material, remaining)
         if previous != self.reason:
             self.log("safety", self.reason or "Healthy again")
+        if (
+            self.config.scheduled
+            and self.control != "Stopped"
+            and (self.now >= self.schedule_end or self.schedule_done >= self.config.schedule_amount)
+        ):
+            self.broker.cancel(self.now)
+            self.candidates = self.routes = ()
+            if self.config.live and self.broker.active:
+                self.skipped = ("Waiting for final trade reports.",)
+                return
+            self.control = "Stopped"
+            if self.config.live:
+                self._disconnect()
+                self.account.mark(self.books, self.config, self.now)
+            self.skipped = ("Schedule finished.",)
+            self.log("schedule finished", {"executed": self.schedule_done})
+            return
         if self.reason:
             self.broker.cancel(self.now)
             self.candidates = ()
@@ -490,7 +777,7 @@ class Engine:
                 if order.q.venue == venue and order.q.side in breaches and not order.cancel_at:
                     self.log("risk", breaches[order.q.side])
                     self.broker.cancel(self.now, [order])
-        if c.cross or self.config.template == "Observe":
+        if not c.live and (c.cross or self.config.template == "Observe"):
             self.routes = scan(c, self.ledgers, self.books, self.now, remaining=remaining)
         if c.cross:
             if self.caution:
@@ -501,6 +788,8 @@ class Engine:
             best = max((r for r in self.routes if not r.reason), key=lambda r: r.surplus, default=None)
             self.candidates = (best.buy, best.sell) if best else ()
             self.skipped = tuple(r.reason for r in self.routes if r.reason)
+        elif c.scheduled:
+            self.candidates, self.skipped = self._schedule(ledger, remaining, typical)
         else:
             # Price a replacement against balances after bot cancels. Manual locks remain.
             shadow = replace(
@@ -532,9 +821,18 @@ class Engine:
             if single:
                 budget /= 2
             i = 0 if o.q.side == "buy" else 1
-            limit = min(depth(remaining[o.q.venue])[i], typical[i]) / 10
-            if o.q.qty - o.done > limit or (o.q.qty - o.done) * o.q.price > budget:
+            share = c.participation if c.scheduled else D(".10")
+            limit = min(depth(remaining[o.q.venue])[i], typical[i]) * share
+            value = (o.q.qty - o.done) * o.q.price
+            if c.scheduled and o.q.side == "buy":
+                value *= 1 + c.fee
+            if o.q.qty - o.done > limit or value > budget:
                 self.broker.cancel(self.now, [o])
+        if c.scheduled:
+            if self.candidates:
+                self.broker.submit(self.candidates, c, self.ledgers, self.books, self.now, typical)
+                self.reprice = self.now + 60_000
+            return
         if self.caution and not caution:
             self.broker.cancel(self.now)
             self.reprice = 0
@@ -557,31 +855,181 @@ class Engine:
         self.last_ref = mid
         self.reprice = self.now + 15000
 
-    def advance(self, until):
+    def _valid_live(self, now, event):
+        if (
+            not isinstance(event, (Book, LiveTrade))
+            or event.venue != "MEXC"
+            or type(event.at) is not int
+            or event.at < 0
+            or event.at != now
+        ):
+            return False
+        try:
+            if isinstance(event, Book):
+                check_book(event, now)
+                if type(event.seq) is not int or event.seq < 0:
+                    return False
+                # Even after a reconnect, refuse to rewind past demand or
+                # supply already consumed by a simulated taker.
+                used = self.broker.consumed.get("MEXC")
+                if self.min_live_seq is None:
+                    self.min_live_seq = event.seq + 1
+                if event.seq < self.min_live_seq or (used and event.seq < used["seq"]):
+                    return False
+                previous = self.books.get("MEXC")
+                if (
+                    previous
+                    and previous.healthy
+                    and (
+                        event.seq < previous.seq
+                        or event.seq == previous.seq
+                        and event != replace(previous, at=now, expires_at=event.expires_at)
+                    )
+                ):
+                    return False
+                levels = event.bids + event.asks
+            else:
+                if (
+                    event.side not in ("buy", "sell")
+                    or type(event.executed_at) is not int
+                    or not 0 <= event.executed_at <= event.at
+                    or type(event.uncertainty_ms) is not int
+                    or not 0 <= event.uncertainty_ms <= event.at - event.executed_at
+                    or now - event.executed_at > MAX_FEED_AGE
+                    # Never rewrite a fill or queue position already reported
+                    # to the operator. Interrupt on a cross-frame time reversal.
+                    or event.executed_at < self.last_trade.get("MEXC", 0)
+                    or not positive(event.price)
+                    or not positive(event.qty)
+                ):
+                    return False
+                levels = ((event.price, event.qty),)
+            return all(not (p % self.live_rules.tick or q % self.live_rules.step) for p, q in levels)
+        except (ValueError, TypeError, ArithmeticError):
+            return False
+
+    def _disconnect(self):
+        if self.control != "Stopped":
+            self.control = "Paused"
+        # Only simulated orders exist. Invalidate them before accepting a new
+        # snapshot, even if a pending arrival or cancel was due in the gap.
+        self.broker.cancel(self.now)
+        for order in self.broker.active:
+            self.broker._finish(order, self.ledgers["MEXC"], "canceled")
+        self.books["MEXC"] = Book("MEXC", (), (), self.now, healthy=False, reason="Disconnected")
+        self.shocks["MEXC"].healthy_since = None
+        self.last_trade.clear()
+        self.last_ref = D(0)
+        if not self.config.scheduled:
+            self.reprice = 0
+
+    def live_tick(self, now: int, event: Book | LiveTrade | str | None = None):
+        """Accept one public increment or age the book using the worker's UTC clock."""
+        if not self.config.live:
+            raise ValueError("Live ticks require a live paper session.")
+        if type(now) is not int or now < self.now:
+            self.live_tick(self.now, "clock")
+            raise ValueError("Live UTC time must be monotonic integer milliseconds.")
+        if self.control == "Stopped":
+            return
+        if venues.live_mexc_rules() != self.live_rules or (
+            event is not None and not self._valid_live(now, event)
+        ):
+            self.now = now
+            self._disconnect()
+            self._evaluate(False)
+            self.log("interlock", "Live feed interrupted")
+            self.save()
+            return
+        self._advance(now, event)
+
+    def advance(self, until, *, wait_for_hedge=False):
+        if self.config.live:
+            return self.live_tick(until)
+        self._advance(until, wait_for_hedge=wait_for_hedge)
+
+    def _stop_completed_replay(self):
+        if (
+            self.config.replay
+            and self.tape.next is None
+            and not self.tape.error
+            and not any(o.active for o in self.broker.orders.values())
+            and not any(ledger.reserves for ledger in self.ledgers.values())
+        ):
+            self.control = "Stopped"
+
+    def _advance(self, until, event=None, *, wait_for_hedge=False):
         """Visit every input and broker deadline in chronological order."""
         if until < self.now:
             raise ValueError("Event time moved backwards.")
-        while self.now < until:
+        while self.now < until or event is not None:
+            if self.config.scheduled and self.control == "Stopped" and not self.broker.active:
+                return
+            # Inspect the book at a reconciled mismatch without looking
+            # ahead or spending the operator's simulated hedge deadline.
+            if wait_for_hedge and self.hedge_waiting:
+                return
             if self.config.replay and not self.tape.next and not self.broker.active:
                 # Preserve the last executable mark for review. Outstanding cancels
                 # still run to completion before the replay clock can stop.
                 return
+            if self.config.live and not self.books["MEXC"].healthy:
+                # A closed session has no broker work and no usable depth.
+                # Do not replay warm-up timers across an hours-long gap.
+                self.now = until
+                if self.config.scheduled and self.now >= self.schedule_end:
+                    self._evaluate(False)
+                    self.save()
+                    return
+                if not isinstance(event, Book):
+                    return
+                self.warm_until = self.now + 5000
             deadlines = [t for t in self.broker.deadlines(self.now) if t > self.now]
             deadlines.extend(t for t in (self.reprice, self.warm_until) if t > self.now)
+            if self.config.scheduled:
+                cancel = self.broker.latency.cancel
+                deadlines.extend(
+                    t
+                    for t in (self.reprice - cancel, self.schedule_end - cancel, self.schedule_end)
+                    if t > self.now
+                )
             if self.tape.next:
                 deadlines.append(self.tape.next.at)
             # Evaluate staleness even during silence.
-            deadlines.extend(b.at + 2001 for b in self.books.values() if b.at + 2001 > self.now)
+            deadlines.extend(
+                b.valid_until + 1 for b in self.books.values() if b.valid_until >= self.now
+            )
             self.now = min(until, *deadlines) if deadlines else until
-            if self.now not in deadlines:
+            if self.now not in deadlines and event is None:
                 break
             material = bool(self.tape.next and self.tape.next.at == self.now)
             if material:
                 self._consume()
+            if self.config.live:
+                book = self.books["MEXC"]
+                if book.healthy and self.now > book.valid_until:
+                    self._disconnect()
+                    self.warm_until = self.now + 5000
+                if event is not None and self.now == until:
+                    if isinstance(event, Book):
+                        self.books["MEXC"] = event
+                        material = True
+                    elif self.books["MEXC"].healthy:
+                        self.last_trade["MEXC"] = event.executed_at
+                        fills = len(self.broker.executions)
+                        self.broker.trade(event, self.ledgers)
+                        # A print without a fill changes only volatile queue
+                        # position. Do not write a checkpoint per market print.
+                        if self.now not in deadlines and len(self.broker.executions) == fills:
+                            return
+                    event = None
             self.broker.settle(self.now, self.books, self.ledgers, self.config.local())
-            if not self.tape.next and self.control == "Running":
-                self.control = "Paused"
-                self.broker.cancel(self.now)
-                self.log("end", self.tape.error or "End of recording")
+            if not self.config.live and self.tape.next is None:
+                if self.control == "Running" or (self.config.replay and material):
+                    if self.control == "Running":
+                        self.control = "Paused"
+                    self.broker.cancel(self.now)
+                    self.log("end", self.tape.error or "End of recording")
+                self._stop_completed_replay()
             self._evaluate(material)
             self.save()

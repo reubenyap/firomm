@@ -1,0 +1,48 @@
+"""Profile validation happens before the worker or desk starts."""
+
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from firomm.__main__ import main
+
+
+class StartupTests(unittest.TestCase):
+    def assert_rejected(self, *args):
+        with (
+            patch("sys.argv", ["firomm", *args]),
+            patch("firomm.__main__.enforce"),
+            patch("firomm.ui.Window") as desk,
+            patch("PySide6.QtWidgets.QApplication"),
+            patch("PySide6.QtWidgets.QMessageBox.critical") as error,
+            patch("firomm.worker.Worker") as worker,
+        ):
+            self.assertEqual(main(), 2)
+        worker.assert_not_called()
+        desk.assert_not_called()
+        error.assert_called_once()
+        message = error.call_args.args[2]
+        self.assertIn("--profile", message)
+        self.assertIn("junctions", message)
+        return message
+
+    def test_linked_profile_is_refused_before_creating_files(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        target, linked = root / "target", root / "linked"
+        target.mkdir()
+        if os.name == "nt":
+            from _winapi import CreateJunction
+
+            CreateJunction(str(target), str(linked))
+        else:
+            linked.symlink_to(target, target_is_directory=True)
+        self.assert_rejected("--profile", str(linked / "nested"))
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_unavailable_profile_has_safe_error_and_no_fallback(self):
+        with patch("firomm.venues.local_path", side_effect=PermissionError("private path")):
+            self.assertNotIn("private path", self.assert_rejected("--profile", "private path"))
+        with patch("PySide6.QtCore.QStandardPaths.writableLocation", return_value=""):
+            self.assert_rejected()

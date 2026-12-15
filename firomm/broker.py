@@ -3,8 +3,8 @@
 from dataclasses import dataclass, replace
 from decimal import Decimal as D
 
-from .model import Book, Quote
-from .risk import check_book, down
+from .model import MAX_FEED_AGE, Book, LiveTrade, Quote
+from .risk import check_book, down, exit_room
 from .venues import RULES
 
 TERMINAL = {"filled", "canceled", "rejected"}
@@ -48,9 +48,10 @@ class Order:
 
 
 class Broker:
-    def __init__(self, latency, log):
+    def __init__(self, latency, log, *, live=False):
         self.latency = latency
         self.log = log
+        self.live = live
         self.orders = {}
         self.serial = 0
         self.executions = []
@@ -59,17 +60,21 @@ class Broker:
     def restore(self, data):
         self.serial = data["serial"]
         self.orders = {k: Order(**{**o, "q": Quote(**o["q"])}) for k, o in data["orders"].items()}
-        self.executions = data["executions"]
+        self.executions = data.get("executions", [])
         self.consumed = data["consumed"]
 
     @property
     def active(self):
         return [o for o in self.orders.values() if o.active and not o.manual]
 
+    def _same_book(self, used, book):
+        # Live REST confirmations of the same version change receipt time only.
+        return used and (self.live or used["at"] == book.at) and used["seq"] == book.seq
+
     def remaining(self, book: Book) -> Book:
         """Executable liquidity after our taker fills, until the next snapshot."""
         used = self.consumed.get(book.venue)
-        if not used or used["at"] != book.at or used["seq"] != book.seq:
+        if not self._same_book(used, book):
             return book
 
         def subtract(levels, fills):
@@ -85,7 +90,18 @@ class Broker:
             book, bids=subtract(book.bids, used["sell"]), asks=subtract(book.asks, used["buy"])
         )
 
-    def submit(self, quotes, config, ledgers, books, now, typical=None, *, hedge_order_id=None):
+    def submit(
+        self,
+        quotes,
+        config,
+        ledgers,
+        books,
+        now,
+        typical=None,
+        *,
+        hedge_order_id=None,
+        raise_on_rejection=False,
+    ):
         """Lock an entire pair or neither. No simulator action until the next committed tick."""
         pending = []
         try:
@@ -94,10 +110,16 @@ class Broker:
                     raise ValueError(f"No supported book and ledger for {q.venue}")
                 self.serial += 1
                 order_id = f"P{self.serial:08}"
+                limits = config
+                if q.strategy in ("exit", "hedge"):
+                    # The selected venue deducts its own fills and locks inside reserve().
+                    others = (ledger for v, ledger in ledgers.items() if v != q.venue)
+                    quantity, loss = exit_room(config, others)
+                    limits = replace(config, exit_qty=quantity, exit_loss=loss)
                 ledgers[q.venue].reserve(
                     order_id,
                     q,
-                    config,
+                    limits,
                     self.remaining(books[q.venue]),
                     now,
                     typical=typical,
@@ -108,6 +130,8 @@ class Broker:
         except ValueError as exc:
             for o in pending:
                 ledgers[o.q.venue].release(o.id)
+            if raise_on_rejection:
+                raise
             self.log("rejected", str(exc))
             return []
         for o in pending:
@@ -130,6 +154,8 @@ class Broker:
         if o.id in ledger.reserves:
             ledger.release(o.id)
         self.log(state, o.id)
+        # Keep the recent history in the same completion order as the journal.
+        self.orders[o.id] = self.orders.pop(o.id)
 
     def _fill(self, o, ledger, qty, price, now):
         fill_id = f"{o.id}.{o.fills + 1}"
@@ -161,10 +187,16 @@ class Broker:
         # consume the queue. No advance on depth deletion or a touch.
         buy = trade.side == "sell"
         volume = trade.qty
+        execution = trade.executed_at if isinstance(trade, LiveTrade) else trade.at
+        latest = execution + trade.uncertainty_ms if isinstance(trade, LiveTrade) else execution
         orders = [
             o
             for o in self.orders.values()
-            if o.live and o.q.venue == trade.venue and (o.q.side == "buy") == buy
+            if o.live
+            and o.q.venue == trade.venue
+            and (o.q.side == "buy") == buy
+            and (not isinstance(trade, LiveTrade) or o.arrival < execution <= trade.at)
+            and (not o.cancel_at or latest < o.cancel_at)
         ]
         for o in sorted(orders, key=lambda o: (-o.q.price if buy else o.q.price, o.id)):
             if trade.price > o.q.price if buy else trade.price < o.q.price:
@@ -174,7 +206,7 @@ class Broker:
             o.ahead -= used
             take = min(o.q.qty - o.done, down(volume, RULES[trade.venue].step))
             if take:
-                self._fill(o, ledgers[trade.venue], take, o.q.price, trade.at)
+                self._fill(o, ledgers[trade.venue], take, o.q.price, execution)
                 volume -= take
 
     def _arrive(self, o, ledger, book, now, config):
@@ -191,13 +223,6 @@ class Broker:
             if violation:
                 self.log("reason", violation)
                 return self._finish(o, ledger, "rejected")
-        # One immutable external snapshot can serve several arrivals. Share
-        # its remaining liquidity across orders, delays and recovery.
-        depth = self.consumed.get(book.venue)
-        if not depth or depth["at"] != book.at or depth["seq"] != book.seq:
-            depth = {"at": book.at, "seq": book.seq, "buy": {}, "sell": {}}
-            self.consumed[book.venue] = depth
-        taken = depth[q.side]
         levels = [
             (p, size)
             for p, size in (book.asks if buy else book.bids)
@@ -221,7 +246,16 @@ class Broker:
             o.state = "unknown"
             o.resolve_at = now + TIMEOUT * 2
             self.log("unknown", o.id)
+        # Keep only the sequence and our taker fills for live recovery. An
+        # unfilled arrival must not replace the last consumed version.
+        depth = self.consumed.get(book.venue)
         for p, size in levels:
+            if not self._same_book(depth, book):
+                depth = {"seq": book.seq, "buy": {}, "sell": {}}
+                if not self.live:
+                    depth["at"] = book.at
+                self.consumed[book.venue] = depth
+            taken = depth[q.side]
             take = min(q.qty - o.done, size)
             self._fill(o, ledger, take, p, now)
             key = str(p.normalize())
@@ -233,6 +267,12 @@ class Broker:
         o.live = True
         o.ahead = sum((s for p, s in (book.bids if buy else book.asks) if p == q.price), D(0))
 
+    def _cancel_settled_at(self, o):
+        # The order stops matching at cancel_at. Keep its queue and lock until
+        # the last admissible live report for a pre-cancel execution can arrive.
+        delay = MAX_FEED_AGE if self.live and o.live and o.arrival < o.cancel_at else 0
+        return max(o.cancel_at + delay, o.resolve_at)
+
     def deadlines(self, now):
         for o in self.orders.values():
             if not o.active or o.manual:
@@ -242,7 +282,7 @@ class Broker:
                 if o.state == "pending":
                     yield o.created + TIMEOUT
             if o.cancel_at:
-                yield max(o.cancel_at, o.resolve_at)
+                yield self._cancel_settled_at(o)
                 if o.state != "unknown":
                     yield o.cancel_at - self.latency.cancel + TIMEOUT
             if o.resolve_at:
@@ -255,7 +295,7 @@ class Broker:
             ledger = ledgers[o.q.venue]
             if (
                 o.cancel_at
-                and now >= max(o.cancel_at, o.resolve_at)
+                and now >= self._cancel_settled_at(o)
                 and (o.live or o.cancel_at < o.arrival)
             ):
                 self._finish(o, ledger, "canceled")
@@ -268,11 +308,11 @@ class Broker:
                 o.resolve_at = 0
                 o.state = "cancel pending" if o.cancel_at else "acknowledged"
                 self.log("reconciled", o.id)
-            if o.cancel_at and now >= max(o.cancel_at, o.resolve_at):
+            if o.cancel_at and now >= self._cancel_settled_at(o):
                 self._finish(o, ledger, "canceled")
             elif o.state != "unknown" and (
                 (not o.live and now - o.created >= TIMEOUT)
-                or (o.cancel_at and now - o.cancel_at + self.latency.cancel >= TIMEOUT)
+                or (now < o.cancel_at and now - o.cancel_at + self.latency.cancel >= TIMEOUT)
             ):
                 o.state = "unknown"
                 self.log("unknown", o.id)
