@@ -256,9 +256,10 @@ class TradeDialog(QDialog):
                 or (name in ("clip", "participation") and not mode.startswith("Limit"))
             )
             form.setRowVisible(field, visible)
-        form.labelForField(self.fields["total"]).setText(
-            "Total FIRO per side" if paired else "Total FIRO"
-        )
+        total = self.fields["total"]
+        title = "Total FIRO per side" if paired else _FIELDS["total"]
+        form.labelForField(total).setText(title)
+        total.setAccessibleName(title)
         hint = (
             "One limit order. A marketable price can fill immediately."
             if mode.startswith("Limit")

@@ -162,8 +162,12 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_strategy_controls_and_stale_preview_cannot_send(self):
         d = self.dialog("NonKYC")
-        for mode in ("Buyback", "Liquidation", "Two-sided range"):
+        for mode in ("Buyback", "Two-sided range", "Liquidation"):
             self.configure(d, mode)
+            total = d.fields["total"]
+            title = "Total FIRO per side" if mode == "Two-sided range" else "Total FIRO"
+            self.assertEqual(total.accessibleName(), title)
+            self.assertEqual(d.form.layout().labelForField(total).text(), title)
             self.assertTrue(d.fields["clip"].isVisible())
             self.assertEqual(d.fields["limit"].isVisible(), mode != "Two-sided range")
             self.assertEqual(d.fields["lower"].isVisible(), mode == "Two-sided range")
