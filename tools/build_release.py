@@ -6,7 +6,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,25 +77,15 @@ def profile_ready(database):
 
 def smoke_test(executable, profile):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    database = profile / "desk.sqlite"
-    process = subprocess.Popen([executable, "--profile", profile], cwd=profile.parent, env=env)
-    try:
-        deadline = time.monotonic() + 30
-        while not profile_ready(database):
-            if process.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError("The packaged application failed to initialize its profile.")
-            time.sleep(0.1)
-        time.sleep(2)
-        if process.poll() is not None:
-            raise RuntimeError("The packaged application exited during startup.")
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=10)
+    subprocess.run(
+        [executable, "--profile", profile, "--smoke-test"],
+        cwd=profile.parent,
+        env=env,
+        timeout=30,
+        check=True,
+    )
+    if not profile_ready(profile / "desk.sqlite"):
+        raise RuntimeError("The packaged application failed to initialize its profile.")
 
 
 def main():

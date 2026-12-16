@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from .execution import TradingError, history, pending, verify_closed
-from .key_dialog import _field
+from .key_dialog import KeyDialog, _field
+from .model import LIVE_VENUES
 from .reads import ReadError
 from .trading import CLIENTS, INTERVAL, MODES, Plan, Session, preview, resolve
 from .vault import Vault, VaultError, trading_slot
@@ -113,12 +114,23 @@ class TradeDialog(QDialog):
         self.invalidated = False
         self.control = None
         self.order = None
-        self.setWindowTitle(f"REAL TRADING   /   {venue}   /   FIRO/USDT")
         self.resize(680, min(745, self.screen().availableGeometry().height() - 60))
         layout = QVBoxLayout(self)
-        title = QLabel(f"Real funds   /   {venue}   /   FIRO/USDT spot")
+        header = QHBoxLayout()
+        title = QLabel("Real trading   /   FIRO/USDT spot")
         title.setObjectName("title")
-        layout.addWidget(title)
+        header.addWidget(title)
+        header.addStretch()
+        self.exchange = QComboBox()
+        self.exchange.setAccessibleName("Trading exchange")
+        self.exchange.addItems(LIVE_VENUES)
+        self.exchange.setCurrentText(venue)
+        header.addWidget(self.exchange)
+        self.keys = QPushButton("API keys")
+        self.keys.setAutoDefault(False)
+        self.keys.clicked.connect(self.manage_keys)
+        header.addWidget(self.keys)
+        layout.addLayout(header)
         warning = QLabel(
             "Orders use real money. Losses are possible. Paper safeguards and lots do not apply. "
             "Stop requests cancellation. Orders may remain live after an outage or crash."
@@ -149,17 +161,8 @@ class TradeDialog(QDialog):
         self.hint.setWordWrap(True)
         form.addRow(self.hint)
         inner.addWidget(self.form)
-        permission = (
-            "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE."
-            if venue == "MEXC"
-            else "NonKYC key permissions cannot be checked automatically. Verify them on NonKYC."
-        )
         self.permission = QCheckBox("I verified eligibility and key permissions.")
-        self.details = QLabel(
-            f"Unlock {trading_slot(venue)}. {permission} Disable transfers and withdrawals. "
-            "Confirm authorization for this account, location and strategy. "
-            "Use one profile and no other orders or bots."
-        )
+        self.details = QLabel()
         self.details.setWordWrap(True)
         inner.addWidget(self.details)
         inner.addWidget(self.permission)
@@ -199,14 +202,47 @@ class TradeDialog(QDialog):
         self.stop = button("Stop and cancel", self.halt)
         self.stop.setObjectName("danger")
         buttons.addStretch()
-        self.close_button = button("Close", self.reject)
+        self.close_button = button("Paper trading", self.reject)
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self.receive)
         self.timeout = QTimer(self, interval=60_000, singleShot=True)
         self.timeout.timeout.connect(self.phrase.clear)
         self.phrase.textEdited.connect(self.timeout.start)
+        self.exchange.currentTextChanged.connect(self.change_venue)
+        self.change_venue(venue)
+
+    def change_venue(self, venue):
+        if self.control or self.order or self.invalidated:
+            self.exchange.setCurrentText(self.venue)
+            return
+        self.venue = venue
+        self.setWindowTitle(f"REAL TRADING   /   {venue}   /   FIRO/USDT")
+        permission = (
+            "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE."
+            if venue == "MEXC"
+            else "NonKYC key permissions cannot be checked automatically. Verify them on NonKYC."
+        )
+        self.details.setText(
+            f"Unlock {trading_slot(venue)}. {permission} Disable transfers and withdrawals. "
+            "Confirm authorization for this account, location and strategy. "
+            "Use one profile and no other orders or bots."
+        )
+        for field in self.fields.values():
+            field.clear()
         self._select()
         self.reset()
+
+    def manage_keys(self):
+        if self.control or self.invalidated:
+            return
+        self.phrase.clear()
+        self.permission.setChecked(False)
+        self.confirm.clear()
+        dialog = KeyDialog(self, self.profile, trading_slot(self.venue), "REAL")
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _select(self):
         mode = self.mode.currentText()
@@ -242,6 +278,7 @@ class TradeDialog(QDialog):
         recovery = self.order is not None
         self.control = None
         self.timer.stop()
+        self.close_button.setEnabled(True)
         if self.invalidated:
             self.reject()
             return
@@ -251,6 +288,8 @@ class TradeDialog(QDialog):
         self.confirm.hide()
         self.start.hide()
         self.stop.hide()
+        self.exchange.setEnabled(False)
+        self.keys.setEnabled(False)
         try:
             self.order = pending(self.profile)
             log = history(self.profile)
@@ -260,6 +299,8 @@ class TradeDialog(QDialog):
             for b in (self.preview, self.query, self.cancel, self.external):
                 b.hide()
             return
+        self.exchange.setEnabled(not self.order and not recovery)
+        self.keys.setEnabled(True)
         self.log.setPlainText(log)
         self.log.setVisible(bool(log))
         self.form.setVisible(not self.order)
@@ -349,6 +390,9 @@ class TradeDialog(QDialog):
             self.status.setText(str(exc))
             return
         self.control = _Control()
+        self.close_button.setEnabled(False)
+        self.exchange.setEnabled(False)
+        self.keys.setEnabled(False)
         self.form.setEnabled(False)
         self.permission.setEnabled(False)
         self.phrase.setEnabled(False)
@@ -412,6 +456,9 @@ class TradeDialog(QDialog):
         self.reject()
 
     def halt(self):
+        self.phrase.clear()
+        self.confirm.clear()
+        self.permission.setChecked(False)
         if self.control:
             self.control.abort.set()
             self.start.hide()
@@ -426,9 +473,14 @@ class TradeDialog(QDialog):
         super().reject()
 
     def hideEvent(self, event):
+        if self.window().isMinimized():
+            # Keep an armed session and its order history visible on restore.
+            # The heartbeat and deadline still apply while minimized.
+            if not self.control or not self.control.confirm.is_set():
+                self.halt()
+            super().hideEvent(event)
+            return
         self.halt()
-        self.phrase.clear()
-        self.confirm.clear()
         self.log.clear()
         self.status.clear()
         super().hideEvent(event)

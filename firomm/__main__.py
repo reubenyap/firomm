@@ -7,7 +7,7 @@ from firomm.offline import enforce
 
 def main():
     enforce()
-    from PySide6.QtCore import QStandardPaths
+    from PySide6.QtCore import QStandardPaths, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from firomm.ui import Window
@@ -15,21 +15,28 @@ def main():
     from firomm.worker import Worker
 
     parser = argparse.ArgumentParser(
-        description="FIRO paper desk with opt-in MEXC and NonKYC spot trading"
+        description="FIRO/USDT spot trading on MEXC and NonKYC with optional paper trading"
     )
     parser.add_argument("--profile", help="Local profile directory")
+    parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("FIRO Paper Desk")
     try:
         path = args.profile
+        if args.smoke_test and not path:
+            return 2
         if path is None:
             path = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
         # Path("") would select the current directory.
         if not path.strip():
             raise ValueError("No local application directory")
         profile = local_path(Path(path) / "desk.sqlite").parent
+        if args.smoke_test and profile.exists():
+            return 2
     except (ValueError, OSError):
+        if args.smoke_test:
+            return 2
         QMessageBox.critical(
             None,
             "FIRO Paper Desk   /   Profile unavailable",
@@ -42,7 +49,32 @@ def main():
     worker.start()
     window.show()
     try:
-        return app.exec()
+        if args.smoke_test:
+            # Verify that the packaged app opens real trading without arming it.
+            ready = False
+
+            def check_setup():
+                nonlocal ready
+                if window.view is None:
+                    return
+                ticket = window.real_dialog
+                ready = (
+                    window.view.status == "Ready"
+                    and ticket is not None
+                    and ticket.venue == "MEXC"
+                    and ticket.preview.isVisible()
+                    and ticket.preview.isEnabled()
+                    and not ticket.start.isVisible()
+                    and ticket.control is None
+                )
+                app.exit(0 if ready else 1)
+
+            timer = QTimer(window)
+            timer.timeout.connect(check_setup)
+            timer.start(100)
+            QTimer.singleShot(20000, lambda: app.exit(1))
+        result = app.exec()
+        return 1 if args.smoke_test and not ready else result
     finally:
         worker.close()
 

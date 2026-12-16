@@ -697,12 +697,20 @@ class Window(QMainWindow):
         self.real_dialog = None
         self.unresolved = None
         self.journal_ok = False
-        self.setWindowTitle("FIRO / USDT   ·   Paper desk")
+        self.setWindowTitle("FIRO / USDT")
         self.setStyleSheet(STYLE)
         screen = self.screen().availableGeometry()
         self.resize(min(screen.width() - 20, 1220), min(screen.height() - 48, 790))
-        central = QWidget()
-        self.setCentralWidget(central)
+        self.pages = QStackedWidget()
+        self.setCentralWidget(self.pages)
+        self.real_page = QWidget()
+        self.real_layout = QHBoxLayout(self.real_page)
+        self.loading = label("Opening profile...", "subhead")
+        self.loading.setAlignment(Qt.AlignCenter)
+        self.real_layout.addWidget(self.loading)
+        self.pages.addWidget(self.real_page)
+        self.paper_page = central = QWidget()
+        self.pages.addWidget(central)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(12)
@@ -962,13 +970,26 @@ class Window(QMainWindow):
             if not self.journal_ok or not self.unresolved:
                 return
         venue = self.unresolved.venue if self.unresolved else self.feed_source.currentText()
-        dialog = self.real_dialog = TradeDialog(self, self.worker.profile, venue)
-        try:
-            dialog.exec()
-        finally:
-            self.real_dialog = None
+        dialog = self.real_dialog = TradeDialog(self.real_page, self.worker.profile, venue)
+        dialog.setWindowFlags(Qt.Widget)
+        dialog.setMaximumWidth(850)
+        self.real_layout.addWidget(dialog)
+        dialog.finished.connect(self.paper_trading)
+        self.pages.setCurrentWidget(self.real_page)
+        self.setWindowTitle("FIRO / USDT   /   Real trading")
+        dialog.show()
+
+    def paper_trading(self):
+        if self.real_dialog:
+            dialog, self.real_dialog = self.real_dialog, None
+            self.real_layout.removeWidget(dialog)
+            if not self.unresolved and not self.view.live_status:
+                self.feed_source.setCurrentText(dialog.venue)
             dialog.deleteLater()
-            self.check_real_orders()
+            if self.view.status != "Error":
+                self.check_real_orders()
+        self.setWindowTitle("FIRO / USDT   /   Paper desk")
+        self.pages.setCurrentWidget(self.paper_page)
 
     def show_feed(self, view, previous):
         connected = bool(view.live_status)
@@ -1022,6 +1043,12 @@ class Window(QMainWindow):
         if not previous and view.status != "Error":
             self.check_real_orders()
         self.enable_trading()
+        if not previous:
+            self.loading.hide()
+            if self.journal_ok and self.real.isEnabled():
+                self.real_trading()
+            else:
+                self.paper_trading()
         if self.real_dialog and (
             view.status == "Error"
             or view.live_status
@@ -1158,6 +1185,7 @@ class Window(QMainWindow):
     def emergency_stop(self):
         if self.real_dialog:
             self.real_dialog.halt()
+            return
         if self.emergency.isEnabled():
             self.setup.hide()
             self.worker.send(Command("emergency"))

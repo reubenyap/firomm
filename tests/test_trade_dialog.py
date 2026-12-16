@@ -185,7 +185,8 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(lambda: not d.phrase.text())
         self.preview(d, "Liquidation")
         d.confirm.setText("TRADE MEXC")
-        d.close_button.click()
+        self.assertFalse(d.close_button.isEnabled())
+        d.close()
         self.wait(lambda: d.control is None)
         self.assertFalse(d.confirm.text() or d.phrase.text())
         self.clients["MEXC"].return_value.submit.assert_not_called()
@@ -269,9 +270,8 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(w.real.text(), "Check real orders")
         ticket = Ticket("NonKYC", "buy", D(1), D(3), new_id())
         reserve(self.profile, ticket, self.entries["NonKYC"].key)
-        with patch("firomm.ui.TradeDialog") as dialog:
-            w.real.click()
-            dialog.assert_called_once_with(w, self.profile, "NonKYC")
+        w.real.click()
+        self.assertEqual(w.real_dialog.venue, "NonKYC")
         self.assertEqual(w.real.text(), "Resolve real orders")
         self.assertFalse(w.notice.text())
 
@@ -285,7 +285,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Check the exchange", w.notice.text())
         self.assertIn("Profile busy", w.notice.text())
 
-    def test_window_opens_only_on_request_and_f12_cancels_the_order(self):
+    def open_desk(self):
         worker = Worker(self.profile)
         w = Window(worker)
         self.addCleanup(worker.close)
@@ -293,35 +293,102 @@ class TradeDialogTests(unittest.TestCase):
         worker.start()
         w.resize(1024, 768)
         w.show()
-        self.wait(w.real.isEnabled)
-        self.assertTrue(w.real.isVisible())
+        self.wait(lambda: w.view is not None)
+        self.assertTrue(w.real_dialog.isVisible())
+        self.assertFalse(w.paper_page.isVisible())
+        return w
+
+    def test_real_is_default_and_venue_change_clears_the_draft_and_consent(self):
+        w = self.open_desk()
+        d = w.real_dialog
+        self.assertEqual(d.venue, "MEXC")
+        self.assertTrue(d.preview.isVisible() and d.keys.isEnabled())
+        self.assertFalse(d.start.isVisible() or d.control)
+        self.assertFalse(d.permission.isChecked() or d.phrase.text())
+        d.permission.setChecked(True)
+        d.phrase.setText(self.phrase)
+        QTest.keyClick(d.phrase, Qt.Key_F12)
+        self.assertFalse(d.phrase.text() or d.permission.isChecked())
+        self.configure(d, "Buyback")
+        d.permission.setChecked(True)
+        d.phrase.setText(self.phrase)
+        d.exchange.setCurrentText("NonKYC")
+        self.assertEqual(d.venue, "NonKYC")
+        self.assertIn("NonKYC trading", d.details.text())
+        self.assertIn("NonKYC limits", d.hint.text())
+        self.assertFalse(d.permission.isChecked() or d.phrase.text())
+        self.assertFalse(any(f.text() for f in d.fields.values()))
+
+        def check_key_slot():
+            dialog = self.app.activeModalWidget()
+            try:
+                self.assertEqual(dialog.venue.currentText(), "NonKYC trading")
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, check_key_slot)
+        d.keys.click()
+        for client in self.clients.values():
+            client.assert_not_called()
+        self.preview(d, "Buyback")
+        self.assertFalse(d.exchange.isEnabled() or d.keys.isEnabled())
+        d.halt()
+        self.wait(lambda: d.control is None)
+        self.assertTrue(d.exchange.isEnabled() and d.keys.isEnabled())
+        d.close_button.click()
         self.assertIsNone(w.real_dialog)
+        self.assertTrue(w.setup.next.isVisible())
+        self.assertTrue(w.real.isVisible())
+        w.real.click()
+        self.assertEqual(w.real_dialog.venue, "NonKYC")
+        self.assertFalse(w.real_dialog.permission.isChecked())
+
+    def test_startup_pins_unresolved_venue_without_contacting_it(self):
+        order = Ticket("NonKYC", "buy", D(1), D(3), new_id())
+        reserve(self.profile, order, self.entries["NonKYC"].key)
+        w = self.open_desk()
+        d = w.real_dialog
+        self.assertEqual(d.venue, "NonKYC")
+        self.assertEqual(d.exchange.currentText(), "NonKYC")
+        self.assertTrue(d.query.isVisible() and d.keys.isEnabled())
+        self.assertFalse(d.exchange.isEnabled() or d.preview.isVisible())
+        self.assertEqual(pending(self.profile), order)
+        d.phrase.setText(self.phrase)
+        w.showMinimized()
+        self.wait(w.isMinimized)
+        w.showNormal()
+        self.wait(d.isVisible)
+        self.assertFalse(d.phrase.text())
+        self.assertIn(order.client_id, d.log.toPlainText())
+        self.assertIn("Unresolved", d.status.text())
+        for client in self.clients.values():
+            client.assert_not_called()
+
+    def test_switch_back_from_paper_and_f12_cancels_the_order(self):
+        w = self.open_desk()
+        w.real_dialog.close_button.click()
         w.feed_source.setCurrentText("Compare")
         self.assertFalse(w.real.isEnabled())
         w.feed_source.setCurrentText("MEXC")
-        client = self.clients["MEXC"].return_value
-        self.clients["MEXC"].assert_not_called()
-
-        def exercise():
-            d = w.real_dialog
-            try:
-                self.assertIs(d, self.app.activeModalWidget())
-                self.preview(d, "Buyback")
-                self.assertLessEqual(d.width(), 1024)
-                self.assertLessEqual(d.height(), 768)
-                self.assertEqual(d.findChild(QScrollArea).horizontalScrollBar().maximum(), 0)
-                self.assertTrue(d.rect().contains(d.stop.geometry()))
-                d.confirm.setText("TRADE MEXC")
-                d.start.click()
-                self.wait(lambda: client.submit.called)
-                QTest.keyClick(d.stop, Qt.Key_F12)
-                self.wait(lambda: d.control is None)
-            finally:
-                self.close_dialog(d)
-
-        QTimer.singleShot(0, exercise)
         w.real.click()
-        self.errors.assert_not_called()
-        self.assertIsNone(w.real_dialog)
+        d = w.real_dialog
+        self.assertTrue(d.isVisible())
+        client = self.clients["MEXC"].return_value
+        self.preview(d, "Buyback")
+        self.assertLessEqual(d.width(), 1024)
+        self.assertLessEqual(d.height(), 768)
+        self.assertEqual(d.findChild(QScrollArea).horizontalScrollBar().maximum(), 0)
+        self.assertTrue(d.rect().contains(d.stop.geometry()))
+        d.confirm.setText("TRADE MEXC")
+        d.start.click()
+        self.wait(lambda: client.submit.called)
+        w.showMinimized()
+        self.wait(w.isMinimized)
+        self.assertFalse(d.control.abort.is_set())
+        w.showNormal()
+        self.wait(d.stop.isVisible)
+        client.cancel.assert_not_called()
+        QTest.keyClick(d.stop, Qt.Key_F12)
+        self.wait(lambda: d.control is None)
         client.cancel.assert_called_once_with(client.submit.call_args.args[0])
         self.assertIsNone(pending(self.profile))

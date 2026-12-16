@@ -1,5 +1,7 @@
 # Operating FIRO Paper Desk
 
+**[Real trading](#real-trading)** opens by default. Select **Paper trading** to use the simulator.
+
 **PAPER** runs the synthetic tape in virtual UTC. **REPLAY** consumes a permitted local file. The simulation starts at the first usable group of snapshots. Select a venue and template, edit the inputs and review both proposed orders and the all-bids-fill stress case. The preview applies a further 30% fall to executable bid proceeds, including the simulated sell fee. It assumes no asks fill. A worse loss is possible.
 
 The budget includes starting coins. Basis is their historical acquisition cost per FIRO, separate from the mark. A blank basis creates a protected, unsellable lot. For the 0.55 demo the fixed range defaults to 0.495 through 0.605. For other recordings, leave both price fields blank to propose 10% either side of the initial reference, or enter fixed limits. Check the starting quantity and basis. The preview reports the opening midpoint and limits. Confirm new limits only through a new simulation. A basis point is 0.01%, so 75 bp means 0.75%.
@@ -50,9 +52,9 @@ Choose **Read account**, enter the vault passphrase and select **Read account on
 
 ## Real trading
 
-Open **Real trading** from the bottom bar while the paper desk is stopped or ready and disconnected. Choose one spot venue. The [README](../README.md#real-trading) describes the dedicated key permissions and the confirmation step. Never enter a credential in a recording, log, issue or chat. Earlier releases cannot unlock a vault containing the new trading entries. Keep an encrypted backup before adding one.
+The app opens **Real trading** with MEXC selected and no active session. Use the exchange selector to switch to NonKYC. **API keys** opens the selected venue's trading entry. Launching the app, switching exchanges and saving keys make no exchange requests. Unresolved orders open recovery on their original venue. Otherwise, an unfinished simulation opens on the paper desk. Stop the simulation and disconnect any feed to return to **Real trading** from the bottom bar. The [README](../README.md#real-trading) describes the dedicated key permissions and the confirmation step. Never enter a credential in a recording, log, issue or chat. Earlier releases cannot unlock a vault containing the new trading entries. Keep an encrypted backup before adding one.
 
-**One confirmation covers the whole session.** It can spend actual USDT or sell FIRO. The trading window holds the selected credentials in memory through checks, trading and cancellation. Preview authorization expires after 60 seconds. Allow up to 12 seconds after preview for the request budget to clear. Pricing and available balances are checked again. Closing the window while busy requests a stop. Wait for the result before exiting.
+**One confirmation covers the whole session.** It can spend actual USDT or sell FIRO. The trading screen holds the selected credentials in memory through checks, trading and cancellation. Preview authorization expires after 60 seconds. Allow up to 12 seconds after preview for the request budget to clear. Pricing and available balances are checked again. Minimizing the window leaves a confirmed session running. An unconfirmed preview is canceled. Closing the window while busy requests a stop. Wait for the result before exiting.
 
 * Enter whole minutes from 1 to 1,440. The clock starts with the first post-confirmation preflight. Enter percentages in percent units. For example, 0.2 means 0.2%. The higher reported maker or taker rate must be within the fee ceiling, which must be above zero and at most 1%. The desk reserves for fees in the buy calculation. Actual fee asset, rounding and final settlement depend on the exchange.
 * For a manual limit, specify the price and total FIRO. Check the direction and decimal point. A limit may execute against several levels immediately. The remaining quantity can rest until canceled.

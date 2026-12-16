@@ -46,6 +46,10 @@ class DesktopTests(unittest.TestCase):
         self.worker.start()
         self.window.show()
         self.wait(lambda: self.window.view is not None)
+        if self.window.view.status in ("Ready", "Stopped"):
+            self.assertTrue(self.window.real_dialog.close_button.isVisible())
+            self.window.real_dialog.close_button.click()
+        self.assertTrue(self.window.paper_page.isVisible())
 
     def close_window(self):
         self.window.close()

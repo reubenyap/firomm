@@ -185,5 +185,5 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "FIRO Paper Desk $GITHUB_REF_NAME" \
-            --notes "Paper by default. Experimental real spot trading can place funded orders on MEXC or NonKYC. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
+            --notes "Real trading opens by default. Funded orders on MEXC or NonKYC require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
             FiroPaper-Windows-x64.zip FiroPaper-macOS-arm64.zip SHA256SUMS

@@ -1,15 +1,26 @@
 """Profile validation happens before the worker or desk starts."""
 
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from firomm.__main__ import main
+from tools import build_release
 
 
 class StartupTests(unittest.TestCase):
+    def test_smoke_mode_requires_a_fresh_profile_and_usable_desk(self):
+        profile = Path(self.enterContext(TemporaryDirectory())).resolve() / "smoke"
+        command = [sys.executable, "-m", "firomm", "--smoke-test", "--profile", profile]
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        subprocess.run(command, env=env, check=True, timeout=30)
+        self.assertTrue(build_release.profile_ready(profile / "desk.sqlite"))
+        self.assertEqual(subprocess.run(command, check=False, env=env, timeout=30).returncode, 2)
+
     def assert_rejected(self, *args):
         with (
             patch("sys.argv", ["firomm", *args]),

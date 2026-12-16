@@ -1,6 +1,6 @@
 # FIRO Paper Desk
 
-FIRO Paper Desk is a FIRO/USDT spot trading app for Windows and macOS. **It starts offline in paper mode.** The separate **Real trading** window can place and cancel funded orders on **MEXC** or **NonKYC.io**, one venue per session. Connecting prices, reading an account, saving keys and starting a simulation never enable real trading.
+FIRO Paper Desk is a FIRO/USDT spot trading app for Windows and macOS. **Real trading opens by default with MEXC selected.** You can switch to **NonKYC.io** or choose **Paper trading** for a simulation. The app starts disconnected with the vault locked. It never starts or resumes an order session automatically.
 
 **Experimental.** Real orders can lose money and remain open after a disconnect. The trading clients have been tested against simulated exchange responses. No funded order or authenticated exchange session has been verified. Older downloads that show only the paper desk do not include this feature.
 
@@ -19,11 +19,11 @@ To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in Pow
 
 ## Real trading
 
-1. Stop the simulation and disconnect any public feed. Select **MEXC** or **NonKYC** in the bottom bar. The trading window fetches its own prices, rules, fees and balances.
+1. Choose **MEXC** or **NonKYC** at the top of the Real trading screen. Switching exchanges clears the order fields and consent. If a previous real order is unresolved, the app opens recovery for its exchange first.
 2. Under **API keys**, create or unlock the [encrypted vault](docs/operator.md#encrypted-api-keys). Choose **MEXC trading** or **NonKYC trading**, enter a dedicated key and secret, then **Save encrypted**. Keep transfers and withdrawals disabled. Use a separate key for **Read account**.
-3. Open **Real trading**. Choose a mode, set the FIRO amount, duration and maximum fee, then enter the price and size limits for that mode. Confirm your authorization and unlock the trading entry. **Preview real orders** makes signed reads only.
+3. Choose a strategy, set the FIRO amount, duration and maximum fee, then enter the price and size limits for that mode. Confirm your authorization and unlock the trading entry. **Preview real orders** makes signed reads only.
 4. Review the balances and limits. Within 60 seconds, type `TRADE MEXC` or `TRADE NonKYC` exactly as shown and click **Start real trading**. This authorizes the entire displayed session. The app rechecks the market before sending orders.
-5. Keep the app open and monitor the exchange. **Stop and cancel** or **F12** requests cancellation of this session's orders. Verify final fills and open orders on the venue. After an interrupted session, use **Resolve real orders** before starting again. The app never resumes trading on launch.
+5. Keep the app open and monitor the exchange. **Stop and cancel** or **F12** requests cancellation of this session's orders. Verify final fills and open orders on the venue. After an interruption, use **Check status** or **Cancel pending** to resolve the previous orders before starting again.
 
 | Mode | Real order behavior |
 | --- | --- |
@@ -37,10 +37,12 @@ Use a dedicated account with no other bots or orders. Paper lot protection, loss
 
 ## Paper trading
 
-1. Leave Observe selected and choose **Set limits**, **Preview orders**, then **Start**. Observe never fills. The initial 1,000 USDT includes FIRO valued at the starting midpoint. Selling that FIRO into the simulated bids costs fees and consumes depth, so marked equity starts slightly lower.
+1. Choose **Paper trading**. Leave Observe selected and choose **Set limits**, **Preview orders**, then **Start**. Observe never fills. The initial 1,000 USDT includes FIRO valued at the starting midpoint. Selling that FIRO into the simulated bids costs fees and consumes depth, so marked equity starts slightly lower.
 2. Choose **Stop and cancel bot orders**, then **New simulation** and **Protected range** to see simulated partial fills. A new simulation starts a separate virtual portfolio and retains the old journal.
 3. To simulate a gradual sale or purchase, choose [Liquidation or Buyback](docs/operator.md#liquidation-and-buyback). Set the amount, duration, price limit and maximum share of visible depth. These strategies can finish with some or all of the target unfilled.
 4. Press **F12** to stop the simulation. Check the paper Orders tab until reconciliation finishes. No stop sells your inventory.
+
+To return to **Real trading**, stop the simulation and disconnect any public feed, then select **Real trading** in the bottom bar. If you reopen an unfinished simulation, the app shows the saved paper session first unless a real order needs recovery.
 
 For [live paper trading](docs/operator.md#live-prices), choose **MEXC** or **NonKYC**, then **Connect**. Public prices need no key. Choose **Compare** to monitor both books in Scanner without starting a strategy. **Read account** uses a dedicated read-only key from the [encrypted vault](docs/operator.md#encrypted-api-keys) for the connected venue. NonKYC public data was checked on the exchange. Private account tests used synthetic responses.
 
