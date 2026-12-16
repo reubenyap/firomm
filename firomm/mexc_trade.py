@@ -304,7 +304,8 @@ class Client:
             raise MexcError("Refusing a conflicting MEXC order.")
         if (
             ticket.price * ticket.qty > self._max
-            or (buy and self._ceiling is not None and ticket.price > self._ceiling)
+            # MEXC excludes LIMIT_MAKER buys from bidMultiplierUp.
+            or (buy and not ticket.maker and self._ceiling is not None and ticket.price > self._ceiling)
             or (not buy and self._floor is not None and ticket.price < self._floor)
         ):
             raise MexcError("Order exceeds MEXC price or value limits.")

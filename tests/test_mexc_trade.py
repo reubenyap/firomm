@@ -243,6 +243,16 @@ class TradingTests(unittest.TestCase):
             self.client.submit(BUY)
         self.assertFalse(self.writes())
 
+    def test_bid_multiplier_only_caps_regular_limit_buys(self):
+        self.data["ticker/price"]["price"] = "0.44"
+        self.client.preflight()
+        with self.assertRaises(MexcError):
+            self.client.validate(BUY)
+        self.client.validate(replace(BUY, maker=True))
+        with self.assertRaises(TradingError):
+            self.client.validate(replace(BUY, price=D(".56"), maker=True))
+        self.assertFalse(self.writes())
+
     def test_only_one_matching_bot_buy_can_coexist_with_a_higher_maker_sell(self):
         resting = replace(BUY, maker=True)
         self.data["openOrders"] = [order(resting)]
