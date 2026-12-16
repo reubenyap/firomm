@@ -3,7 +3,7 @@
     <parameter name="version" required="true" />
   </parameters>
   <zip-file>
-    <pe-file path="FiroPaper/FiroPaper.exe" product-name="FIRO Paper Desk" product-version="${version}">
+    <pe-file path="FiroMM/FiroMM.exe" product-name="Firo Market Maker" product-version="${version}">
       <authenticode-sign />
     </pe-file>
   </zip-file>

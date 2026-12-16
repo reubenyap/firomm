@@ -41,20 +41,21 @@ if sys.platform == "win32":
         raise ValueError("Windows builds require three 16-bit version components.")
     fixed = (*parts, 0)
     strings = vi.StringTable("040904B0", [
-        vi.StringStruct("ProductName", "FIRO Paper Desk"),
+        vi.StringStruct("ProductName", "Firo Market Maker"),
         vi.StringStruct("ProductVersion", version),
-        vi.StringStruct("FileDescription", "FIRO Paper Desk"),
+        vi.StringStruct("FileDescription", "Firo Market Maker"),
         vi.StringStruct("FileVersion", version),
-        vi.StringStruct("OriginalFilename", "FiroPaper.exe"),
+        vi.StringStruct("OriginalFilename", "FiroMM.exe"),
     ])
     resource = vi.VSVersionInfo(
         vi.FixedFileInfo(filevers=fixed, prodvers=fixed),
         [vi.StringFileInfo([strings]), vi.VarFileInfo([vi.VarStruct("Translation", [1033, 1200])])],
     )
-exe = EXE(PYZ(a.pure), a.scripts, name="FiroPaper", console=False, exclude_binaries=True, version=resource)
-app = COLLECT(exe, a.binaries, a.datas, name="FiroPaper")
+exe = EXE(PYZ(a.pure), a.scripts, name="FiroMM", console=False, exclude_binaries=True, version=resource)
+app = COLLECT(exe, a.binaries, a.datas, name="FiroMM")
 if sys.platform == "darwin":
-    BUNDLE(app, name="FiroPaper.app", version=version, bundle_identifier="com.github.reubenyap.firomm")
+    BUNDLE(app, name="FiroMM.app", version=version, bundle_identifier="com.github.reubenyap.firomm",
+           info_plist={"CFBundleName": "FiroMM", "CFBundleDisplayName": "Firo Market Maker"})
 """
 
 
@@ -95,14 +96,14 @@ def main():
     }.get((sys.platform, platform.machine().lower()))
     if not target or sys.maxsize <= 2**32:
         raise SystemExit("Use native 64-bit Python on Windows x64 or Apple silicon.")
-    output = ROOT / "dist" / f"FiroPaper-{target}.zip"
+    output = ROOT / "dist" / f"FiroMM-{target}.zip"
     if output.exists():
         raise SystemExit(f"Move the existing archive before rebuilding: {output}")
     build = ROOT / "build/ci"
     build.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=build) as tmp:
         work = Path(tmp).resolve()
-        spec = work / "FiroPaper.spec"
+        spec = work / "FiroMM.spec"
         spec.write_text(SPEC, encoding="utf8")
         subprocess.run(
             [
@@ -123,19 +124,19 @@ def main():
         unpacked = work / "unpacked"
         if sys.platform == "darwin":
             # Preserve the app bundle's framework symlinks and executable bits.
-            bundle = work / "dist/FiroPaper.app"
+            bundle = work / "dist/FiroMM.app"
             subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, archive], check=True)
             subprocess.run(["ditto", "-x", "-k", archive, unpacked], check=True)
-            executable = unpacked / "FiroPaper.app/Contents/MacOS/FiroPaper"
+            executable = unpacked / "FiroMM.app/Contents/MacOS/FiroMM"
         else:
-            shutil.make_archive(str(archive.with_suffix("")), "zip", work / "dist", "FiroPaper")
+            shutil.make_archive(str(archive.with_suffix("")), "zip", work / "dist", "FiroMM")
             shutil.unpack_archive(archive, unpacked)
             if any(
                 p.name.lower() in {"qt6network.dll", "qtuiotouchplugin.dll"}
                 for p in unpacked.rglob("*")
             ):
                 raise RuntimeError("Unexpected Qt networking libraries in Windows archive.")
-            executable = unpacked / "FiroPaper/FiroPaper.exe"
+            executable = unpacked / "FiroMM/FiroMM.exe"
         smoke_test(executable, work / "profile")
         output.parent.mkdir(exist_ok=True)
         archive.rename(output)

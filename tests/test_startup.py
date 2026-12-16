@@ -21,6 +21,23 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(build_release.profile_ready(profile / "desk.sqlite"))
         self.assertEqual(subprocess.run(command, check=False, env=env, timeout=30).returncode, 2)
 
+    def test_new_name_uses_the_original_profile_for_keys_and_pending_orders(self):
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        with (
+            patch("sys.argv", ["firomm"]),
+            patch("firomm.__main__.enforce"),
+            patch("PySide6.QtWidgets.QApplication") as qt,
+            patch("PySide6.QtCore.QStandardPaths.writableLocation") as location,
+            patch("firomm.ui.Window"),
+            patch("firomm.worker.Worker") as worker,
+        ):
+            app = qt.return_value
+            location.side_effect = lambda _: str(parent / app.setApplicationName.call_args.args[0])
+            main()
+        worker.assert_called_once_with(parent / "FIRO Paper Desk")
+        app.setApplicationName.assert_called_with("Firo Market Maker")
+        app.setApplicationDisplayName.assert_called_with("Firo Market Maker")
+
     def assert_rejected(self, *args):
         with (
             patch("sys.argv", ["firomm", *args]),

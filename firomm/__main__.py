@@ -2,6 +2,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from firomm import APP_NAME
 from firomm.offline import enforce
 
 
@@ -15,19 +16,23 @@ def main():
     from firomm.worker import Worker
 
     parser = argparse.ArgumentParser(
-        description="FIRO/USDT spot trading on MEXC and NonKYC with optional paper trading"
+        prog="FiroMM", description=f"{APP_NAME} for FIRO/USDT spot trading on MEXC and NonKYC"
     )
     parser.add_argument("--profile", help="Local profile directory")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("FIRO Paper Desk")
+    app.setApplicationDisplayName(APP_NAME)
     try:
         path = args.profile
         if args.smoke_test and not path:
             return 2
         if path is None:
+            # Qt derives this path from the application name. Keep the original
+            # profile so an upgrade cannot lose track of real orders or keys.
+            app.setApplicationName("FIRO Paper Desk")
             path = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
+        app.setApplicationName(APP_NAME)
         # Path("") would select the current directory.
         if not path.strip():
             raise ValueError("No local application directory")
@@ -39,7 +44,7 @@ def main():
             return 2
         QMessageBox.critical(
             None,
-            "FIRO Paper Desk   /   Profile unavailable",
+            f"{APP_NAME}   /   Profile unavailable",
             "Cannot open the profile path. Check folder permissions and use a local folder "
             "without symbolic links or junctions. Restart with --profile to select another folder.",
         )
@@ -60,6 +65,7 @@ def main():
                 ticket = window.real_dialog
                 ready = (
                     window.view.status == "Ready"
+                    and window.windowTitle().startswith(APP_NAME)
                     and ticket is not None
                     and ticket.venue == "MEXC"
                     and ticket.preview.isVisible()

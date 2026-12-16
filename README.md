@@ -1,10 +1,12 @@
-# FIRO Paper Desk
+# Firo Market Maker
 
-FIRO Paper Desk is a FIRO/USDT spot trading app for Windows and macOS. **Real trading opens by default with MEXC selected.** You can switch to **NonKYC.io** or choose **Paper trading** for a simulation. The app starts disconnected with the vault locked. It never starts or resumes an order session automatically.
+**Firo Market Maker (FiroMM)** automates two-sided market making for FIRO/USDT on MEXC and NonKYC.io. The Windows and macOS app also supports limit orders, scheduled buybacks and gradual liquidation.
+
+**Real trading opens by default with MEXC selected.** The app starts disconnected with the vault locked. You must confirm each session before it can place orders. Select **Paper trading** to try a strategy with simulated funds.
 
 **Experimental.** Real orders can lose money and remain open after a disconnect. The trading clients have been tested against simulated exchange responses. No funded order or authenticated exchange session has been verified. Older downloads that show only the paper desk do not include this feature.
 
-FIRO Paper Desk is licensed under the [GNU General Public License, version 3 only](LICENSE). Third-party components retain their own licenses.
+Firo Market Maker is licensed under the [GNU General Public License, version 3 only](LICENSE). Third-party components retain their own licenses.
 
 ## Run from source
 
@@ -15,7 +17,7 @@ uv sync --locked --python 3.11
 uv run --locked --offline python -m firomm
 ```
 
-To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in PowerShell or `--profile "$HOME/Library/Application Support/FiroPractice"` on macOS. Keep profiles on a local disk outside cloud-synced folders.
+Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.md#files-and-recovery), including encrypted keys and unresolved orders. To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroMM-Test"` in PowerShell or `--profile "$HOME/Library/Application Support/FiroMM-Test"` on macOS. Keep profiles on a local disk outside cloud-synced folders.
 
 ## Real trading
 
@@ -65,7 +67,7 @@ The Qt tests select the offscreen platform, run the actual single-writer worker 
 
 [GitHub Actions](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) runs the offline suite on Windows x64 and Apple silicon for pull requests to `main`, pushes to `main`, and version tags. For a one-off build, choose **Actions > Desktop builds > Run workflow** and select a branch. Each runner builds a native ZIP, extracts it and launches the packaged application offscreen with a disposable profile.
 
-Open a successful run and download `FiroPaper-Windows-x64.zip`, `FiroPaper-macOS-arm64.zip` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroPaper-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroPaper-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroPaper.exe`. The Mac archive contains `FiroPaper.app`.
+Open a successful run and download `FiroMM-Windows-x64.zip`, `FiroMM-macOS-arm64.zip` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroMM-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroMM-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroMM.exe`. The Mac archive contains `FiroMM.app`.
 
 To uninstall, quit the desk and delete the extracted Windows folder or Mac app. Your [local profile](docs/operator.md), encrypted vault, exports and recordings remain on disk. Back up anything you need before removing them separately. Deleting a local key does not revoke it on the exchange.
 
@@ -73,7 +75,7 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 **Current status.** Windows builds are unsigned while the project prepares its SignPath Foundation application. A checksum alone does not establish publisher identity. After approval, the credit for Windows releases signed through this program will be “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
 
-[@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroPaper/FiroPaper.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
+[@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroMM/FiroMM.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
 
 **Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** and **Real trading** send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. The secret stays local. The profile contains an unencrypted real order journal, separate from the encrypted keys. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
 

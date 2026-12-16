@@ -294,6 +294,7 @@ class TradeDialogTests(unittest.TestCase):
         w.resize(1024, 768)
         w.show()
         self.wait(lambda: w.view is not None)
+        self.assertIn("Firo Market Maker", w.windowTitle())
         self.assertTrue(w.real_dialog.isVisible())
         self.assertFalse(w.paper_page.isVisible())
         return w
@@ -337,6 +338,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(d.exchange.isEnabled() and d.keys.isEnabled())
         d.close_button.click()
         self.assertIsNone(w.real_dialog)
+        self.assertEqual(w.windowTitle(), "Firo Market Maker   /   Paper trading")
         self.assertTrue(w.setup.next.isVisible())
         self.assertTrue(w.real.isVisible())
         w.real.click()

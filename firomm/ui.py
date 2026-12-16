@@ -1,4 +1,4 @@
-"""Native paper desk. Only commands and immutable snapshots cross the worker boundary."""
+"""Firo Market Maker desktop. Only commands and immutable snapshots cross the worker boundary."""
 
 import re
 from dataclasses import replace
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import APP_NAME
 from .execution import TradingError, pending
 from .key_dialog import KeyDialog
 from .mexc_dialog import AccountDialog
@@ -697,7 +698,7 @@ class Window(QMainWindow):
         self.real_dialog = None
         self.unresolved = None
         self.journal_ok = False
-        self.setWindowTitle("FIRO / USDT")
+        self.setWindowTitle(APP_NAME)
         self.setStyleSheet(STYLE)
         screen = self.screen().availableGeometry()
         self.resize(min(screen.width() - 20, 1220), min(screen.height() - 48, 790))
@@ -721,7 +722,7 @@ class Window(QMainWindow):
         self.emergency = button("Emergency stop all   F12", self.emergency_stop, "F12", "danger")
         layout.addLayout(
             row(
-                label("FIRO / USDT", "title"),
+                label("FiroMM   /   FIRO/USDT", "title"),
                 self.mode,
                 self.status,
                 self.context,
@@ -976,7 +977,7 @@ class Window(QMainWindow):
         self.real_layout.addWidget(dialog)
         dialog.finished.connect(self.paper_trading)
         self.pages.setCurrentWidget(self.real_page)
-        self.setWindowTitle("FIRO / USDT   /   Real trading")
+        self.setWindowTitle(f"{APP_NAME}   /   Real trading")
         dialog.show()
 
     def paper_trading(self):
@@ -988,7 +989,7 @@ class Window(QMainWindow):
             dialog.deleteLater()
             if self.view.status != "Error":
                 self.check_real_orders()
-        self.setWindowTitle("FIRO / USDT   /   Paper desk")
+        self.setWindowTitle(f"{APP_NAME}   /   Paper trading")
         self.pages.setCurrentWidget(self.paper_page)
 
     def show_feed(self, view, previous):
@@ -1306,8 +1307,8 @@ class Window(QMainWindow):
         limits = "\n".join(f"{venue}   /   {note}" for venue, note in CAPABILITIES.items())
         QMessageBox.information(
             self,
-            "FIRO / USDT   /   Paper desk",
-            "The main desk simulates orders and balances. Observe shows estimates only, "
+            f"{APP_NAME}   /   Paper trading",
+            "Paper trading simulates orders and balances. Observe shows estimates only, "
             "without paper orders or fills.\n\n"
             "Choose MEXC or NonKYC and Connect to use public prices if eligible. "
             "Start a new simulation when the "

@@ -1,6 +1,6 @@
 # Windows release signing
 
-The [code signing policy](../README.md#code-signing-policy) covers FIRO Paper Desk. The repository contains a Windows signing workflow. A SignPath Foundation application and approval are still required.
+The [code signing policy](../README.md#code-signing-policy) covers Firo Market Maker. The repository contains a Windows signing workflow. A SignPath Foundation application and approval are still required.
 
 ## Application preparation
 
@@ -10,14 +10,14 @@ The [code signing policy](../README.md#code-signing-policy) covers FIRO Paper De
 
 ### Project description for the application
 
-[FIRO Paper Desk](https://github.com/reubenyap/firomm) is a GPL-3.0-only desktop app for the FIRO/USDT spot market. It opens the Real trading screen offline with the vault locked. Orders require an explicit session confirmation. Users can replay recordings, connect public market data and request read-only account snapshots. An authorized session can submit and cancel real limit orders on MEXC or NonKYC. The app has no transfers or withdrawals. The maintainer is [@reubenyap](https://github.com/reubenyap).
+[Firo Market Maker](https://github.com/reubenyap/firomm) is a GPL-3.0-only desktop app for the FIRO/USDT spot market. It opens the Real trading screen offline with the vault locked. Orders require an explicit session confirmation. Users can replay recordings, connect public market data and request read-only account snapshots. An authorized session can submit and cancel real limit orders on MEXC or NonKYC. The app has no transfers or withdrawals. The maintainer is [@reubenyap](https://github.com/reubenyap).
 
 The [desktop workflow](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) builds from source on GitHub-hosted runners with locked dependencies. It tests the application and starts a fresh extraction of the archive before upload. The requested signature is for the project's Windows executable inside the portable ZIP. The Mac app and bundled third-party libraries are outside the request.
 
 ## After approval
 
 1. In SignPath, link the GitHub repository as a [trusted build system](https://docs.signpath.io/trusted-build-systems/github). Require origin verification, GitHub-hosted runners, release tags from this repository and manual approval by the named approver. Confirm support for this repository's SHA-256 Git commit IDs with SignPath.
-2. Import [Windows.xml](../.github/signpath/Windows.xml) as the project's [artifact configuration](https://docs.signpath.io/artifact-configuration/syntax). The input is the raw ZIP, with no extra archive wrapper. Only `FiroPaper/FiroPaper.exe` may be signed. Its product name must be `FIRO Paper Desk`. The required `version` parameter is the tag without the leading `v`, matching `project.version` in `pyproject.toml`.
+2. Import [Windows.xml](../.github/signpath/Windows.xml) as the project's [artifact configuration](https://docs.signpath.io/artifact-configuration/syntax). Replace any earlier configuration that targets the old executable before enabling signing. The input is the raw ZIP, with no extra archive wrapper. Only `FiroMM/FiroMM.exe` may be signed. Its product name must be `Firo Market Maker`. The required `version` parameter is the tag without the leading `v`, matching `project.version` in `pyproject.toml`.
 3. In the GitHub [signpath environment](https://github.com/reubenyap/firomm/settings/environments), retain the tag-only deployment rule. Add a submitter-only API token as the environment **secret** `SIGNPATH_API_TOKEN`. Never put this token in source, chat, logs or repository variables. Add the following environment **variables** using the approved values.
 
 | Variable | Value from SignPath |
@@ -31,12 +31,12 @@ The [desktop workflow](https://github.com/reubenyap/firomm/actions/workflows/des
 
 ## Release checks
 
-Only version tag pushes request signing. Main, pull request and manual runs stay unsigned. The workflow keeps the signing input as `Unsigned-FiroPaper-Windows-x64.zip`. Check the tag, commit, changes, artifact and workflow run in SignPath before approving. The action waits up to two hours for approval. A refusal, timeout, missing configuration or failed signature check blocks the draft. Investigate the failed step before retrying.
+Only version tag pushes request signing. Main, pull request and manual runs stay unsigned. The workflow keeps the signing input as `Unsigned-FiroMM-Windows-x64.zip`. Check the tag, commit, changes, artifact and workflow run in SignPath before approving. The action waits up to two hours for approval. A refusal, timeout, missing configuration or failed signature check blocks the draft. Investigate the failed step before retrying.
 
-Download the final `FiroPaper-Windows-x64.zip` and `SHA256SUMS` from the successful run. Compare the checksum and extract the ZIP into a fresh folder. From that folder run:
+Download the final `FiroMM-Windows-x64.zip` and `SHA256SUMS` from the successful run. Compare the checksum and extract the ZIP into a fresh folder. From that folder run:
 
 ```powershell
-$signature = Get-AuthenticodeSignature -LiteralPath .\FiroPaper\FiroPaper.exe
+$signature = Get-AuthenticodeSignature -LiteralPath .\FiroMM\FiroMM.exe
 $signature | Format-List Status,SignatureType,SignerCertificate,TimeStamperCertificate
 ```
 

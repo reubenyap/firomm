@@ -117,7 +117,7 @@ class TradeDialog(QDialog):
         self.resize(680, min(745, self.screen().availableGeometry().height() - 60))
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
-        title = QLabel("Real trading   /   FIRO/USDT spot")
+        title = QLabel("FiroMM   /   Real trading   /   FIRO/USDT")
         title.setObjectName("title")
         header.addWidget(title)
         header.addStretch()
@@ -216,7 +216,7 @@ class TradeDialog(QDialog):
             self.exchange.setCurrentText(self.venue)
             return
         self.venue = venue
-        self.setWindowTitle(f"REAL TRADING   /   {venue}   /   FIRO/USDT")
+        self.setWindowTitle(f"FiroMM   /   Real trading   /   {venue}   /   FIRO/USDT")
         permission = (
             "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE."
             if venue == "MEXC"

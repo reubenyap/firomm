@@ -1,1 +1,3 @@
-"""FIRO Paper Desk. Offline spot market simulator."""
+"""Automated FIRO/USDT market making and paper trading."""
+
+APP_NAME = "Firo Market Maker"
