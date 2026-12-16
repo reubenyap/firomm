@@ -1,4 +1,4 @@
-"""Fixed NonKYC v2 reads. Sign the exact GET URL locally, never a caller-supplied path."""
+"""Fixed NonKYC v2 reads and request signing shared with the separate trading client."""
 
 import hmac
 import re
@@ -59,7 +59,7 @@ def _budget():
         _recent.append(now)
 
 
-def _signed_headers(entry, path, timestamp):
+def _signed_headers(entry, path, timestamp, body=b""):
     global _last_nonce
     with _lock:
         # A second dialog can open while a canceled lookup is still winding down.
@@ -67,7 +67,7 @@ def _signed_headers(entry, path, timestamp):
             raise NonKycError("NonKYC server time moved backwards. Try again later.")
         _last_nonce = max(timestamp, _last_nonce + 1)
         nonce = str(_last_nonce)
-    message = (entry.key + _ORIGIN + path + nonce).encode()
+    message = (entry.key + _ORIGIN + path).encode() + body + nonce.encode()
     return {
         "X-API-KEY": entry.key,
         "X-API-NONCE": nonce,

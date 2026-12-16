@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
-from .model import VENUES
+from .model import LIVE_VENUES, VENUES
 from .venues import local_path
 
 # Both authenticated formats fix the same algorithms and KDF parameters.
@@ -32,6 +32,17 @@ class VaultError(Exception):
     """Safe to display. Never include supplied values in messages."""
 
 
+def trading_slot(venue: str) -> str:
+    if venue not in LIVE_VENUES:
+        raise VaultError("Choose MEXC or NonKYC for real trading.")
+    return f"{venue} trading"
+
+
+# Existing vault names remain reserved for the original, non-trading entries.
+TRADING_SLOTS = tuple(trading_slot(venue) for venue in LIVE_VENUES)
+SLOTS = VENUES + TRADING_SLOTS
+
+
 @dataclass(frozen=True, repr=False)
 class Entry:
     key: str
@@ -45,6 +56,17 @@ class Entry:
                 raise VaultError("Remove leading and trailing spaces from the API fields.")
         if not self.key:
             raise VaultError("Enter an API key.")
+
+
+def _check_trading_keys(entries):
+    for venue in LIVE_VENUES:
+        trading = entries.get(trading_slot(venue))
+        if trading is None:
+            continue
+        if not trading.secret:
+            raise VaultError("Enter the paired API secret for real trading.")
+        if venue in entries and entries[venue].key == trading.key:
+            raise VaultError("Use separate API keys for Read account and Real trading.")
 
 
 def _cipher(phrase: str, salt: bytes) -> AESGCM:
@@ -137,13 +159,14 @@ class Vault:
                     data[start : start + NONCE_SIZE], data[start + NONCE_SIZE :], header
                 )
                 raw = json.loads(payload)
-                if not isinstance(raw, dict) or not raw.keys() <= set(VENUES):
+                if not isinstance(raw, dict) or not raw.keys() <= set(SLOTS):
                     raise ValueError
                 entries = {}
                 for venue, fields in raw.items():
                     if not isinstance(fields, list) or len(fields) != 2:
                         raise ValueError
                     entries[venue] = Entry(*fields)
+                _check_trading_keys(entries)
             except (InvalidTag, ValueError, TypeError, VaultError, RecursionError):
                 raise VaultError("Wrong passphrase or damaged vault. Nothing was changed.") from None
         self._cipher = cipher
@@ -152,7 +175,7 @@ class Vault:
         self._saved = data
 
     def get(self, venue: str) -> Entry | None:
-        if not self.unlocked or venue not in VENUES:
+        if not self.unlocked or venue not in SLOTS:
             raise VaultError("Unlock the vault and choose a supported venue.")
         return self._entries.get(venue)
 
@@ -161,7 +184,9 @@ class Vault:
             self.get(venue)
             if not isinstance(entry, Entry):
                 raise VaultError("Invalid API fields.")
-            self._commit({**self._entries, venue: entry})
+            entries = {**self._entries, venue: entry}
+            _check_trading_keys(entries)
+            self._commit(entries)
 
     def remove(self, venue: str):
         with _WRITES:

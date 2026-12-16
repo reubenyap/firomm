@@ -2,7 +2,7 @@
 name = "firomm"
 version = "0.4.1"
 license = "GPL-3.0-only"
-description = "FIRO/USDT paper desk with optional read-only MEXC and NonKYC data"
+description = "FIRO/USDT paper desk with opt-in spot trading on MEXC and NonKYC"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "cryptography==51.0.1",

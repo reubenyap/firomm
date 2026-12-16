@@ -14,7 +14,9 @@ def main():
     from firomm.venues import local_path
     from firomm.worker import Worker
 
-    parser = argparse.ArgumentParser(description="FIRO paper desk with optional MEXC and NonKYC data")
+    parser = argparse.ArgumentParser(
+        description="FIRO paper desk with opt-in MEXC and NonKYC spot trading"
+    )
     parser.add_argument("--profile", help="Local profile directory")
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])

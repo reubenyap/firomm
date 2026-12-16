@@ -17,9 +17,9 @@ from typing import BinaryIO, TextIO
 from .model import EPOCH, LIVE_VENUES, VENUES, Book, Rules, Trade
 
 CAPABILITIES = {
-    "MEXC": "Opt-in live data and optional read-only account snapshot for eligible users. Malaysia excluded. Paper orders only.",
+    "MEXC": "Optional prices, account snapshot and separate real spot trading for authorized accounts.",
     "Biconomy": "Offline only. V3 requires approval. Regular users are excluded.",
-    "NonKYC": "Opt-in prices and read-only account access for eligible users. No live orders or recording.",
+    "NonKYC": "Optional prices, account snapshot and separate real spot trading. Verify key permissions.",
 }
 _FIXTURE = Path(__file__).with_name("fixtures") / "spot.v1.json"
 FIXTURES = json.loads(_FIXTURE.read_text(encoding="utf-8"))

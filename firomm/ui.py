@@ -33,9 +33,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .execution import TradingError, pending
 from .key_dialog import KeyDialog
 from .mexc_dialog import AccountDialog
 from .model import LIVE_VENUES, TEMPLATES, VENUES, Command, Config, Table, preset
+from .trade_dialog import TradeDialog
 from .venues import CAPABILITIES
 from .worker import Worker
 
@@ -692,6 +694,9 @@ class Window(QMainWindow):
         self.worker = worker
         self.view = None
         self.account_dialog = None
+        self.real_dialog = None
+        self.unresolved = None
+        self.journal_ok = False
         self.setWindowTitle("FIRO / USDT   ·   Paper desk")
         self.setStyleSheet(STYLE)
         screen = self.screen().availableGeometry()
@@ -801,9 +806,15 @@ class Window(QMainWindow):
         self.export = button("Export CSV", self.export_csv, "Ctrl+E")
         self.record = button("Record locally", self.record_local)
         self.keys = button("API keys", self.manage_keys)
+        self.real = button("Real trading", self.real_trading, style="danger")
+        self.real.setToolTip(
+            "Stop the simulation, disconnect public prices and choose a venue. Real trading uses separate keys."
+        )
+        self.real.setEnabled(False)
         self.feed_source = QComboBox()
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
+        self.feed_source.currentIndexChanged.connect(self.enable_trading)
         self.feed_source.setToolTip(
             "Choose a venue for paper trading or Compare to monitor MEXC and NonKYC together."
         )
@@ -820,7 +831,7 @@ class Window(QMainWindow):
         self.record.setEnabled(False)
         layout.addLayout(
             row(
-                label("No real orders", "muted"),
+                self.real,
                 None,
                 self.feed_source,
                 self.feed,
@@ -852,6 +863,10 @@ class Window(QMainWindow):
         return super().eventFilter(obj, event)
 
     def closeEvent(self, event):
+        if self.real_dialog and self.real_dialog.control:
+            self.real_dialog.halt()
+            event.ignore()
+            return
         QApplication.instance().removeEventFilter(self)
         self.timer.stop()
         self.beat.stop()
@@ -898,6 +913,62 @@ class Window(QMainWindow):
         finally:
             self.account_dialog = None
             dialog.deleteLater()
+
+    def check_real_orders(self):
+        self.journal_ok = False
+        try:
+            self.unresolved = pending(self.worker.profile)
+        except TradingError:
+            self.real.setText("Check real orders")
+            self.enable_trading()
+            self.show_notice()
+            return
+        self.real.setText("Resolve real orders" if self.unresolved else "Real trading")
+        self.journal_ok = True
+        self.show_notice()
+        self.enable_trading()
+
+    def show_notice(self):
+        message = self.view.message
+        if self.view.status == "Error":
+            message += " Check the exchange directly for any open real orders."
+        elif not self.journal_ok:
+            message += " Cannot check open orders. Verify both exchanges directly."
+        self.notice.setText(message.strip())
+        self.notice.setVisible(bool(message))
+
+    def enable_trading(self):
+        self.real.setEnabled(
+            bool(
+                self.view
+                and self.view.status != "Error"
+                and not self.view.live_status
+                and (
+                    not self.journal_ok
+                    or self.unresolved
+                    or (
+                        self.view.status in ("Ready", "Stopped")
+                        and self.feed_source.currentText() in LIVE_VENUES
+                    )
+                )
+            )
+        )
+
+    def real_trading(self):
+        if self.real_dialog or not self.real.isEnabled():
+            return
+        if not self.journal_ok:
+            self.check_real_orders()
+            if not self.journal_ok or not self.unresolved:
+                return
+        venue = self.unresolved.venue if self.unresolved else self.feed_source.currentText()
+        dialog = self.real_dialog = TradeDialog(self, self.worker.profile, venue)
+        try:
+            dialog.exec()
+        finally:
+            self.real_dialog = None
+            dialog.deleteLater()
+            self.check_real_orders()
 
     def show_feed(self, view, previous):
         connected = bool(view.live_status)
@@ -948,6 +1019,15 @@ class Window(QMainWindow):
             return
         previous, self.view = self.view, view
         self.show_feed(view, previous)
+        if not previous and view.status != "Error":
+            self.check_real_orders()
+        self.enable_trading()
+        if self.real_dialog and (
+            view.status == "Error"
+            or view.live_status
+            or (not self.unresolved and view.status not in ("Ready", "Stopped"))
+        ):
+            self.real_dialog.invalidate()
         self.mode.setText(view.mode)
         held = view.buy_hold and view.status == "Running"
         comparing = view.live_venue == "Compare"
@@ -987,8 +1067,7 @@ class Window(QMainWindow):
             if comparing or (watching and not view.live_ready)
             else datetime.fromtimestamp(stamp / 1000, UTC).strftime("%d %b %H:%M:%S UTC")
         )
-        self.notice.setText(view.message)
-        self.notice.setVisible(bool(view.message))
+        self.show_notice()
         ready = view.status in ("Ready", "Stopped") and not comparing
         if (not previous or was_comparing) and view.first_run and ready:
             self.new_simulation()
@@ -1077,6 +1156,8 @@ class Window(QMainWindow):
             self.sheets[table.name].display(table)
 
     def emergency_stop(self):
+        if self.real_dialog:
+            self.real_dialog.halt()
         if self.emergency.isEnabled():
             self.setup.hide()
             self.worker.send(Command("emergency"))
@@ -1198,7 +1279,7 @@ class Window(QMainWindow):
         QMessageBox.information(
             self,
             "FIRO / USDT   /   Paper desk",
-            "All desk balances and orders are simulated. Observe shows estimates only, "
+            "The main desk simulates orders and balances. Observe shows estimates only, "
             "without paper orders or fills.\n\n"
             "Choose MEXC or NonKYC and Connect to use public prices if eligible. "
             "Start a new simulation when the "
@@ -1208,10 +1289,13 @@ class Window(QMainWindow):
             "not check your balances or place orders. Disconnect to return to the desk.\n\n"
             "A stale feed blocks paper starts and resumes. Disconnect to return to offline "
             "sources. Live data cannot be recorded. Read account is a separate read-only check.\n\n"
+            "Real trading sends spot orders using a separate trading key. Stop the simulation "
+            "and disconnect before opening it. F12 requests cancellation during an active session. "
+            "After a crash check the exchange and choose Resolve real orders.\n\n"
             f"{limits}\n\n"
             "Pause and Stop cancel bot orders and retain inventory. A sleeping laptop cannot "
             "cancel orders. Loss limits cannot prevent further losses.\n\n"
-            "F12   Emergency stop across all venues\n"
+            "F12   Stop the active session\n"
             "Ctrl+N   New simulation     Ctrl+Return   Next\n"
             "Ctrl+P   Pause     Ctrl+R   Resume\n"
             "Ctrl+K   Stop     Ctrl+E   Export\n"

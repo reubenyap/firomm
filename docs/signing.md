@@ -10,7 +10,7 @@ The [code signing policy](../README.md#code-signing-policy) covers FIRO Paper De
 
 ### Project description for the application
 
-[FIRO Paper Desk](https://github.com/reubenyap/firomm) is a GPL-3.0-only desktop simulator for the FIRO/USDT spot market. It starts offline with synthetic order books. Users can replay local recordings, opt into public MEXC and NonKYC data, and request read-only account snapshots. The desk cannot submit exchange orders, transfer assets or withdraw funds. The maintainer is [@reubenyap](https://github.com/reubenyap).
+[FIRO Paper Desk](https://github.com/reubenyap/firomm) is a GPL-3.0-only desktop app for the FIRO/USDT spot market. It starts offline with simulated orders. Users can replay recordings, connect public market data and request read-only account snapshots. A separately authorized trading window can submit and cancel real limit orders on MEXC or NonKYC. The app has no transfers or withdrawals. The maintainer is [@reubenyap](https://github.com/reubenyap).
 
 The [desktop workflow](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) builds from source on GitHub-hosted runners with locked dependencies. It tests the application and starts a fresh extraction of the archive before upload. The requested signature is for the project's Windows executable inside the portable ZIP. The Mac app and bundled third-party libraries are outside the request.
 

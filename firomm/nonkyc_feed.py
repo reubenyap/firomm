@@ -101,6 +101,8 @@ class _Stream:
         book = venues._book(
             "NonKYC", _levels(data["bids"]), _levels(data["asks"]), at, data["sequence"], previous
         )
+        if previous is None and max(len(book.bids), len(book.asks)) > _LIMIT:
+            raise ValueError("NonKYC snapshot exceeds requested depth.")
         return replace(book, expires_at=min(at, sent - self.offset) + MAX_FEED_AGE)
 
     def _update(self, data, at, seq):

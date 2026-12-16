@@ -1,4 +1,4 @@
-"""Only the explicit exchange readers can use the network. Paper tests run offline."""
+"""Only opt-in exchange clients can use the network. Paper tests run offline."""
 
 import ast
 import subprocess
@@ -134,6 +134,7 @@ for network, dial, host, other_dial, other_host in (
                 "key_dialog.py": {"unicodedata"},
                 "offline.py": {"ipaddress", "socket", "ssl"},
                 "mexc_http.py": {"http.client", "hmac", "urllib.parse"},
+                "mexc_trade.py": {"hmac", "urllib.parse"},
                 "reads.py": {"ssl", "http.client", "email.utils"},
                 "nonkyc_http.py": {"http.client", "hmac"},
                 "nonkyc_feed.py": {"websockets.sync.client", "websockets.exceptions"},
@@ -170,16 +171,25 @@ for network, dial, host, other_dial, other_host in (
                     if isinstance(node, ast.ImportFrom) and node.module:
                         modules.add(node.module.rsplit(".", 1)[-1])
                     if "vault" in modules:
-                        self.assertIn(path.name, ("key_dialog.py", "mexc_dialog.py"))
+                        self.assertIn(path.name, ("key_dialog.py", "mexc_dialog.py", "trade_dialog.py"))
                     if "key_dialog" in modules:
-                        self.assertIn(path.name, ("ui.py", "mexc_dialog.py"))
+                        self.assertIn(path.name, ("ui.py", "mexc_dialog.py", "trade_dialog.py"))
+                    if "trading" in modules:
+                        self.assertEqual(path.name, "trade_dialog.py")
+                    if "trade_dialog" in modules:
+                        self.assertEqual(path.name, "ui.py")
+                    if {"order_json", "_request"} & modules:
+                        self.assertIn(path.name, ("mexc_trade.py", "nonkyc_trade.py"))
                     for prefix in ("mexc", "nonkyc"):
+                        trade = f"{prefix}_trade.py"
+                        if f"{prefix}_trade" in modules:
+                            self.assertEqual(path.name, "trading.py")
                         if f"{prefix}_http" in modules:
-                            self.assertIn(path.name, (f"{prefix}_feed.py", "mexc_dialog.py"))
+                            self.assertIn(path.name, (f"{prefix}_feed.py", "mexc_dialog.py", trade))
                         if f"{prefix}_feed" in modules:
-                            self.assertEqual(path.name, "worker.py")
+                            self.assertIn(path.name, ("worker.py", trade))
                         if {f"{prefix}_network", f"{prefix}_socket"} & modules:
-                            self.assertIn(path.name, (f"{prefix}_http.py", f"{prefix}_feed.py"))
+                            self.assertIn(path.name, (f"{prefix}_http.py", f"{prefix}_feed.py", trade))
                     if "read_account" in modules:
                         self.assertEqual(path.name, "mexc_dialog.py")
                     if "mexc_dialog" in modules:

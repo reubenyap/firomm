@@ -1,4 +1,4 @@
-"""Shared response limits and data types for read-only exchange requests."""
+"""Bounded HTTPS responses for fixed exchange routes."""
 
 import json
 import ssl
@@ -79,12 +79,49 @@ def _invalid_number(_):
 
 
 def read_json(open_connection, path, headers, *, error, defer_reads, account_time):
-    """Each reader supplies its own fixed TLS destination and approved GET path."""
+    return _request(open_connection, path, headers, error, defer_reads, account_time, "GET", None)
+
+
+def order_json(
+    open_connection,
+    path,
+    headers,
+    *,
+    error,
+    defer_reads,
+    account_time,
+    method,
+    body=None,
+    submission=None,
+):
+    """Only the single-order transports can submit or cancel. Never follow redirects or retry."""
+    route = path.partition("?")[0]
+    if (error.venue, method, route) not in {
+        ("MEXC", "POST", "/api/v3/order"),
+        ("MEXC", "DELETE", "/api/v3/order"),
+        ("NonKYC", "POST", "/api/v2/createorder"),
+        ("NonKYC", "POST", "/api/v2/cancelorder"),
+    }:
+        raise error("Unsupported order operation.")
+    creating = method == "POST" and route != "/api/v2/cancelorder"
+    if creating != (submission is not None):
+        raise error("Invalid order submission guard.")
+    return _request(
+        open_connection, path, headers, error, defer_reads, account_time, method, body, submission
+    )
+
+
+def _request(
+    open_connection, path, headers, error, defer_reads, account_time, method, body, submission=None
+):
+    sending = submission is not None
     started = time.monotonic()
 
     def remaining():
         seconds = 5 - (time.monotonic() - started)
-        if account_time:
+        if sending:
+            seconds = min(seconds, submission.send_time())
+        elif account_time:
             seconds = min(seconds, account_time())
         if not 0 < seconds <= 5:
             raise error(f"{error.venue} read timed out.")
@@ -94,8 +131,18 @@ def read_json(open_connection, path, headers, *, error, defer_reads, account_tim
         remaining()
         with closing(open_connection(remaining)) as connection:
             connection.remaining = remaining
+            if sending:
+                # Establish TLS before marking the first possible order write.
+                # The socket also checks remaining() on each sendall.
+                connection.connect()
             remaining()
-            connection.request("GET", path, headers=headers)
+            if sending:
+                submission.post_attempted = True
+            if body is None:
+                connection.request(method, path, headers=headers)
+            else:
+                connection.request(method, path, body=body, headers=headers)
+            sending = False
             remaining()
             with connection.getresponse() as response:
                 # A canceled read can still receive a venue-wide cooldown

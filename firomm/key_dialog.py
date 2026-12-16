@@ -1,4 +1,4 @@
-"""The only UI that receives API fields. No worker, journal or network access."""
+"""Edit local API keys. Check unresolved orders before changing a trading key."""
 
 from pathlib import Path
 from unicodedata import normalize
@@ -18,8 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .model import VENUES
-from .vault import MIN_PHRASE, Entry, Vault, VaultError
+from .execution import TradingError, outstanding, pending
+from .vault import MIN_PHRASE, SLOTS, TRADING_SLOTS, Entry, Vault, VaultError, trading_slot
 
 
 def _field(name):
@@ -36,9 +36,9 @@ def _field(name):
 class KeyDialog(QDialog):
     def __init__(self, parent, profile: Path, venue: str, mode: str):
         super().__init__(parent)
+        self.profile = profile
         self.vault = Vault(profile)
         self.setWindowTitle(f"{mode}   /   Local API keys")
-        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 22, 22, 22)
         layout.setSpacing(14)
@@ -46,9 +46,9 @@ class KeyDialog(QDialog):
         heading.setObjectName("title")
         layout.addWidget(heading)
         info = QLabel(
-            "Saving stays local. Only Read account can use a saved MEXC or NonKYC key after "
-            "you unlock it again. Use a separate read-only key for each exchange. "
-            "Paper orders never leave this device."
+            "Choose MEXC or NonKYC for a read-only key. For Real trading, choose MEXC trading "
+            "or NonKYC trading and use a separate spot key with transfers and withdrawals "
+            "disabled. Saving stays local and never enables trading."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -78,14 +78,15 @@ class KeyDialog(QDialog):
         fields = QFormLayout(edit)
         fields.setContentsMargins(0, 0, 0, 0)
         self.venue = QComboBox()
-        self.venue.addItems(VENUES)
+        self.venue.addItems(SLOTS)
         self.venue.setCurrentText(venue)
         self.venue.currentIndexChanged.connect(self.load)
         fields.addRow("Exchange", self.venue)
         self.key = _field("API key")
-        self.secret = _field("Optional API secret")
+        self.secret = _field("API secret")
+        self.secret_label = QLabel()
         fields.addRow("API key", self.key)
-        fields.addRow("API secret (optional)", self.secret)
+        fields.addRow(self.secret_label, self.secret)
         self.show_values = QPushButton("Hold to reveal")
         self.show_values.pressed.connect(lambda: self.mask(False))
         self.show_values.released.connect(self.mask)
@@ -123,6 +124,7 @@ class KeyDialog(QDialog):
         self.timeout.timeout.connect(self.lock)
         for field in (self.phrase, self.confirm, self.key, self.secret):
             field.textEdited.connect(lambda: self.timeout.start())
+        self.setMinimumWidth(max(460, self.minimumSizeHint().width()))
         self.lock()
 
     def mask(self, hidden=True):
@@ -194,7 +196,11 @@ class KeyDialog(QDialog):
         if not self.vault.unlocked:
             return
         self.mask()
-        entry = self.vault.get(self.venue.currentText())
+        slot = self.venue.currentText()
+        title = "API secret (required)" if slot in TRADING_SLOTS else "API secret (optional)"
+        self.secret_label.setText(title)
+        self.secret.setAccessibleName(title)
+        entry = self.vault.get(slot)
         self.key.setText(entry.key if entry else "")
         self.secret.setText(entry.secret if entry else "")
         self.authorize.setChecked(False)
@@ -208,13 +214,22 @@ class KeyDialog(QDialog):
             return
         venue = self.venue.currentText()
         try:
-            if self.vault.get(venue) and not self.authorize.isChecked():
+            saved = self.vault.get(venue)
+            if saved and not self.authorize.isChecked():
                 raise VaultError("Confirm replacement or deletion first.")
+            order = pending(self.profile) if venue in TRADING_SLOTS else None
+            # Allow restoring a missing entry or correcting the matching key's secret.
+            if (
+                order
+                and trading_slot(order.venue) == venue
+                and (delete or order not in outstanding(self.profile, self.key.text()))
+            ):
+                raise VaultError("Resolve the order in Real trading before changing this key.")
             if delete:
                 self.vault.remove(venue)
             else:
                 self.vault.save(venue, Entry(self.key.text(), self.secret.text()))
-        except VaultError as exc:
+        except (VaultError, TradingError) as exc:
             if not self.vault.unlocked:
                 self.lock()
             self.status.setText(str(exc))

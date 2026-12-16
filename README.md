@@ -1,6 +1,8 @@
 # FIRO Paper Desk
 
-A FIRO/USDT paper trading app for Windows and macOS. It opens offline with three synthetic books and the Observe template. Eligible users can opt into MEXC or NonKYC prices, inspect a read-only account snapshot or compare the two markets. All strategy orders, fills and funds are simulated.
+FIRO Paper Desk is a FIRO/USDT spot trading app for Windows and macOS. **It starts offline in paper mode.** The separate **Real trading** window can place and cancel funded orders on **MEXC** or **NonKYC.io**, one venue per session. Connecting prices, reading an account, saving keys and starting a simulation never enable real trading.
+
+**Experimental.** Real orders can lose money and remain open after a disconnect. The trading clients have been tested against simulated exchange responses. No funded order or authenticated exchange session has been verified. Older downloads that show only the paper desk do not include this feature.
 
 FIRO Paper Desk is licensed under the [GNU General Public License, version 3 only](LICENSE). Third-party components retain their own licenses.
 
@@ -15,10 +17,30 @@ uv run --locked --offline python -m firomm
 
 To isolate a profile, append `--profile "$env:LOCALAPPDATA\FiroPractice"` in PowerShell or `--profile "$HOME/Library/Application Support/FiroPractice"` on macOS. Keep profiles on a local disk outside cloud-synced folders.
 
+## Real trading
+
+1. Stop the simulation and disconnect any public feed. Select **MEXC** or **NonKYC** in the bottom bar. The trading window fetches its own prices, rules, fees and balances.
+2. Under **API keys**, create or unlock the [encrypted vault](docs/operator.md#encrypted-api-keys). Choose **MEXC trading** or **NonKYC trading**, enter a dedicated key and secret, then **Save encrypted**. Keep transfers and withdrawals disabled. Use a separate key for **Read account**.
+3. Open **Real trading**. Choose a mode, set the FIRO amount, duration and maximum fee, then enter the price and size limits for that mode. Confirm your authorization and unlock the trading entry. **Preview real orders** makes signed reads only.
+4. Review the balances and limits. Within 60 seconds, type `TRADE MEXC` or `TRADE NonKYC` exactly as shown and click **Start real trading**. This authorizes the entire displayed session. The app rechecks the market before sending orders.
+5. Keep the app open and monitor the exchange. **Stop and cancel** or **F12** requests cancellation of this session's orders. Verify final fills and open orders on the venue. After an interrupted session, use **Resolve real orders** before starting again. The app never resumes trading on launch.
+
+| Mode | Real order behavior |
+| --- | --- |
+| Limit buy or Limit sell | One limit order. A marketable price can fill immediately. |
+| Buyback or Liquidation | Gradually buy or sell a target in FIRO. Each slice is bounded by a price ceiling or floor, per-order quantity and share of the best displayed level. |
+| Two-sided range | Quote a bid and ask around the midpoint inside a fixed price range. Set a cumulative FIRO cap per side, size per order, depth share and half-width. Either side may fill alone. |
+
+MEXC requires exactly `SPOT_ACCOUNT_READ`, `SPOT_DEAL_READ` and `SPOT_DEAL_WRITE`. Automated orders use `LIMIT_MAKER`. NonKYC requires read and trade permissions, which you must verify on the exchange. Its standard limits can take liquidity if the book moves. Confirm that your account agreement covers your location and strategy. See [MEXC terms](https://www.mexc.com/terms) and [NonKYC terms](https://nonkyc.io/legal/terms).
+
+Use a dedicated account with no other bots or orders. Paper lot protection, loss stops, virtual funds and presets do not carry over. There is no live arbitrage, leverage, transfer or withdrawal support. Read [limits and recovery](docs/operator.md#real-trading) before enabling trading.
+
+## Paper trading
+
 1. Leave Observe selected and choose **Set limits**, **Preview orders**, then **Start**. Observe never fills. The initial 1,000 USDT includes FIRO valued at the starting midpoint. Selling that FIRO into the simulated bids costs fees and consumes depth, so marked equity starts slightly lower.
 2. Choose **Stop and cancel bot orders**, then **New simulation** and **Protected range** to see simulated partial fills. A new simulation starts a separate virtual portfolio and retains the old journal.
 3. To simulate a gradual sale or purchase, choose [Liquidation or Buyback](docs/operator.md#liquidation-and-buyback). Set the amount, duration, price limit and maximum share of visible depth. These strategies can finish with some or all of the target unfilled.
-4. Press **F12** to stop all bot orders across the current profile. Check the Orders tab until reconciliation finishes. No stop sells your inventory.
+4. Press **F12** to stop the simulation. Check the paper Orders tab until reconciliation finishes. No stop sells your inventory.
 
 For [live paper trading](docs/operator.md#live-prices), choose **MEXC** or **NonKYC**, then **Connect**. Public prices need no key. Choose **Compare** to monitor both books in Scanner without starting a strategy. **Read account** uses a dedicated read-only key from the [encrypted vault](docs/operator.md#encrypted-api-keys) for the connected venue. NonKYC public data was checked on the exchange. Private account tests used synthetic responses.
 
@@ -51,7 +73,7 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 [@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroPaper/FiroPaper.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
 
-**Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** sends the selected API key and signed read requests to that exchange. The secret stays local. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
+**Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** and **Real trading** send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. The secret stays local. The profile contains an unencrypted real order journal, separate from the encrypted keys. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
 
 ### Prepare a release
 
