@@ -971,7 +971,9 @@ class Window(QMainWindow):
             if not self.journal_ok or not self.unresolved:
                 return
         venue = self.unresolved.venue if self.unresolved else self.feed_source.currentText()
-        dialog = self.real_dialog = TradeDialog(self.real_page, self.worker.profile, venue)
+        dialog = self.real_dialog = TradeDialog(
+            self.real_page, self.worker.profile, venue, self.worker.failed
+        )
         dialog.setWindowFlags(Qt.Widget)
         dialog.setMaximumWidth(850)
         self.real_layout.addWidget(dialog)

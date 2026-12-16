@@ -271,7 +271,8 @@ for network, dial, host, other_dial, other_host in (
                 worker.engine.tape.file.close.side_effect = OSError("disk full")
 
             with patch.object(worker, "loop", side_effect=fail_on_close):
-                worker.run()
+                worker.start()
+                worker.close()
             self.assertIn("disk full", worker.poll().message)
             with closing(Store(Path(tmp))) as reopened:
                 self.assertIsNone(reopened.read())

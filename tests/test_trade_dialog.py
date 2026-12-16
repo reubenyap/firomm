@@ -2,9 +2,11 @@
 
 import os
 import unittest
+from contextlib import closing
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
@@ -15,12 +17,25 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea
 
 from firomm import trade_dialog
 from firomm.execution import Market, Report, Ticket, TradingError, new_id, pending, reserve
-from firomm.model import Config, Rules, View
+from firomm.model import Command, Config, Rules, View
+from firomm.store import Store
 from firomm.trade_dialog import TradeDialog
 from firomm.ui import STYLE, Window
 from firomm.vault import Entry, Vault, trading_slot
 from firomm.worker import Worker
 from tests.test_vault import sample
+
+
+class HeartbeatTests(unittest.TestCase):
+    def test_refresh_checks_the_previous_beat_before_replacing_it(self):
+        with patch.object(trade_dialog, "time") as clock:
+            clock.monotonic.side_effect = [10, 12, 14, 17]
+            clock.time.side_effect = [100, 102, 104, 107]
+            control = trade_dialog._Control(Event())
+            self.assertFalse(control.is_set(heartbeat=True))
+            self.assertFalse(control.is_set(heartbeat=True))
+            self.assertTrue(control.is_set(heartbeat=True))
+            self.assertTrue(control.abort.is_set())
 
 
 class TradeDialogTests(unittest.TestCase):
@@ -72,7 +87,7 @@ class TradeDialogTests(unittest.TestCase):
         self.fail("Timed out waiting for real trading UI with fake exchange")
 
     def dialog(self, venue="MEXC"):
-        d = TradeDialog(None, self.profile, venue)
+        d = TradeDialog(None, self.profile, venue, Event())
         d.setStyleSheet(STYLE)
         self.addCleanup(self.close_dialog, d)
         d.show()
@@ -302,6 +317,26 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(w.real_dialog.isVisible())
         self.assertFalse(w.paper_page.isVisible())
         return w
+
+    def test_worker_failure_disarms_before_qt_polls_and_retains_profile_until_close(self):
+        w = self.open_desk()
+        d = w.real_dialog
+        self.preview(d)
+        d.confirm.setText("TRADE MEXC")
+        with patch.object(w.worker, "handle", side_effect=RuntimeError("disk error")):
+            w.worker.send(Command("pause"))
+            self.assertTrue(w.worker.failed.wait(3))
+        # Do not pump Qt until after trying to arm and acquire the same profile.
+        d.start.click()
+        self.assertFalse(d.control.confirm.is_set())
+        with self.assertRaisesRegex(RuntimeError, "Profile busy"):
+            Store(self.profile)
+        self.wait(lambda: w.view.status == "Error" and w.real_dialog is None)
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+        w.close()
+        w.worker.close()
+        with closing(Store(self.profile)):
+            self.assertIsNone(pending(self.profile))
 
     def test_real_is_default_and_venue_change_clears_the_draft_and_consent(self):
         w = self.open_desk()

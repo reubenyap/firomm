@@ -154,6 +154,8 @@ class Worker(Thread):
         self.commands = Queue()
         self._setup_beats = None
         self.views = Queue(maxsize=1)
+        self.failed = Event()
+        self._closing = Event()
         self.preview_digest = None
         self.request_id = 0
         self.request = None
@@ -224,6 +226,10 @@ class Worker(Thread):
         return market.book
 
     def send(self, command: Command):
+        if command.action == "close":
+            self._closing.set()
+        elif self.failed.is_set():
+            return
         # Record arrival on the UI thread. A long recording hash can keep
         # the worker from processing an otherwise healthy heartbeat queue.
         beats = self._setup_beats
@@ -408,24 +414,37 @@ class Worker(Thread):
                 state = store.read()
                 self.engine = Engine.recover(store, state) if state else Engine(Config(), session=0)
                 try:
-                    self.loop()
-                finally:
-                    if self.comparison:
-                        self.comparison.feed.stop()
-                    if self.market:
-                        self.market.feed.stop()
-                    self.engine.tape.close()
-        except Exception as exc:  # noqa: BLE001 - all worker failures must surface on the desk
-            config = self.engine.config if self.engine else Config()
-            message = f"Engine halted. {exc}"
-            if self.engine:
-                pending = [order.id for order in self.engine.broker.active]
-                if pending:
-                    message += " Unresolved orders " + ", ".join(pending) + "."
-                message += " Restart to reconcile the last saved state."
-            self.publish(
-                View("REPLAY" if config.replay else "PAPER", "Error", False, config, (), (), message)
-            )
+                    self._run_session()
+                except Exception as exc:  # noqa: BLE001 - stop trading before releasing the profile
+                    self._fail(exc)
+                    # Qt may still be handling an order or editing its key. Keep
+                    # the writer lock until the window has finished closing.
+                    self._closing.wait()
+        except Exception as exc:  # noqa: BLE001 - profile startup or close failure
+            self._fail(exc)
+
+    def _run_session(self):
+        try:
+            self.loop()
+        finally:
+            if self.comparison:
+                self.comparison.feed.stop()
+            if self.market:
+                self.market.feed.stop()
+            self.engine.tape.close()
+
+    def _fail(self, exc):
+        self.failed.set()
+        config = self.engine.config if self.engine else Config()
+        message = f"Engine halted. {exc}"
+        if self.engine:
+            pending = [order.id for order in self.engine.broker.active]
+            if pending:
+                message += " Unresolved orders " + ", ".join(pending) + "."
+            message += " Restart to reconcile the last saved state."
+        self.publish(
+            View("REPLAY" if config.replay else "PAPER", "Error", False, config, (), (), message)
+        )
 
     def loop(self):
         now = last = heartbeat = self.clock()

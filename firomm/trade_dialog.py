@@ -4,7 +4,7 @@ import re
 import time
 from decimal import Decimal as D
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
@@ -34,18 +34,27 @@ from .vault import Vault, VaultError, trading_slot
 class _Control:
     """A stalled or sleeping desktop must not leave an unattended submission loop."""
 
-    def __init__(self):
+    def __init__(self, worker_failed):
+        self.worker_failed = worker_failed
+        self._clock_lock = Lock()
         self.abort = Event()
         self.confirm = Event()
         self.events = Queue()
         self.beat = time.monotonic()
         self.offset = time.time() - self.beat
 
-    def is_set(self):
-        now = time.monotonic()
-        if not 0 <= now - self.beat < 3 or abs(time.time() - now - self.offset) > 3:
-            self.abort.set()
-        return self.abort.is_set()
+    def is_set(self, *, heartbeat=False):
+        with self._clock_lock:
+            now = time.monotonic()
+            if (
+                self.worker_failed.is_set()
+                or not 0 <= now - self.beat < 3
+                or abs(time.time() - now - self.offset) > 3
+            ):
+                self.abort.set()
+            elif heartbeat:
+                self.beat = now
+            return self.abort.is_set()
 
     def wait(self, seconds):
         until = time.monotonic() + seconds
@@ -108,8 +117,9 @@ _FIELDS = {
 
 
 class TradeDialog(QDialog):
-    def __init__(self, parent, profile, venue):
+    def __init__(self, parent, profile, venue, worker_failed):
         super().__init__(parent)
+        self.worker_failed = worker_failed
         self.profile, self.venue = profile, venue
         self.invalidated = False
         self.control = None
@@ -390,7 +400,7 @@ class TradeDialog(QDialog):
         except (TradingError, VaultError) as exc:
             self.status.setText(str(exc))
             return
-        self.control = _Control()
+        self.control = _Control(self.worker_failed)
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
@@ -427,8 +437,7 @@ class TradeDialog(QDialog):
     def receive(self):
         if not self.control:
             return
-        if not self.control.is_set():
-            self.control.beat = time.monotonic()
+        self.control.is_set(heartbeat=True)
         try:
             while self.control:
                 stage, message = self.control.events.get_nowait()
@@ -452,7 +461,7 @@ class TradeDialog(QDialog):
             self.halt()
 
     def invalidate(self):
-        """Do not allow another preview after the parent loses its profile lock."""
+        """Do not allow another preview after the profile worker fails."""
         self.invalidated = True
         self.reject()
 
