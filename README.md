@@ -21,9 +21,11 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
+**New in 0.5.0 for MEXC.** Use **Test MEXC** to check your trading key and account. Once you have entered a strategy, **Test order (no trade)** sends the first proposed order to [MEXC’s test endpoint](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/test-new-order). For a two-sided range it tests only the bid. Neither button can start a session. A successful test cannot verify fills or cancellation. Both actions require an unlocked trading key.
+
 1. Choose **MEXC** or **NonKYC** at the top of the Real trading screen. Switching exchanges clears the order fields and consent. If a previous real order is unresolved, the app opens recovery for its exchange first.
 2. Under **API keys**, create or unlock the [encrypted vault](docs/operator.md#encrypted-api-keys). Choose **MEXC trading** or **NonKYC trading**, enter a dedicated key and secret, then **Save encrypted**. Keep transfers and withdrawals disabled. Use a separate key for **Read account**.
-3. Choose a strategy, set the FIRO amount, duration and maximum fee, then enter the price and size limits for that mode. Confirm your authorization and unlock the trading entry. **Preview real orders** makes signed reads only.
+3. Choose a strategy, set the FIRO amount, duration and maximum fee, then enter the price and size limits for that mode. MEXC also requires a FIRO inventory range, a daily order value cap and a daily loss stop. Choose these amounts yourself and check the [UTC limits](docs/operator.md#mexc-diagnostics-and-daily-limits) before starting. Confirm your authorization and unlock the trading entry. **Preview real orders** makes signed reads only.
 4. Review the balances and limits. Within 60 seconds, type `TRADE MEXC` or `TRADE NonKYC` exactly as shown and click **Start real trading**. This authorizes the entire displayed session. The app rechecks the market before sending orders.
 5. Keep the app open and monitor the exchange. **Stop and cancel** or **F12** requests cancellation of this session's orders. Verify final fills and open orders on the venue. After an interruption, use **Check status** or **Cancel pending** to resolve the previous orders before starting again.
 
@@ -35,7 +37,7 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 MEXC requires exactly `SPOT_ACCOUNT_READ`, `SPOT_DEAL_READ` and `SPOT_DEAL_WRITE`. Automated orders use `LIMIT_MAKER`. NonKYC requires read and trade permissions, which you must verify on the exchange. Its standard limits can take liquidity if the book moves. Confirm that your account agreement covers your location and strategy. See [MEXC terms](https://www.mexc.com/terms) and [NonKYC terms](https://nonkyc.io/legal/terms).
 
-Use a dedicated account with no other bots or orders. Paper lot protection, loss stops, virtual funds and presets do not carry over. There is no live arbitrage, leverage, transfer or withdrawal support. Read [limits and recovery](docs/operator.md#real-trading) before enabling trading.
+Use one profile per dedicated account, with no other bots, orders or transfers. MEXC checks individual fills and fees against the order journal and checks balances again before placing new orders. Its daily limits persist across sessions in this profile. NonKYC retains the existing per-session controls and cumulative fill tracking. Paper settings and lot protections do not carry over. There is no live arbitrage, leverage, transfer or withdrawal support. Read [limits and recovery](docs/operator.md#real-trading) before enabling trading.
 
 ## Paper trading
 
@@ -77,11 +79,11 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 [@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroMM/FiroMM.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
 
-**Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** and **Real trading** send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. The secret stays local. The profile contains an unencrypted real order journal, separate from the encrypted keys. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
+**Privacy policy.** The desk starts offline and sends no telemetry. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Read account** and **Real trading** send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. The secret stays local. The unencrypted order journal contains financial history, including MEXC trade identifiers, fees, balances and risk limits. API keys stay in the separate encrypted vault. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy) and [NonKYC](https://nonkyc.io/legal/privacy). The build service receives release artifacts, never your profile or vault.
 
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.4.1` matching the version in `pyproject.toml`. A push of a `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+After the intended commit passes on `main`, push a version tag such as `v0.5.0` matching the version in `pyproject.toml`. A push of a `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
 With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. If any archive changes, regenerate `SHA256SUMS` and update the draft.
 
