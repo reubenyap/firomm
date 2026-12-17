@@ -1,10 +1,10 @@
 # FIRO/USDT venue capabilities
 
-Updated 17 December 2026. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy remains offline.
+Updated 18 December 2026. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy remains offline.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
-| MEXC · `FIROUSDT` | [Spot pair](https://www.mexc.com/exchange/FIRO_USDT). Availability is checked at connection. | Public Protobuf depth and prints, REST bridge, optional signed account reads | Authorized operators can separately enable spot limit orders and individual cancellation. No cross-market execution or live recording. |
+| MEXC · `FIROUSDT` | [Spot pair](https://www.mexc.com/exchange/FIRO_USDT). Availability is checked at connection. | Public Protobuf depth and prints, REST bridge, optional signed account reads, simulated cancellation and recovery across UTC days | Authorized operators can separately enable spot limit orders and individual cancellation. No cross-market execution or live recording. |
 | Biconomy.com · `FIRO_USDT` | [V3](https://biconomy.zendesk.com/hc/en-us/articles/57902268201497-Biconomy-com-API-Documentation-Update-Announcement) describes LIMIT and MARKET. Current pair status unverified. | V3 metadata, base and quote minimums and full REST depth responses | Fixtures and permitted local files. No API approval supplied. |
 | NonKYC.io · `FIRO/USDT` | [REST v2](https://api.nonkyc.io/openapi.json) and [WebSocket](https://api.nonkyc.io/wsapi.json) publish market rules, depth and trades. | Public FIRO/USDT metadata, depth and subscription snapshots on the exchange. Synthetic deltas, trade updates and signed account reads in tests. | Authorized users may opt into prices, account reads or separate real spot limit orders and cancellation. No live recording or redistribution. Check [terms](https://nonkyc.io/legal/terms) before use. |
 
