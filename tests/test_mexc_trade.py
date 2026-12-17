@@ -15,10 +15,21 @@ from urllib.parse import parse_qs
 
 from firomm import live_limits, mexc_trade, venues
 from firomm import mexc_http as api
-from firomm.execution import Fill, Report, Ticket, TradingError, history, outstanding
+from firomm.execution import (
+    Fill,
+    Report,
+    Ticket,
+    TradingError,
+    can_verify,
+    history,
+    last_report,
+    outstanding,
+    reconcile,
+    reserve,
+)
 from firomm.mexc_trade import Client, MexcError
 from firomm.model import EPOCH
-from firomm.trading import Plan, Session
+from firomm.trading import Plan, Session, resolve
 from tests.test_mexc_http import sample
 
 BUY = Ticket("MEXC", "buy", D(".54"), D(10), "FD" + "a" * 24)
@@ -617,10 +628,8 @@ class TradingTests(unittest.TestCase):
                 self.client.fills(SELL, report)
         self.assertFalse(self.writes())
 
-    def test_range_session_cancels_both_legs_before_settling_late_fills(self):
-        profile = Path(self.enterContext(TemporaryDirectory()))
-        limits = live_limits.Limits(D(50), D(150), D(100), D(5))
-        plan = Plan(
+    def range_plan(self):
+        return Plan(
             "MEXC",
             "Two-sided range",
             D(10),
@@ -631,8 +640,42 @@ class TradingTests(unittest.TestCase):
             lower=D(".50"),
             upper=D(".60"),
             width=D(100),
-            limits=limits,
+            limits=live_limits.Limits(D(50), D(150), D(100), D(5)),
         )
+
+    def test_newer_bid_fill_prevents_ask_even_when_account_totals_are_unchanged(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+
+        def exchange(method, path, **kwargs):
+            if method == "POST":
+                (ticket,) = outstanding(profile)
+                row = order(ticket)
+                # The POST and lookup see no fills. During preflight of the
+                # ask the balance response precedes a fill seen by openOrders.
+                self.orders.extend((row, row, TimeoutError()))
+                self.data["openOrders"] = [
+                    dict(
+                        row,
+                        status="PARTIALLY_FILLED",
+                        executedQty="0.5",
+                        cumulativeQuoteQty=str(ticket.price * D("0.5")),
+                    )
+                ]
+
+        self.http.request.side_effect = exchange
+        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
+        # Even when the cleanup query times out, preserve the observed partial.
+        with self.assertRaises(TradingError):
+            session.run()
+        (bid,) = outstanding(profile)
+        self.assertEqual(bid.side, "buy")
+        self.assertEqual(last_report(profile, bid).filled, D("0.5"))
+        self.assertFalse(can_verify(profile, bid))
+        self.assertEqual([c.args[0] for c in self.writes()], ["POST"])
+
+    def test_range_session_cancels_both_legs_before_settling_late_fills(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        plan = self.range_plan()
         tickets = {}
 
         def exchange(method, path, **kwargs):
@@ -688,7 +731,7 @@ class TradingTests(unittest.TestCase):
         self.data["openOrders"].clear()
         self.data["account"]["balances"][1]["free"] = "90.020"
         market = Client(self.entry, Event()).preflight()
-        exposure = live_limits.assess(profile, limits, market, (), D(".001"))
+        exposure = live_limits.assess(profile, plan.limits, market, (), D(".001"))
         self.assertEqual((exposure.firo, exposure.usdt, exposure.used), (104, D("93.020"), D("2.20")))
 
     def test_cancel_matches_original_ticket_and_rechecks_late_fills(self):
@@ -718,6 +761,93 @@ class TradingTests(unittest.TestCase):
         self.assertTrue(self.client.cancel(BUY).terminal)
         self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
         self.assertEqual(self.http.request.call_args.args[0], "GET")
+
+    def test_cancel_stores_partial_before_delete_and_rejects_changed_quote(self):
+        for failure in (
+            TimeoutError(),
+            order(status="PARTIALLY_CANCELED", executedQty="2", cumulativeQuoteQty="1.04"),
+        ):
+            with self.subTest(failure=type(failure)), TemporaryDirectory() as folder:
+                self.http.reset_mock()
+                profile = Path(folder)
+                reserve(profile, BUY, self.entry.key)
+                partial = order(status="PARTIALLY_FILLED", executedQty="2", cumulativeQuoteQty="1.08")
+                self.orders.extend((partial, {}, failure))
+                self.data["myTrades"] = [trade(price="0.52", quoteQty="1.04")]
+                with self.assertRaises(TradingError):
+                    resolve(profile, self.entry, "MEXC", cancel=True)
+                self.assertEqual([c.args[0] for c in self.writes()], ["DELETE"])
+                self.assertFalse(can_verify(profile, BUY))
+                self.assertEqual(
+                    last_report(profile, BUY),
+                    Report("MEXC123", D(2), False, "PARTIALLY_FILLED", D("1.08")),
+                )
+                self.orders.append(dict(partial, status="PARTIALLY_CANCELED"))
+                self.data["myTrades"] = [trade()]
+                resolve(profile, self.entry, "MEXC", cancel=False)
+                self.assertFalse(outstanding(profile))
+                self.assertIn("1.08 USDT gross", history(profile))
+
+    def test_quote_errors_keep_hold_without_preventing_cancellation(self):
+        for quote in (None, "0", "bad", "1.04"):
+            with self.subTest(quote=quote), TemporaryDirectory() as folder:
+                self.http.reset_mock()
+                profile = Path(folder)
+                reserve(profile, BUY, self.entry.key)
+                if quote == "1.04":
+                    reconcile(
+                        profile, BUY, Report("MEXC123", D(2), False, "PARTIALLY_FILLED", D("1.08"))
+                    )
+                self.orders.extend(
+                    (order(status="PARTIALLY_FILLED", executedQty="2", cumulativeQuoteQty=quote), {})
+                )
+                with self.assertRaises(TradingError):
+                    resolve(profile, self.entry, "MEXC", cancel=True)
+                (call,) = self.writes()
+                self.assertEqual(call.args[0], "DELETE")
+                self.assertIn("orderId=MEXC123&", call.args[1])
+                self.assertEqual(last_report(profile, BUY).filled, D(2))
+                self.assertFalse(can_verify(profile, BUY))
+
+    def test_lost_lookup_retains_ack_identity_for_cancel_and_second_preflight(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, BUY, self.entry.key)
+        ack = order()
+        for field in ("status", "executedQty", "clientOrderId"):
+            del ack[field]
+        self.orders.extend((ack, TimeoutError()))
+        with self.assertRaises(MexcError):
+            client.submit(BUY)
+        self.assertEqual(last_report(profile, BUY), Report("MEXC123", D(0), False, "Unknown"))
+        changed = order(orderId="MEXC456")
+        self.data["openOrders"] = [changed]
+        with self.assertRaises(TradingError):
+            client.preflight(allow=BUY)
+        self.orders.append(changed)
+        with self.assertRaises(MexcError):
+            client.cancel(BUY)
+        self.assertEqual([c.args[0] for c in self.writes()], ["POST"])
+        self.assertEqual(last_report(profile, BUY).order_id, "MEXC123")
+
+    def test_lost_lookup_does_not_erase_positive_ack_quantity(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, BUY, self.entry.key)
+        self.orders.extend(
+            (
+                order(status="PARTIALLY_FILLED", executedQty="2", cumulativeQuoteQty="1.08"),
+                TimeoutError(),
+            )
+        )
+        with self.assertRaises(MexcError):
+            client.submit(BUY)
+        self.assertFalse(can_verify(profile, BUY))
+        self.assertEqual(
+            last_report(profile, BUY), Report("MEXC123", D(2), False, "PARTIALLY_FILLED", D("1.08"))
+        )
 
     def test_missing_or_conflicting_identity_blocks_cancel(self):
         for invalid in (

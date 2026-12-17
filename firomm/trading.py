@@ -7,9 +7,11 @@ from threading import Event
 
 from . import live_limits, mexc_trade, nonkyc_trade
 from .execution import (
+    BookRejected,
     Ticket,
     TradingError,
     amount,
+    last_report,
     mark_unsent,
     new_id,
     outstanding,
@@ -20,7 +22,7 @@ from .execution import (
 )
 from .model import LIVE_VENUES
 from .reads import ReadError
-from .risk import BP, ZERO, accounting_precision, down
+from .risk import BP, ZERO, accounting_precision, down, up
 from .strategy import prices
 
 CLIENTS = {"MEXC": mexc_trade.Client, "NonKYC": nonkyc_trade.Client}
@@ -28,6 +30,7 @@ MODES = ("Limit buy", "Limit sell", "Buyback", "Liquidation", "Two-sided range")
 # Leave the venue request windows clear for emergency cancellation.
 INTERVAL = 12
 CYCLE = 3 * INTERVAL
+OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
 
 
 @dataclass(frozen=True)
@@ -167,25 +170,41 @@ def _zero():
     return {"buy": ZERO, "sell": ZERO}
 
 
-def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False):
-    risk = None
-    if plan.venue == "MEXC" and profile is not None:
+def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, initial=True):
+    check_limits = plan.venue == "MEXC" and profile is not None
+    try:
+        orders = checked = plan.quotes(market, filled, elapsed)
+        if initial and not orders:
+            # A paced first slice can be below the exchange minimum. Check
+            # whether even one tradable slice can fit the proposed policy.
+            eventual = plan.quotes(market, filled, plan.minutes * 60)
+            if not eventual:
+                raise TradingError("Order cap or visible depth is below the exchange minimum.")
+            if check_limits and not plan.paired:
+                (ticket,) = eventual
+                rules = market.rules
+                minimum = up(max(rules.step, rules.min_qty, rules.min_value / ticket.price), rules.step)
+                checked = (replace(ticket, qty=minimum),)
+    except TradingError:
         # A range or funding rejection must not hide a measured daily loss.
-        risk = live_limits.assess(profile, plan.limits, market, (), plan.fee_pct / 100, commit=commit)
-    orders = plan.quotes(market, filled, elapsed)
-    if risk and orders:
-        risk = replace(risk, orders=orders)
-        risk.check(market.bid)
+        if check_limits:
+            live_limits.assess(profile, plan.limits, market, (), plan.fee_pct / 100)
+        raise
+    risk = None
+    if check_limits:
+        # A waiting schedule can jump past the minimum on the next tick.
+        # Check existing stops now, but only save limits for an actual slice.
+        risk = live_limits.assess(
+            profile, plan.limits, market, checked, plan.fee_pct / 100, commit=commit and bool(orders)
+        )
+        if not orders:
+            risk = replace(risk, orders=())
     return orders, risk
 
 
 @accounting_precision
 def preview(plan, market, profile=None):
     orders, risk = _checked_quotes(plan, market, _zero(), 0, profile)
-    # A paced slice can initially be below the minimum. A permanent size or
-    # depth shortfall should be visible before the user arms the session.
-    if not orders and not plan.quotes(market, _zero(), plan.minutes * 60):
-        raise TradingError("Order cap or visible depth is below the exchange minimum.")
     limits = []
     if "buy" in plan.sides:
         limits.append(
@@ -225,8 +244,13 @@ def diagnose(entry, control, plan=None):
             f"higher maker or taker fee {market.fee * 100:f}%"
         ),
     ]
-    if market.total_firo is None or market.total_usdt is None:
-        result.append("Missing balance totals. Real orders are blocked.")
+    missing = [
+        asset
+        for asset, total in (("FIRO", market.total_firo), ("USDT", market.total_usdt))
+        if total is None
+    ]
+    if missing:
+        result.append(f"Missing {' and '.join(missing)} balance. Real orders are blocked.")
     if plan is not None:
         orders = plan.quotes(market, _zero(), 0)
         if not orders:
@@ -243,15 +267,23 @@ def diagnose(entry, control, plan=None):
     return "\n".join(result)
 
 
-def _settle(profile, entry, reports):
-    """Fetch after cancellation attempts so missing trades cannot strand the other leg."""
+def _client(venue, entry, stop, profile):
+    factory = CLIENTS[venue]
+    return factory(entry, stop, profile) if venue == "MEXC" else factory(entry, stop)
+
+
+def _settle(profile, entry, reports, *, possibly_live=False):
+    """Attempt both cancellations first. A live order always outranks a ledger error."""
     failed = False
     for ticket, report in reports:
         try:
-            fills = CLIENTS["MEXC"](entry, Event()).fills(ticket, report)
+            fills = _client("MEXC", entry, Event(), profile).fills(ticket, report)
             reconcile(profile, ticket, report, fills=fills)
         except Exception:  # noqa: BLE001 - keep the reservation, try every order
             failed = True
+    if possibly_live:
+        extra = " MEXC fills also need reconciliation." if failed else ""
+        raise TradingError(OPEN_WARNING + extra)
     if failed:
         raise TradingError("Unresolved MEXC fills. Check trades and retry Check status.")
 
@@ -261,19 +293,23 @@ def resolve(profile, entry, venue, *, cancel):
     tickets = outstanding(profile, entry.key)
     if not tickets or any(t.venue != venue for t in tickets):
         raise TradingError("No matching unresolved orders in this profile.")
-    failed = False
+    possibly_live = False
     reports = []
     for ticket in tickets:
         try:
-            client = CLIENTS[venue](entry, Event())
-            report = client.cancel(ticket) if cancel else client.query(ticket)
-            reconcile(profile, ticket, report)
+            # Final order reports outlive the venue's order lookup window.
+            report = last_report(profile, ticket) if venue == "MEXC" else None
+            if report is None or not report.terminal:
+                client = _client(venue, entry, Event(), profile)
+                report = client.cancel(ticket) if cancel else client.query(ticket)
+                reconcile(profile, ticket, report)
+            possibly_live |= not report.terminal
             if venue == "MEXC" and report.filled:
                 reports.append((ticket, report))
         except Exception:  # noqa: BLE001 - preserve both reservations on uncertainty
-            failed = True
-    _settle(profile, entry, reports)
-    if failed or pending(profile):
+            possibly_live = True
+    _settle(profile, entry, reports, possibly_live=possibly_live)
+    if pending(profile):
         raise TradingError("Order still open or unknown. Check the exchange and reconcile again.")
 
 
@@ -289,9 +325,11 @@ class Session:
         self.exposure = None
         self.day = preview_ms // live_limits.DAY_MS if preview_ms is not None else None
         self.midnight = None
-        self.client = CLIENTS[plan.venue]
         self.bounds = (plan.lower, plan.upper) if plan.paired else None
         self.started = None
+
+    def _client(self, stop):
+        return _client(self.plan.venue, self.entry, stop, self.profile)
 
     def is_set(self):
         if self.midnight is not None and time.monotonic() >= self.midnight:
@@ -318,22 +356,29 @@ class Session:
             f"Filled {report.filled:f} FIRO"
         )
 
-    def _settle_reports(self):
+    def _settle_reports(self, *, possibly_live=False):
         reports, self.reports = self.reports, []
-        _settle(self.profile, self.entry, reports)
+        _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
+        return reports
 
     def _cleanup(self):
         failed = False
         for ticket in tuple(self.active.values()):
             try:
-                self._record(ticket, self.client(self.entry, Event()).cancel(ticket))
+                self._record(ticket, self._client(Event()).cancel(ticket))
             except Exception:  # noqa: BLE001 - still cancel the other side
                 failed = True
-        self._settle_reports()
-        if failed or self.active:
-            raise TradingError(
-                "Unresolved real order. Check the exchange and use Check status or Cancel pending."
-            )
+        self._settle_reports(possibly_live=failed or bool(self.active))
+
+    def _mark(self):
+        # Strip only the confirmed remainder. Keep original tickets intact for
+        # order lookup, cancellation and validating subsequent executions.
+        resting = self.exposure.orders if self.exposure else tuple(self.active.values())
+        bid, ask = self._client(self).prices(resting, self.bounds)
+        if self.exposure:
+            self.exposure.check(bid, profile=self.profile)
+        if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
+            raise TradingError("Range crossed. Stopping both quotes.")
 
     def _rest(self):
         polls = 0
@@ -342,28 +387,24 @@ class Session:
             polls += 1
             if not self.plan.manual and polls >= 2:
                 return
-            if self.plan.paired or self.exposure:
-                bid, ask = self.client(self.entry, self).prices(
-                    tuple(self.active.values()), self.bounds
-                )
-                if self.exposure:
-                    self.exposure.check(bid, profile=self.profile)
-                if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
-                    raise TradingError("Range crossed. Stopping both quotes.")
+            if self.plan.paired and not self.exposure:
+                self._mark()
             for ticket in tuple(self.active.values()):
-                client = self.client(self.entry, self)
+                client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
-                if (
-                    ticket.venue == "MEXC"
-                    and not report.terminal
-                    and report.filled > partials.get(ticket, ZERO)
-                ):
-                    fills = client.fills(ticket, report)
-                    reconcile(self.profile, ticket, report, fills=fills)
-                    partials[ticket] = report.filled
+                if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
+                    continue
+                fills = client.fills(ticket, report)
+                reconcile(self.profile, ticket, report, fills=fills)
+                partials[ticket] = report.filled
+                self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
+            if self.exposure and self.active and not self.is_set():
+                # A completed order leaves active even when it filled at
+                # submission. Settle it before marking the other side.
+                for ticket, report in self._settle_reports():
                     self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
-                    self.exposure.check(bid, profile=self.profile)
+                self._mark()
 
     def _observe(self, ticket, result):
         self._record(ticket, result)
@@ -386,12 +427,18 @@ class Session:
         return market
 
     def _cycle(self):
-        client = self.client(self.entry, self)
+        client = self._client(self)
         market = self._preflight(client)
         if self.is_set():
             return
         orders, self.exposure = _checked_quotes(
-            self.plan, market, self.filled, time.monotonic() - self.started, self.profile, commit=True
+            self.plan,
+            market,
+            self.filled,
+            time.monotonic() - self.started,
+            self.profile,
+            commit=True,
+            initial=self.plan.venue == "MEXC" and self.exposure is None,
         )
         if not orders:
             self.notify("Waiting for a tradable slice within the confirmed limits.")
@@ -402,7 +449,7 @@ class Session:
             allow = next(iter(self.active.values()), None)
             if index:
                 self._settle_reports()
-                client = self.client(self.entry, self)
+                client = self._client(self)
                 market = self._preflight(client, allow=allow, bounds=self.bounds)
                 if self.is_set():
                     return
@@ -458,6 +505,12 @@ class Session:
         while not self.is_set():
             try:
                 self._cycle()
+            except BookRejected as exc:
+                # Both the second preflight and a resting book can have a
+                # usable external bid even when the range guard refuses them.
+                if self.exposure:
+                    self.exposure.check(exc.bid, profile=self.profile)
+                raise
             finally:
                 self._cleanup()
             if self.plan.manual or any(

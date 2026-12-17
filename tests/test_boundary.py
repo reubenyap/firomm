@@ -22,7 +22,7 @@ from firomm.venues import demo, record
 from firomm.worker import Worker
 
 
-def disallowed_reference(node):
+def disallowed_reference(node, filename=None):
     """Catch direct imports, aliases, attributes and simple literal lookups."""
     if isinstance(node, ast.alias):
         name = node.name.rsplit(".", 1)[-1]
@@ -36,6 +36,8 @@ def disallowed_reference(node):
         name = node.value
     else:
         return False
+    if name == "mexc_order_test":
+        return filename != "mexc_trade.py"
     return name in {"__import__", "import_module", "modules", "QProcess", "QDesktopServices"}
 
 
@@ -95,6 +97,17 @@ for network, dial, host, other_dial, other_host in (
         ):
             with self.subTest(source=source):
                 self.assertTrue(any(map(disallowed_reference, ast.walk(ast.parse(source)))))
+
+    def test_order_test_helper_belongs_to_mexc_trading_only(self):
+        for source in (
+            "from .reads import mexc_order_test as check",
+            "from . import reads; reads.mexc_order_test()",
+            "getattr(reads, 'mexc_order_test')",
+        ):
+            with self.subTest(source=source):
+                tree = ast.parse(source)
+                self.assertTrue(any(disallowed_reference(n, "engine.py") for n in ast.walk(tree)))
+                self.assertFalse(any(disallowed_reference(n, "mexc_trade.py") for n in ast.walk(tree)))
 
     def test_desktop_imports(self):
         # The execution engine has no transports or access to API credentials.
@@ -164,7 +177,9 @@ for network, dial, host, other_dial, other_host in (
         for path in Path(firomm.__file__).parent.rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf8"))
             for node in ast.walk(tree):
-                self.assertFalse(disallowed_reference(node), (path, getattr(node, "lineno", None)))
+                self.assertFalse(
+                    disallowed_reference(node, path.name), (path, getattr(node, "lineno", None))
+                )
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     modules = {item.name.rsplit(".", 1)[-1] for item in node.names}
                     self.assertNotIn("*", modules, path)
@@ -178,8 +193,6 @@ for network, dial, host, other_dial, other_host in (
                         self.assertEqual(path.name, "trade_dialog.py")
                     if "trade_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
-                    if "mexc_order_test" in modules:
-                        self.assertEqual(path.name, "mexc_trade.py")
                     if {"order_json", "_request"} & modules:
                         self.assertIn(path.name, ("mexc_trade.py", "nonkyc_trade.py"))
                     for prefix in ("mexc", "nonkyc"):

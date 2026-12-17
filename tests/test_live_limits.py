@@ -1,6 +1,7 @@
 """MEXC order recovery, exact fills and UTC limits using isolated journals."""
 
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -19,14 +20,15 @@ from firomm.execution import (
     can_verify,
     history,
     new_id,
+    outside_book,
     outstanding,
     pending,
     reconcile,
     reserve,
     verify_closed,
 )
-from firomm.live_limits import DAY_MS, Limits, assess, saved
-from firomm.model import EPOCH
+from firomm.live_limits import DAY_MS, BalanceMismatch, Limits, assess, confirm_balances, saved
+from firomm.model import EPOCH, Book
 from firomm.trading import Session, preview, resolve
 from firomm.vault import Entry
 from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, report
@@ -63,14 +65,21 @@ class JournalTests(unittest.TestCase):
             self.assertIn("Awaiting fills", history(self.profile))
             self.assertFalse(can_verify(self.profile, self.ticket))
             self.assertEqual(pending(self.profile), self.ticket)
-            with self.assertRaises(TradingError):
+            with self.assertRaisesRegex(TradingError, "Known MEXC fills"):
                 verify_closed(
-                    self.profile, self.entry.key, self.ticket, "CLOSED " + self.ticket.client_id
+                    self.profile,
+                    self.entry.key,
+                    self.ticket,
+                    "CLOSED " + self.ticket.client_id,
+                    server_ms=EPOCH,
+                    sampled_at=time.monotonic(),
                 )
+            self.assertEqual(pending(self.profile), self.ticket)
         resolve(self.profile, self.entry, "MEXC", cancel=False)
         self.assertIsNone(pending(self.profile))
         self.client.submit.assert_not_called()
         self.client.cancel.assert_not_called()
+        self.client.query.assert_called_once_with(self.ticket)
         self.assertIn("2.73 USDT gross, fees 0.002 FIRO, 0.003 USDT", history(self.profile))
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM mexc_fills").fetchone()[0], 2)
@@ -218,6 +227,7 @@ class JournalTests(unittest.TestCase):
             self.ticket,
             "CLOSED " + self.ticket.client_id,
             server_ms=EPOCH,
+            sampled_at=time.monotonic(),
         )
         with self.assertRaisesRegex(TradingError, "Manual closure"):
             self.assess()
@@ -236,6 +246,7 @@ class JournalTests(unittest.TestCase):
                     self.ticket,
                     "CLOSED " + self.ticket.client_id,
                     server_ms=EPOCH + DAY_MS,
+                    sampled_at=time.monotonic(),
                 )
                 self.assertEqual(saved(profile), previous)
                 self.assertIsNone(pending(profile))
@@ -327,6 +338,7 @@ class JournalTests(unittest.TestCase):
     def test_active_stop_cancels_and_remains_latched_across_sessions(self):
         self.client.preflight.return_value = BOOK
         self.client.submit.side_effect = report
+        self.client.query.side_effect = report
         self.client.prices.return_value = (D(".44"), D(".45"))
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         with (
@@ -422,6 +434,252 @@ class JournalTests(unittest.TestCase):
             self.assess(
                 replace(BOOK, total_firo=D(102), usdt=D("98.88"), total_usdt=D("98.88")), plan.limits
             )
+
+    def test_outside_range_latches_external_bid_on_both_checks(self):
+        plan = replace(RANGE, venue="MEXC", limits=LIMITS)
+        self.client.submit.side_effect = self.client.query.side_effect = report
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+
+        def cross(active, bounds, *, own_ask_only=False):
+            bid = (active[0].price, active[0].qty)
+            asks = ((D(".55"), D(100)),)
+            if len(active) == 2:
+                asks = ((active[1].price, active[1].qty),)
+                if not own_ask_only:
+                    asks += ((D(".56"), D(100)),)
+            outside_book(Book("MEXC", (bid, (D(".44"), D(100))), asks, EPOCH), active, bounds)
+            self.fail("Expected range refusal")
+
+        for first, missing in ((True, False), (False, False), (False, True)):
+            with self.subTest(second_preflight=first, missing_ask=missing), TemporaryDirectory() as td:
+                profile = Path(td)
+                self.client.preflight.side_effect = lambda allow=None, bounds=None, first=first: (
+                    cross((allow,), bounds) if allow and first else BOOK
+                )
+                self.client.prices.side_effect = lambda active, bounds, missing=missing: cross(
+                    active, bounds, own_ask_only=missing
+                )
+                with (
+                    patch.object(Session, "_wait", return_value=True),
+                    self.assertRaisesRegex(TradingError, "Daily loss"),
+                ):
+                    Session(profile, self.entry, plan, Event(), Mock()).run()
+                self.assertEqual(self.client.cancel.call_count, 1 if first else 2)
+                self.assertIsNone(pending(profile))
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    preview(plan, BOOK, profile)
+                self.client.reset_mock()
+
+    def test_partial_at_submission_is_in_first_loss_mark(self):
+        for side, price, bid, stop, breached in (
+            ("buy", ".54", ".50", 5, True),
+            ("sell", ".56", ".4495", 10, False),
+        ):
+            with self.subTest(side=side), TemporaryDirectory() as td:
+                profile = Path(td)
+                plan = replace(
+                    MANUAL,
+                    mode="Limit " + side,
+                    limit=D(price),
+                    limits=replace(LIMITS, loss_usdt=D(stop)),
+                )
+                self.client.preflight.return_value = BOOK
+                self.client.submit.side_effect = self.client.query.side_effect = lambda t: report(t, 2)
+                self.client.cancel.side_effect = lambda t: report(t, 2, terminal=True)
+                self.client.fills.side_effect = fills
+                self.client.prices.return_value = D(bid), D(".56")
+                session = Session(profile, self.entry, plan, Event(), Mock())
+                with patch.object(Session, "_wait", side_effect=[True, False]):
+                    if breached:
+                        with self.assertRaisesRegex(TradingError, "Daily loss"):
+                            session.run()
+                        with self.assertRaisesRegex(TradingError, "Daily loss"):
+                            preview(plan, BOOK, profile)
+                    else:
+                        session.run()
+                        latest = replace(
+                            BOOK, firo=D(98), total_firo=D(98), usdt=D("101.12"), total_usdt=D("101.12")
+                        )
+                        preview(plan, latest, profile)
+                self.assertIsNone(pending(profile))
+
+    def test_completed_ask_is_settled_before_marking_the_remaining_bid(self):
+        plan = replace(RANGE, venue="MEXC", limits=LIMITS)
+        self.client.preflight.return_value = BOOK
+        self.client.fills.side_effect = fills
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+        # Marking 100 FIRO at .4498 would stop the day. The 4 FIRO sale at
+        # .5555 covers even the remaining bid's worst case at this mark.
+        self.client.prices.return_value = D(".4498"), D(".56")
+
+        def completed_ask(t):
+            return report(t, t.qty, terminal=True) if t.side == "sell" else report(t)
+
+        for immediate in (True, False):
+            with self.subTest(immediate=immediate), TemporaryDirectory() as td:
+                profile = Path(td)
+                self.client.reset_mock()
+                self.client.submit.side_effect = completed_ask if immediate else report
+                self.client.query.side_effect = completed_ask
+                session = Session(profile, self.entry, plan, Event(), Mock())
+                with patch.object(Session, "_wait", side_effect=[True, False, False]):
+                    session.run()
+                (remaining,) = self.client.prices.call_args.args[0]
+                self.assertEqual(remaining.side, "buy")
+                self.assertEqual(session.exposure.firo, D(96))
+                self.assertEqual(session.exposure.usdt, D("102.222"))
+                self.client.fills.assert_called_once()
+                self.client.cancel.assert_called_once_with(remaining)
+                self.assertIsNone(pending(profile))
+                latest = replace(
+                    BOOK, firo=D(96), total_firo=D(96), usdt=D("102.222"), total_usdt=D("102.222")
+                )
+                preview(plan, latest, profile)
+
+    def test_resting_depth_uses_remainder_not_original_ticket(self):
+        plan = replace(MANUAL, limit=D(".54"), limits=replace(LIMITS, loss_usdt=D(5)))
+        self.client.preflight.return_value = BOOK
+        self.client.submit.side_effect = report
+        self.client.query.side_effect = lambda t: report(t, 4)
+        self.client.fills.side_effect = fills
+        self.client.cancel.side_effect = lambda t: report(t, 4, terminal=True)
+        book = Book("MEXC", ((D(".54"), D(3)), (D(".48"), D(100))), ((D(".56"), D(100)),), EPOCH)
+
+        def mark(active, bounds):
+            visible = outside_book(book, active, bounds)
+            self.assertEqual(visible.bids[0], (D(".54"), D(2)))
+            return visible.bids[0][0], visible.asks[0][0]
+
+        self.client.prices.side_effect = mark
+        with patch.object(Session, "_wait", side_effect=[True, True, False]):
+            self.session(plan).run()
+        self.assertEqual(self.client.prices.call_count, 2)
+        self.assertEqual(self.client.cancel.call_args.args[0].qty, 5)
+        self.assertIsNone(pending(self.profile))
+
+    def test_overnight_fill_must_be_in_balances_before_new_day(self):
+        limits = replace(LIMITS, max_firo=D(105))
+        self.assess(limits=limits)
+        reserve(self.profile, self.ticket, self.entry.key)
+        day = EPOCH + DAY_MS
+        late = replace(self.order, quote=D("2.80"))
+        trade = replace(fills(self.ticket, late)[0], time_ms=day + 1000)
+        reconcile(self.profile, self.ticket, late, fills=(trade,))
+        stale = replace(BOOK, server_ms=day + 4000)
+        newer = replace(stale, server_ms=day + 16000)
+        plan = replace(MANUAL, limits=limits)
+        with self.assertRaisesRegex(TradingError, "balances differ"):
+            preview(plan, stale, self.profile)
+        with self.assertRaisesRegex(TradingError, "balances differ"):
+            confirm_balances(self.profile, stale, newer)
+        self.client.preflight.return_value = newer
+        with self.assertRaisesRegex(TradingError, "balances differ"):
+            self.session(plan).run()
+        self.client.submit.assert_not_called()
+        current = replace(newer, total_firo=D(105), total_usdt=D("97.20"), usdt=D("97.20"))
+        with self.assertRaisesRegex(TradingError, "inventory"):
+            preview(plan, current, self.profile)
+        self.assertEqual(self.assess(current, limits).used, D("2.80"))
+
+    def test_explicit_transfer_confirmation_cannot_reset_a_started_day(self):
+        self.assess()
+        changed = replace(BOOK, total_firo=D(102))
+        with self.assertRaisesRegex(TradingError, "current MEXC day"):
+            confirm_balances(self.profile, changed, replace(changed, server_ms=EPOCH + 12_000))
+        day = replace(changed, server_ms=EPOCH + DAY_MS)
+        with self.assertRaises(BalanceMismatch):
+            self.assess(day, commit=False)
+        for invalid in (
+            day,
+            replace(day, server_ms=EPOCH + 2 * DAY_MS),
+            replace(day, server_ms=day.server_ms + 12000, total_firo=D(101)),
+        ):
+            with self.assertRaisesRegex(TradingError, "changed"):
+                confirm_balances(self.profile, day, invalid)
+        later = replace(day, server_ms=day.server_ms + 12000)
+        reserve(self.profile, self.ticket, self.entry.key)
+        with self.assertRaisesRegex(TradingError, "pending"):
+            confirm_balances(self.profile, day, later)
+        reconcile(self.profile, self.ticket, Report("ex1", D(0), True, "CANCELED"))
+        confirm_balances(self.profile, day, later)
+        with self.assertRaisesRegex(TradingError, "balances differ"):
+            self.assess(replace(later, total_firo=D(109)))
+        self.assertEqual(self.assess(later).firo, D(102))
+
+    def test_untradable_paced_order_does_not_lock_policy(self):
+        plan = replace(
+            MANUAL, mode="Buyback", minutes=60, clip=D(5), participation=D(10), limit=D(".54")
+        )
+        self.client.preflight.return_value = BOOK
+        for limits in (replace(LIMITS, daily_usdt=D(".5")), replace(LIMITS, max_firo=D(101))):
+            impossible = replace(plan, limits=limits)
+            with self.assertRaises(TradingError):
+                preview(impossible, BOOK, self.profile)
+            with self.assertRaises(TradingError):
+                self.session(impossible).run()
+            self.assertIsNone(saved(self.profile))
+        self.client.submit.assert_not_called()
+        # The entire clip need not fit today as long as a valid smaller slice can.
+        self.assertIn(
+            "Waiting",
+            preview(replace(plan, limits=replace(LIMITS, daily_usdt=D("1.10"))), BOOK, self.profile),
+        )
+
+    def test_paced_order_can_jump_past_minimum_without_locking_unusable_cap(self):
+        plan = replace(
+            MANUAL,
+            mode="Buyback",
+            minutes=5,
+            clip=D(5),
+            participation=D(10),
+            limit=D(".54"),
+            limits=replace(LIMITS, daily_usdt=D("1.01")),
+        )
+        # The minimum fits, but the first scheduled slice is 2 FIRO at t=84.
+        self.client.preflight.return_value = BOOK
+        self.assertIn("Waiting", preview(plan, BOOK, self.profile))
+        with patch.object(trading, "time") as clock:
+            clock.monotonic.return_value = 0
+            session = self.session(plan)
+
+            def advance():
+                clock.monotonic.return_value += trading.INTERVAL
+                return True
+
+            with (
+                patch.object(session, "_wait", side_effect=advance),
+                self.assertRaisesRegex(TradingError, "Daily MEXC limit"),
+            ):
+                session.run()
+            self.assertEqual(clock.monotonic.return_value, 84)
+        self.client.submit.assert_not_called()
+        self.assertIsNone(saved(self.profile))
+
+    def test_unconfirmed_cancel_takes_priority_over_missing_history(self):
+        plan = replace(RANGE, venue="MEXC", limits=LIMITS)
+        self.client.preflight.return_value = BOOK
+        self.client.submit.side_effect = report
+
+        def cancel(t):
+            if t.side == "sell":
+                raise TimeoutError
+            return report(t, 1, terminal=True)
+
+        self.client.cancel.side_effect = cancel
+        self.client.fills.side_effect = TimeoutError
+        with (
+            patch.object(Session, "_wait", return_value=False),
+            self.assertRaisesRegex(TradingError, "may still be live.*fills"),
+        ):
+            self.session(plan).run()
+        self.assertEqual(pending(self.profile).side, "sell")
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+        self.client.fills.side_effect = fills
+        resolve(self.profile, self.entry, "MEXC", cancel=True)
+        self.assertEqual(self.client.cancel.call_count, 3)
+        self.assertEqual(self.client.cancel.call_args.args[0].side, "sell")
+        self.client.query.assert_not_called()
+        self.assertIsNone(pending(self.profile))
 
     def test_manual_partial_snapshot_and_terminal_report_do_not_duplicate(self):
         self.client.preflight.return_value = BOOK

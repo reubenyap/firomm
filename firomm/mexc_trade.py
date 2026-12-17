@@ -5,12 +5,25 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import Context
+from dataclasses import replace
 from decimal import Decimal as D
 from urllib.parse import urlencode
 
 from . import mexc_http as api
 from . import venues
-from .execution import DAY_MS, Fill, Market, Report, Ticket, TradingError, outside_book, validate_ticket
+from .execution import (
+    DAY_MS,
+    Fill,
+    Market,
+    Report,
+    Ticket,
+    TradingError,
+    last_report,
+    outside_book,
+    reconcile,
+    record_identity,
+    validate_ticket,
+)
 from .mexc_feed import _rules
 from .mexc_http import MexcError
 from .model import MAX_FEED_AGE
@@ -41,7 +54,7 @@ def _identifier(value):
     return str(value)
 
 
-def _identity(row, ticket):
+def _identity(row, ticket, entry):
     # The query documentation names the quantity Qty. Open orders and POST use origQty.
     if (
         row["symbol"] != api._PAIR
@@ -52,11 +65,15 @@ def _identity(row, ticket):
         or ("Qty" in row and _amount(row["Qty"]) != ticket.qty)
     ):
         raise MexcError("MEXC order does not match the submitted ticket.")
-    return _identifier(row["orderId"])
+    order_id = _identifier(row["orderId"])
+    if any(value in order_id for value in (entry.key, entry.secret)):
+        raise MexcError("Unexpected MEXC order ID.")
+    return order_id
 
 
-def _report(row, ticket):
-    order_id = _identity(row, ticket)
+def _order(row, ticket, entry):
+    """Identify an open order independently of the cumulative USDT amount."""
+    order_id = _identity(row, ticket, entry)
     status = row["status"]
     canceled = status in ("CANCELED", "PARTIALLY_CANCELED")
     original = row.get("origClientOrderId")
@@ -73,6 +90,10 @@ def _report(row, ticket):
         or (status in ("PARTIALLY_CANCELED", "PARTIALLY_FILLED") and 0 < filled < ticket.qty)
     ):
         raise MexcError("MEXC returned an inconsistent order status.")
+    return Report(order_id, filled, status not in ("NEW", "PARTIALLY_FILLED"), status)
+
+
+def _quote(row, filled):
     quote = None
     for field in ("cumulativeQuoteQty", "cummulativeQuoteQty"):
         if field in row:
@@ -80,7 +101,7 @@ def _report(row, ticket):
             if bool(value) != bool(filled) or (quote is not None and value != quote):
                 raise MexcError("Inconsistent MEXC quote total.")
             quote = value
-    return Report(order_id, filled, status not in ("NEW", "PARTIALLY_FILLED"), status, quote)
+    return quote
 
 
 def _book(rules, data):
@@ -93,7 +114,8 @@ def _book(rules, data):
 class Client:
     """One worker owns this client. A successful preflight permits at most one POST."""
 
-    def __init__(self, entry, cancelled):
+    def __init__(self, entry, cancelled, profile=None):
+        self._profile = profile
         self._entry = entry
         self._cancelled = cancelled
         self._ready = None
@@ -322,12 +344,17 @@ class Client:
             orders = self._get("openOrders")
             if allow is None:
                 clear = orders == []
+            elif isinstance(orders, list) and len(orders) == 1:
+                row = orders[0]
+                bid = _order(row, allow, self._entry)
+                clear = not bid.terminal
+                if clear:
+                    self._report(row, allow, bid, remember=True)
+                    if bid.filled:
+                        # The account read can precede a fill visible here.
+                        raise MexcError("Range bid partly filled before the ask. Check MEXC fills.")
             else:
-                clear = (
-                    isinstance(orders, list)
-                    and len(orders) == 1
-                    and not _report(orders[0], allow).terminal
-                )
+                clear = False
             if not clear:
                 raise MexcError("Resolve all other FIRO/USDT orders on MEXC before trading.")
             self._price_limits(info["symbols"][0])
@@ -351,14 +378,25 @@ class Client:
             self._ready = market, allow
             return market
 
+    def _report(self, row, ticket, order, *, remember=False):
+        try:
+            quote = _quote(row, order.filled)
+        except (ArithmeticError, ValueError):
+            if self._profile is not None and order.filled:
+                # Keep the known quantity. A bad total cannot establish finality.
+                reconcile(self._profile, ticket, replace(order, terminal=False, status="Check status"))
+            raise MexcError("Inconsistent MEXC quote total.") from None
+        report = replace(order, quote=quote)
+        if remember and self._profile is not None:
+            reconcile(self._profile, ticket, report)
+        return report
+
     def _query(self, ticket, previous=None):
         row = self._signed("GET", ticket)
-        report = _report(row, ticket)
-        if any(value in report.order_id for value in (self._entry.key, self._entry.secret)):
-            raise MexcError("Unexpected MEXC order ID.")
-        if previous and (report.order_id != previous.order_id or report.filled < previous.filled):
+        order = _order(row, ticket, self._entry)
+        if previous and (order.order_id != previous.order_id or order.filled < previous.filled):
             raise MexcError("MEXC order changed identity or lost reported fills.")
-        return report
+        return self._report(row, ticket, order)
 
     @accounting_precision
     def validate(self, ticket):
@@ -405,12 +443,26 @@ class Client:
         with self._operation(resume=True):
             row = self._signed("POST", ticket)
             # POST can omit the client ID and fills. Only a matching GET can settle it.
-            order_id = _identity(row, ticket)
+            order_id = _identity(row, ticket, self._entry)
+            if row.get("clientOrderId", ticket.client_id) != ticket.client_id:
+                raise MexcError("MEXC acknowledgement does not match the ticket.")
+            if self._profile is not None:
+                ack = None
+                try:
+                    if {"status", "clientOrderId", "executedQty"} <= row.keys():
+                        ack = _order(row, ticket, self._entry)
+                except (ArithmeticError, ValueError):
+                    record_identity(self._profile, ticket, order_id)
+                    raise
+                if ack and ack.filled:
+                    # Save the ID and known amount atomically, pending confirmation.
+                    if ack.terminal:
+                        ack = replace(ack, terminal=False, status="Check status")
+                    self._report(row, ticket, ack, remember=True)
+                else:
+                    record_identity(self._profile, ticket, order_id)
             report = self._query(ticket)
-            if (
-                report.order_id != order_id
-                or row.get("clientOrderId", ticket.client_id) != ticket.client_id
-            ):
+            if report.order_id != order_id:
                 raise MexcError("MEXC acknowledgement does not match the order lookup.")
             return report
 
@@ -477,9 +529,23 @@ class Client:
     def cancel(self, ticket):
         _check_ticket(ticket)
         with self._operation():
-            previous = self._query(ticket)
-            if previous.terminal:
-                return previous
+            row = self._signed("GET", ticket)
+            order = _order(row, ticket, self._entry)
+            if self._profile is not None:
+                prior = last_report(self._profile, ticket)
+                if prior and (prior.order_id != order.order_id or prior.terminal):
+                    raise MexcError("MEXC cancellation conflicts with the recorded order.")
+            if order.terminal:
+                return self._report(row, ticket, order)
+            try:
+                # Preserve the verified observation before DELETE or the final
+                # lookup can time out. A new fill must not be cleared manually.
+                previous = self._report(row, ticket, order, remember=True)
+            except (TradingError, MexcError):
+                # Identity and open status are certain. An accounting failure
+                # still permits one cancellation but never clears the hold.
+                self._signed("DELETE", order_id=order.order_id)
+                raise
             # Only cancel the exchange order just verified against the durable ticket.
             # DELETE acknowledgement does not prove a terminal state or final fills.
             try:

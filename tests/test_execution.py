@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -11,15 +12,18 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from firomm.execution import (
+    BookRejected,
     Report,
     Ticket,
     TradingError,
     history,
+    last_report,
     new_id,
     outside_book,
     outstanding,
     pending,
     reconcile,
+    record_identity,
     reserve,
     validate_ticket,
     verify_closed,
@@ -125,8 +129,9 @@ class PolicyTests(unittest.TestCase):
         # can move the true midpoint outside .54 to .56.
         self.assertEqual(book.mid, outside_book(book, (bid, ask)).mid)
         for bounds in ((D(".54"), D(".60")), (D(".50"), D(".56"))):
-            with self.assertRaisesRegex(TradingError, "Range"):
+            with self.assertRaisesRegex(BookRejected, "Range") as crossed:
                 outside_book(book, (bid, ask), bounds)
+            self.assertEqual(crossed.exception.bid, D(".50"))
         self.assertEqual(outside_book(book, (bid, ask), (RANGE.lower, RANGE.upper)).mid, D(".55"))
 
     def test_non_order_routes_fail_before_connect(self):
@@ -192,6 +197,58 @@ class RecoveryTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(path.stat().st_mode & 0o077, 0)
 
+    def test_post_identity_survives_a_missing_status_without_authorizing_the_ask(self):
+        reserve(self.profile, self.bid, self.key)
+        self.assertIsNone(last_report(self.profile, self.bid))
+        record_identity(self.profile, self.bid, self.report.order_id)
+        restored = last_report(self.profile, self.bid)
+        self.assertEqual(restored, Report(self.report.order_id, D(0), False, "Unknown"))
+        with self.assertRaises(TradingError):
+            record_identity(self.profile, self.bid, "other")
+        with self.assertRaises(TradingError):
+            reserve(self.profile, self.ask, self.key, self.bid)
+        with self.assertRaises(TradingError):
+            last_report(self.profile, replace(self.bid, qty=D(1)))
+        with self.assertRaises(TradingError):
+            reconcile(self.profile, self.bid, replace(self.report, order_id="other"))
+        reconcile(self.profile, self.bid, self.report)
+        self.assertEqual(last_report(self.profile, self.bid), self.report)
+
+    def test_closed_bid_waiting_for_trades_does_not_hide_live_ask(self):
+        reserve(self.profile, self.bid, self.key)
+        reconcile(self.profile, self.bid, self.report)
+        reserve(self.profile, self.ask, self.key, self.bid)
+        final = replace(self.report, terminal=True, status="CANCELED", quote=D(".81"))
+        reconcile(self.profile, self.bid, final)
+        self.assertEqual(outstanding(self.profile, self.key), (self.bid, self.ask))
+        self.assertEqual(pending(self.profile), self.ask)
+        restored = last_report(self.profile, self.bid)
+        self.assertEqual(restored, replace(final, status="Closed"))
+        reconcile(self.profile, self.bid, restored, fills=fills(self.bid, restored))
+        self.assertNotIn("Awaiting fills", history(self.profile))
+        self.assertEqual(outstanding(self.profile, self.key), (self.ask,))
+
+    def test_restore_old_journal_and_reject_invalid_persisted_reports(self):
+        reserve(self.profile, self.bid, self.key)
+        reconcile(self.profile, self.bid, self.report)
+        with closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as db:
+            db.execute("ALTER TABLE orders DROP COLUMN quote")
+            db.execute("ALTER TABLE orders DROP COLUMN quote_filled")
+            self.assertEqual(last_report(self.profile, self.bid), self.report)
+            for order_id, filled, status in (
+                ("", "1", "PARTIALLY_FILLED"),
+                ("invalid!", "2", "Awaiting fills"),
+                ("venue1", "NaN", "Awaiting fills"),
+                ("venue1", "0", "Awaiting fills"),
+                ("venue1", "11", "Awaiting fills"),
+            ):
+                with db:
+                    db.execute(
+                        "UPDATE orders SET order_id=?, filled=?, status=?", (order_id, filled, status)
+                    )
+                with self.assertRaises(TradingError):
+                    last_report(self.profile, self.bid)
+
     def test_missing_quote_after_more_fills_keeps_strict_lower_bound(self):
         reserve(self.profile, self.bid, self.key)
         reconcile(self.profile, self.bid, replace(self.report, quote=D(".81")))
@@ -204,6 +261,7 @@ class RecoveryTests(unittest.TestCase):
 
         final = replace(larger, terminal=True, status="CANCELED")
         reconcile(self.profile, self.bid, final)
+        self.assertIsNone(last_report(self.profile, self.bid).quote)
         (fill,) = fills(self.bid, final)
         cheaper = replace(fill, price=D(".40"), quote=D(".80"))
         with self.assertRaisesRegex(TradingError, "increase"):
@@ -236,17 +294,55 @@ class RecoveryTests(unittest.TestCase):
                 with self.assertRaises(TradingError):
                     reconcile(self.profile, self.bid, self.report)
 
+    def test_manual_closure_requires_fresh_time_through_commit(self):
+        reserve(self.profile, self.bid, self.key)
+        confirmation = "CLOSED " + self.bid.client_id
+        # Model a delay while acquiring BEGIN IMMEDIATE or after writing the stop.
+        for samples in ((1.4,), (1.1, 1.4), (0.9,), (2.1,)):
+            with (
+                self.subTest(samples=samples),
+                patch("firomm.execution.time.monotonic", side_effect=samples),
+                self.assertRaisesRegex(TradingError, "expired"),
+            ):
+                verify_closed(
+                    self.profile,
+                    self.key,
+                    self.bid,
+                    confirmation,
+                    server_ms=BOOK.server_ms - 250,
+                    sampled_at=1,
+                )
+            self.assertEqual(pending(self.profile), self.bid)
+            with closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as db:
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM sqlite_master WHERE name='mexc_days'").fetchone()
+                )
+
     def test_manual_closure_and_corrupt_profile_fail_closed(self):
         reserve(self.profile, self.bid, self.key)
         confirmation = "CLOSED " + self.bid.client_id
         for key, phrase in ((self.key, "CLOSED"), ("wrong", confirmation)):
             with self.assertRaises(TradingError):
-                verify_closed(self.profile, key, self.bid, phrase)
+                verify_closed(
+                    self.profile,
+                    key,
+                    self.bid,
+                    phrase,
+                    server_ms=BOOK.server_ms,
+                    sampled_at=time.monotonic(),
+                )
         self.assertEqual(pending(self.profile), self.bid)
         with self.assertRaisesRegex(TradingError, "server time"):
             verify_closed(self.profile, self.key, self.bid, confirmation)
         self.assertEqual(pending(self.profile), self.bid)
-        verify_closed(self.profile, self.key, self.bid, confirmation, server_ms=BOOK.server_ms)
+        verify_closed(
+            self.profile,
+            self.key,
+            self.bid,
+            confirmation,
+            server_ms=BOOK.server_ms,
+            sampled_at=time.monotonic(),
+        )
         self.assertIsNone(pending(self.profile))
         self.assertIn("Operator verified closed", history(self.profile))
         (self.profile / "real-orders.sqlite").write_bytes(b"damaged")

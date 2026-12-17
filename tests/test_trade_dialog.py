@@ -28,7 +28,7 @@ from firomm.execution import (
     reconcile,
     reserve,
 )
-from firomm.live_limits import DAY_MS, Limits, saved
+from firomm.live_limits import DAY_MS, Limits, assess, saved
 from firomm.model import EPOCH, Command, Config, Rules, View
 from firomm.store import Store
 from firomm.trade_dialog import TradeDialog
@@ -153,6 +153,18 @@ class TradeDialogTests(unittest.TestCase):
         self.clients[d.venue].return_value.submit.assert_not_called()
         self.assertEqual(self.clients[d.venue].call_args.args[0], self.entries[d.venue])
 
+    def test_diagnostics_distinguish_missing_assets_from_explicit_zero(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        client.preflight.return_value = replace(
+            market, firo=D(0), total_firo=None, usdt=D(0), total_usdt=D(0)
+        )
+        self.unlock(d, d.test_mexc)
+        self.wait(lambda: d.control is None)
+        self.assertIn("Missing FIRO balance. Real orders are blocked.", d.status.text())
+        client.submit.assert_not_called()
+
     def test_mexc_diagnostics_require_consent_and_cannot_arm_or_save_limits(self):
         d = self.dialog()
         self.assertTrue(d.test_mexc.isVisible() and d.test_order.isVisible())
@@ -188,6 +200,36 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIsNone(pending(self.profile))
         client.submit.assert_not_called()
         client.cancel.assert_not_called()
+
+    def test_mexc_test_result_clears_on_order_strategy_and_key_changes(self):
+        d = self.dialog()
+        self.configure(d)
+        for edit in (
+            lambda: d.fields["total"].setText("25"),
+            lambda: d.mode.setCurrentText("Limit sell"),
+        ):
+            self.unlock(d, d.test_order)
+            self.wait(lambda: d.control is None)
+            self.assertIn("Test accepted", d.status.text())
+            edit()
+            self.assertFalse(d.status.text())
+
+        self.unlock(d, d.test_mexc)
+        self.wait(lambda: d.control is None)
+        self.assertIn("verified", d.status.text())
+
+        def remove_key():
+            vault = Vault(self.profile)
+            vault.unlock(self.phrase)
+            vault.remove(trading_slot("MEXC"))
+            vault.lock()
+
+        with patch.object(trade_dialog.KeyDialog, "exec", side_effect=remove_key):
+            d.keys.click()
+        self.assertFalse(d.status.text())
+        self.unlock(d, d.preview)
+        self.assertIn("MEXC trading", d.status.text())
+        self.clients["MEXC"].return_value.submit.assert_not_called()
 
     def test_mexc_test_is_exclusive_and_stoppable(self):
         d = self.dialog()
@@ -252,6 +294,125 @@ class TradeDialogTests(unittest.TestCase):
         client.submit.assert_not_called()
         self.assertIsNone(pending(self.profile))
         self.assertIsNone(saved(self.profile))
+
+    def balance_transfer(self):
+        d = self.dialog()
+        self.configure(d)
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        assess(self.profile, d.read_plan().limits, market, (), market.fee, commit=True)
+        transfer = replace(market, firo=D(52), total_firo=D(52), server_ms=EPOCH + DAY_MS)
+        return d, client, transfer
+
+    def test_balance_confirmation_cannot_arm_or_carry_consent_to_a_new_preview(self):
+        d, client, transfer = self.balance_transfer()
+        fresh = replace(transfer, server_ms=transfer.server_ms + 12_000)
+        client.preflight.side_effect = [transfer, fresh, fresh]
+        with patch.object(trade_dialog, "Session") as session:
+            self.unlock(d, d.preview)
+            self.wait(d.start.isVisible)
+            self.assertEqual(d.start.text(), "Confirm balances")
+            self.assertIn("BALANCES MEXC", d.confirm.placeholderText())
+            self.assertIn("52", d.status.text())
+            d.confirm.setText("TRADE MEXC")
+            d.start.click()
+            self.assertFalse(d.control.confirm.is_set())
+            client.preflight.assert_called_once()
+            d.confirm.setText("BALANCES MEXC")
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            self.assertIn("confirmed", d.status.text())
+            self.assertEqual(client.preflight.call_count, 2)
+            self.assertFalse(d.permission.isChecked() or d.phrase.text() or d.confirm.text())
+            self.assertFalse(d.start.isVisible() or d.confirm.isVisible())
+            self.assertEqual(d.start.text(), "Start real trading")
+            d.preview.click()
+            self.assertIsNone(d.control)
+            self.preview(d)
+            self.assertIn("TRADE MEXC", d.confirm.placeholderText())
+            self.assertEqual(d.stop.text(), "Stop and cancel")
+            d.confirm.setText("BALANCES MEXC")
+            d.start.click()
+            self.assertFalse(d.control.confirm.is_set())
+            d.stop.click()
+            self.wait(lambda: d.control is None)
+            session.assert_not_called()
+        client.submit.assert_not_called()
+        self.assertIsNone(pending(self.profile))
+
+    def test_stop_during_balance_recheck_discards_confirmation(self):
+        d, client, transfer = self.balance_transfer()
+        client.preflight.return_value = transfer
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        self.assertEqual(d.stop.text(), "Stop balance check")
+        checking, release = Event(), Event()
+
+        def recheck():
+            checking.set()
+            release.wait(3)
+            return replace(transfer, server_ms=transfer.server_ms + 12_000)
+
+        client.preflight.side_effect = recheck
+        with patch.object(trade_dialog, "confirm_balances") as confirm:
+            d.confirm.setText("BALANCES MEXC")
+            d.start.click()
+            self.wait(checking.is_set)
+            d.stop.click()
+            release.set()
+            self.wait(lambda: d.control is None)
+            confirm.assert_not_called()
+        client.submit.assert_not_called()
+
+    def test_failed_balance_recheck_does_not_approve_a_transfer(self):
+        d, client, transfer = self.balance_transfer()
+        changed = replace(transfer, firo=D(53), total_firo=D(53), server_ms=transfer.server_ms + 12_000)
+        client.preflight.side_effect = [transfer, changed, transfer]
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        d.confirm.setText("BALANCES MEXC")
+        d.start.click()
+        self.wait(lambda: d.control is None)
+        self.assertNotIn("balances confirmed", d.status.text())
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        self.assertEqual(d.start.text(), "Confirm balances")
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(client.preflight.call_count, 3)
+        client.submit.assert_not_called()
+
+    def test_recovery_prioritizes_live_sell_over_earlier_closed_buy(self):
+        bid = Ticket("MEXC", "buy", D(1), D(10), new_id())
+        ask = Ticket("MEXC", "sell", D(2), D(10), new_id())
+        key = self.entries["MEXC"].key
+        reserve(self.profile, bid, key)
+        reconcile(self.profile, bid, Report("buy1", D(0), False, "NEW"))
+        reserve(self.profile, ask, key, bid)
+        reconcile(self.profile, ask, Report("sell1", D(0), False, "NEW"))
+        reconcile(self.profile, bid, Report("buy1", D(1), True, "PARTIALLY_CANCELED", D(1)))
+        d = self.dialog()
+        self.assertEqual(d.order, ask)
+        self.assertTrue(d.cancel.isVisible() and d.query.isVisible())
+        self.assertIn("sell", d.status.text())
+        self.assertIn("Cancel pending", d.status.text())
+        self.assertIn("Awaiting fills", d.log.toPlainText())
+        client = self.clients["MEXC"].return_value
+        client.cancel.side_effect = [TimeoutError(), Report("sell1", D(0), True, "CANCELED")]
+        client.fills.side_effect = TimeoutError
+        self.unlock(d, d.cancel)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.order, ask)
+        self.assertLess(d.status.text().index("Cancel pending"), d.status.text().index("fills"))
+        self.assertEqual(d.status.text().count("Cancel pending"), 1)
+        self.unlock(d, d.cancel)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.order, bid)
+        self.assertTrue(d.query.isVisible())
+        self.assertFalse(d.cancel.isVisible() or d.external.isVisible())
+        self.assertIn("Check status", d.status.text())
+        self.assertNotIn("Cancel pending", d.status.text())
+        client.submit.assert_not_called()
 
     def test_known_mexc_fills_require_reconciliation_instead_of_manual_release(self):
         order = Ticket("MEXC", "buy", D(1), D(10), new_id())
@@ -417,6 +578,32 @@ class TradeDialogTests(unittest.TestCase):
         client.preflight.assert_not_called()
         client.submit.assert_not_called()
         client.cancel.assert_not_called()
+
+    def test_manual_closure_counts_clock_request_time_against_midnight(self):
+        order = Ticket("MEXC", "buy", D(1), D(10), new_id())
+        entry = self.entries["MEXC"]
+        reserve(self.profile, order, entry.key)
+        with patch.object(trade_dialog, "time") as clock, patch("firomm.execution.time", clock):
+            clock.monotonic.return_value = 100
+            clock.time.return_value = 100
+            control = trade_dialog._Control(Event())
+
+            def delayed():
+                clock.monotonic.return_value = 100.5
+                return EPOCH - 300
+
+            self.clients["MEXC"].return_value.server_ms.side_effect = delayed
+            trade_dialog._run(
+                self.profile,
+                entry,
+                "MEXC",
+                None,
+                "verify",
+                control,
+                (order, "CLOSED " + order.client_id),
+            )
+        self.assertEqual(pending(self.profile), order)
+        self.assertIn("expired", control.events.get_nowait()[1])
 
     def test_cannot_rearm_after_profile_lock_loss(self):
         d = self.dialog()

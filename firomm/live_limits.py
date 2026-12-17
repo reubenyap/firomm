@@ -3,7 +3,16 @@
 from dataclasses import dataclass, replace
 from decimal import Decimal as D
 
-from .execution import DAY_MS, TradingError, _ensure_days, _has_table, _journal, amount, exchange_day
+from .execution import (
+    DAY_MS,
+    TradingError,
+    _ensure_days,
+    _has_table,
+    _journal,
+    _unresolved,
+    amount,
+    exchange_day,
+)
 from .risk import ZERO, accounting_precision
 
 
@@ -55,7 +64,7 @@ def saved(profile):
         return _limits(row) if row else None
 
 
-def _activity(db, day, after):
+def _activity(db, day, after, *, rollover=False):
     """Count turnover on both sides. Opening balances include previously imported fills."""
     base = cash = used = ZERO
     if _has_table(db, "mexc_fills"):
@@ -70,14 +79,102 @@ def _activity(db, day, after):
             qty, fee = D(row["qty"]), D(row["fee"])
             # A late correction since the baseline must also consume budget
             # even if the exchange dates the fill before the UTC boundary.
-            used += qty * D(row["limit_price"])
-            if fee and row["fee_asset"] not in ("FIRO", "USDT"):
-                raise TradingError("Fee in another asset. Review MEXC fees before the next UTC day.")
+            if not rollover or row["time_ms"] >= day * DAY_MS:
+                used += qty * D(row["limit_price"])
+                if fee and row["fee_asset"] not in ("FIRO", "USDT"):
+                    raise TradingError(
+                        "Fee in another asset. Review MEXC fees before the next UTC day."
+                    )
             if row["seq"] > after:
                 sign = 1 if row["side"] == "buy" else -1
                 base += sign * qty - (fee if row["fee_asset"] == "FIRO" else ZERO)
                 cash -= sign * D(row["quote"]) + (fee if row["fee_asset"] == "USDT" else ZERO)
     return base, cash, used
+
+
+class BalanceMismatch(TradingError):
+    """Only a new day without current-day executions can accept verified transfers."""
+
+
+def _totals(market):
+    for asset, total, free in (
+        ("FIRO", market.total_firo, market.firo),
+        ("USDT", market.total_usdt, market.usdt),
+    ):
+        if not isinstance(total, D) or not total.is_finite() or total < free:
+            raise TradingError(f"Need total MEXC {asset} balance including locked funds.")
+    return market.total_firo, market.total_usdt
+
+
+def _sequence(db):
+    if not _has_table(db, "mexc_fills"):
+        return 0
+    return db.execute("SELECT COALESCE(MAX(seq),0) FROM mexc_fills").fetchone()[0]
+
+
+def _rollover(db, day, totals):
+    # Daily counters reset, but expected holdings survive midnight. An explicit
+    # transfer confirmation can be newer than the last day with trading limits.
+    previous = None
+    if _has_table(db, "mexc_days"):
+        previous = db.execute(
+            "SELECT * FROM mexc_days WHERE base IS NOT NULL ORDER BY day DESC LIMIT 1"
+        ).fetchone()
+    if _has_table(db, "mexc_balances"):
+        accepted = db.execute("SELECT * FROM mexc_balances ORDER BY day DESC LIMIT 1").fetchone()
+        if accepted and (not previous or accepted["day"] > previous["day"]):
+            previous = accepted
+    if previous and previous["day"] > day:
+        raise TradingError("MEXC clock went backwards. Verify server time.")
+    base, cash, used = _activity(
+        db, day, previous["after_fill"] if previous else _sequence(db), rollover=True
+    )
+    if previous:
+        expected = D(previous["base"]) + base, D(previous["cash"]) + cash
+        if totals != expected:
+            if used or day == previous["day"]:
+                raise TradingError(
+                    "MEXC balances differ from recorded fills. Check trades and retry after balances update."
+                )
+            raise BalanceMismatch(
+                f"Expected {expected[0]:f} FIRO and {expected[1]:f} USDT. "
+                f"MEXC reports {totals[0]:f} FIRO and {totals[1]:f} USDT including locked funds.\n"
+                "Retry after balances update. Only confirm if you independently verified the difference "
+                "as a transfer. Confirmation records balances only and sends no order."
+            )
+    return used
+
+
+@accounting_precision
+def confirm_balances(profile, market, fresh_market):
+    """Record an operator-verified transfer before the day's first session."""
+    day = exchange_day(market.server_ms)
+    totals = _totals(market)
+    if (
+        exchange_day(fresh_market.server_ms) != day
+        or fresh_market.server_ms <= market.server_ms
+        or _totals(fresh_market) != totals
+    ):
+        raise TradingError("MEXC balances or day changed. Preview again.")
+    with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        db.execute("BEGIN IMMEDIATE")
+        row = _last(db)
+        if _unresolved(db) or not row or day <= row["day"]:
+            raise TradingError("Resolve pending orders and check the current MEXC day.")
+        try:
+            _rollover(db, day, totals)
+        except BalanceMismatch:
+            db.execute("""CREATE TABLE IF NOT EXISTS mexc_balances (
+                day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL, after_fill INTEGER NOT NULL
+            )""")
+            db.execute(
+                "INSERT INTO mexc_balances VALUES(?,?,?,?)",
+                (day, str(totals[0]), str(totals[1]), _sequence(db)),
+            )
+        else:
+            raise TradingError("Balances already match. Preview again.")
 
 
 _STOP = "Daily loss stop. Check MEXC orders and wait until the next UTC day."
@@ -112,6 +209,7 @@ class Exposure:
             orders=tuple(
                 replace(ticket, qty=ticket.qty - filled) if t.client_id == ticket.client_id else t
                 for t in self.orders
+                if t.client_id != ticket.client_id or filled < ticket.qty
             ),
         )
 
@@ -158,12 +256,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
     if not isinstance(limits, Limits):
         raise TradingError("Set daily and inventory limits for MEXC.")
     day = exchange_day(market.server_ms)
-    firo, usdt = market.total_firo, market.total_usdt
-    if not all(
-        isinstance(total, D) and total.is_finite() and total >= free
-        for total, free in ((firo, market.firo), (usdt, market.usdt))
-    ):
-        raise TradingError("Need total MEXC FIRO and USDT balances including locked funds.")
+    firo, usdt = _totals(market)
     with _journal(profile, create=commit) as db:
         if commit:
             db.execute("BEGIN IMMEDIATE")
@@ -173,9 +266,8 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
             raise TradingError("MEXC clock went backwards. Verify server time.")
         new_day = not row or day != row["day"]
         if new_day:
-            after = 0
-            if _has_table(db, "mexc_fills"):
-                after = db.execute("SELECT COALESCE(MAX(seq),0) FROM mexc_fills").fetchone()[0]
+            used = _rollover(db, day, (firo, usdt))
+            after = _sequence(db)
             opening = usdt + firo * market.bid
         else:
             if row["stopped"] == 2:
@@ -185,9 +277,11 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
             prior = _limits(row)
             after = row["after_fill"]
             opening = D(row["opening"])
-        base, cash, used = _activity(db, day, after)
-        if not new_day and (D(row["base"]) + base != firo or D(row["cash"]) + cash != usdt):
-            raise TradingError("MEXC balances differ from recorded fills. Review trades and transfers.")
+            base, cash, used = _activity(db, day, after)
+            if D(row["base"]) + base != firo or D(row["cash"]) + cash != usdt:
+                raise TradingError(
+                    "MEXC balances differ from recorded fills. Review trades and transfers."
+                )
         # A rejected edit must not hide a breach of the already confirmed stop.
         breached = not new_day and usdt + firo * market.bid <= opening - prior.loss_usdt
         if breached:
@@ -195,6 +289,12 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
         elif not new_day and not limits.tighter_than(prior):
             raise TradingError("MEXC limits can only be tightened until midnight UTC.")
         exposure = Exposure(day, limits, opening, firo, usdt, used, orders, rate)
+        if breached:
+            # Persist the observed stop before raising, even during a preview.
+            db.execute("UPDATE mexc_days SET stopped=1 WHERE day=?", (day,))
+        else:
+            # Never lock in a proposed policy which the order cannot satisfy.
+            exposure.check(market.bid)
         if commit and not breached:
             db.execute(
                 """INSERT INTO mexc_days(day,floor,cap,daily,loss,opening,base,cash,after_fill)
@@ -212,7 +312,6 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
                     after,
                 ),
             )
-    # A preview cannot set a new policy. An observed breach of the existing
-    # stop still latches, even if the bid recovers before the next preview.
-    exposure.check(market.bid, profile=profile if commit or breached else None)
+    if breached:
+        raise TradingError(_STOP)
     return exposure

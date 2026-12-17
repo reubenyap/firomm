@@ -24,12 +24,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import TradingError, can_verify, history, pending, verify_closed
+from .execution import TradingError, can_verify, history, last_report, pending, verify_closed
 from .key_dialog import KeyDialog, _field
-from .live_limits import Limits, saved
+from .live_limits import BalanceMismatch, Limits, confirm_balances, saved
 from .model import LIVE_VENUES
 from .reads import ReadError
-from .trading import CLIENTS, INTERVAL, MODES, Plan, Session, diagnose, preview, resolve
+from .trading import CLIENTS, INTERVAL, MODES, OPEN_WARNING, Plan, Session, diagnose, preview, resolve
 from .vault import Vault, VaultError, trading_slot
 
 
@@ -41,6 +41,7 @@ class _Control:
         self._clock_lock = Lock()
         self.abort = Event()
         self.confirm = Event()
+        self.confirm_phrase = None
         self.events = Queue()
         self.beat = time.monotonic()
         self.offset = time.time() - self.beat
@@ -75,9 +76,12 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
     result = "Stopped. Check the exchange for any outstanding orders."
     try:
         if action == "verify" and venue == "MEXC":
+            sampled_at = time.monotonic()
             server_ms = CLIENTS[venue](None, control).server_ms()
             if not control.is_set():
-                verify_closed(profile, entry.key, *verification, server_ms=server_ms)
+                verify_closed(
+                    profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at
+                )
                 result = "Recorded external verification. MEXC orders are blocked until midnight UTC."
             return
         if action in ("query", "cancel"):
@@ -92,23 +96,39 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
         if action != "preview":
             raise TradingError("Unsupported trading action.")
         market = CLIENTS[venue](entry, control).preflight()
-        detail = preview(plan, market, profile)
+        try:
+            detail = preview(plan, market, profile)
+            stage = "preview"
+        except BalanceMismatch as exc:
+            if venue != "MEXC":
+                raise
+            detail = str(exc)
+            stage = "balances"
         ready = time.monotonic()
-        control.events.put(("preview", detail))
+        control.events.put((stage, detail))
         while not control.is_set():
             if time.monotonic() - ready >= 60:
                 result = "Preview expired. Unlock and check again."
                 return
             if control.confirm.wait(0.2):
-                if time.monotonic() - ready >= 60:
+                if time.monotonic() - ready >= 60 or control.is_set():
                     return
                 control.notify(
-                    "Armed. Waiting for the request budget, then rechecking balances and prices."
+                    "Checking MEXC balances again. No orders will be placed."
+                    if stage == "balances"
+                    else "Armed. Waiting for the request budget, then rechecking balances and prices."
                 )
-                if not control.wait(max(0, ready + INTERVAL - time.monotonic())):
-                    result = Session(
-                        profile, entry, plan, control, control.notify, preview_ms=market.server_ms
-                    ).run()
+                if control.wait(max(0, ready + INTERVAL - time.monotonic())):
+                    return
+                if stage == "balances":
+                    fresh = CLIENTS[venue](entry, control).preflight()
+                    if not control.is_set():
+                        confirm_balances(profile, market, fresh)
+                        result = "MEXC balances confirmed. Unlock and preview again to trade."
+                    return
+                result = Session(
+                    profile, entry, plan, control, control.notify, preview_ms=market.server_ms
+                ).run()
                 return
     except (TradingError, ReadError) as exc:
         result = str(exc)
@@ -143,6 +163,7 @@ class TradeDialog(QDialog):
         self.worker_failed = worker_failed
         self.profile, self.venue = profile, venue
         self.invalidated = False
+        self._showing_test = False
         self.control = None
         self.order = None
         self.resize(680, min(745, self.screen().availableGeometry().height() - 60))
@@ -186,6 +207,7 @@ class TradeDialog(QDialog):
             field.setAccessibleName(title)
             field.setMaxLength(28)
             self.fields[name] = field
+            field.textChanged.connect(self._clear_test)
             if name in _FIELDS:
                 form.addRow(title, field)
         self.mode.currentIndexChanged.connect(self._select)
@@ -196,8 +218,8 @@ class TradeDialog(QDialog):
         limits = QGridLayout(self.limit_box)
         limits.setContentsMargins(0, 0, 0, 0)
         caption = QLabel(
-            "Start saves these MEXC limits. You can only tighten them until midnight UTC, "
-            "when the daily loss stop resets."
+            "MEXC limits are saved when the first order passes the checks. "
+            "You can only tighten them until the daily reset at midnight UTC."
         )
         caption.setWordWrap(True)
         caption.setObjectName("muted")
@@ -228,7 +250,6 @@ class TradeDialog(QDialog):
         self.status.setObjectName("subhead")
         layout.addWidget(self.status)
         self.confirm = QLineEdit()
-        self.confirm.setAccessibleName("Confirm real trading")
         layout.addWidget(self.confirm)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
@@ -304,12 +325,18 @@ class TradeDialog(QDialog):
             except TradingError as exc:
                 self.status.setText(str(exc))
 
+    def _clear_test(self):
+        if self._showing_test and not self.control:
+            self._showing_test = False
+            self.status.clear()
+
     def manage_keys(self):
         if self.control or self.invalidated:
             return
         self.phrase.clear()
         self.permission.setChecked(False)
         self.confirm.clear()
+        self._clear_test()
         dialog = KeyDialog(self, self.profile, trading_slot(self.venue), "REAL")
         try:
             dialog.exec()
@@ -317,6 +344,7 @@ class TradeDialog(QDialog):
             dialog.deleteLater()
 
     def _select(self):
+        self._clear_test()
         mode = self.mode.currentText()
         paired = mode == "Two-sided range"
         form = self.form.layout()
@@ -359,13 +387,22 @@ class TradeDialog(QDialog):
         self.permission.setChecked(False)
         self.confirm.clear()
         self.confirm.hide()
+        self.confirm.setAccessibleName("Confirm real trading")
+        self.confirm.setPlaceholderText("")
         self.start.hide()
+        self.start.setText("Start real trading")
         self.stop.hide()
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
         try:
             self.order = pending(self.profile)
-            manual = bool(self.order and can_verify(self.profile, self.order))
+            report = (
+                last_report(self.profile, self.order)
+                if self.order and self.order.venue == "MEXC"
+                else None
+            )
+            awaiting = bool(report and report.terminal)
+            manual = bool(self.order and not awaiting and can_verify(self.profile, self.order))
             log = history(self.profile)
         except TradingError as exc:
             self.status.setText(str(exc))
@@ -384,17 +421,26 @@ class TradeDialog(QDialog):
         for b in (self.test_mexc, self.test_order):
             b.setVisible(ready and self.venue == "MEXC")
         self.external.setVisible(manual)
-        for b in (self.query, self.cancel):
-            b.setVisible(bool(self.order))
+        self.query.setVisible(bool(self.order))
+        self.cancel.setVisible(bool(self.order) and not awaiting)
         self.permission.setEnabled(True)
         self.phrase.setEnabled(True)
         if self.order:
-            message += f"\nUnresolved on {self.order.venue}. Check the venue before any new order."
-            if manual:
-                self.confirm.setPlaceholderText(f"Manual closure only: CLOSED {self.order.client_id}")
-                self.confirm.show()
+            if awaiting:
+                message = "Use Check status to reconcile the closed MEXC order's fills.\n" + message
             else:
-                message += "\nUse Check status to reconcile MEXC fills before trading again."
+                message = (
+                    f"Unresolved {self.order.side} on {self.order.venue} may still be live. "
+                    "Use Cancel pending or check the exchange directly.\n"
+                    + message.removeprefix(OPEN_WARNING).strip()
+                )
+                if manual:
+                    self.confirm.setPlaceholderText(
+                        f"Manual closure only: CLOSED {self.order.client_id}"
+                    )
+                    self.confirm.show()
+                else:
+                    message += "\nUse Check status to reconcile MEXC fills after cancellation."
         self.status.setText(message.strip())
         if recovery and not self.order:
             self.phrase.hide()
@@ -476,6 +522,7 @@ class TradeDialog(QDialog):
         testing = action in ("test", "test_order")
         if testing and self.venue != "MEXC":
             return
+        self._clear_test()
         try:
             plan = None
             if action in ("preview", "test_order"):
@@ -485,6 +532,7 @@ class TradeDialog(QDialog):
             self.phrase.clear()
             self.status.setText(str(exc))
             return
+        self._showing_test = testing
         self.control = _Control(self.worker_failed)
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
@@ -512,7 +560,7 @@ class TradeDialog(QDialog):
     def arm(self):
         if not self.control or self.start.isHidden() or self.control.is_set():
             return
-        if self.confirm.text() != f"TRADE {self.venue}":
+        if self.confirm.text() != self.control.confirm_phrase:
             self.confirm.setFocus()
             return
         self.start.hide()
@@ -529,10 +577,17 @@ class TradeDialog(QDialog):
                 stage, message = self.control.events.get_nowait()
                 if stage == "done":
                     self.reset(message)
-                elif stage == "preview" and not self.control.is_set():
+                elif stage in ("preview", "balances") and not self.control.is_set():
                     self.status.setText(message)
+                    if stage == "balances":
+                        self.control.confirm_phrase = "BALANCES MEXC"
+                        self.confirm.setAccessibleName("Confirm balances")
+                        self.start.setText("Confirm balances")
+                        self.stop.setText("Stop balance check")
+                    else:
+                        self.control.confirm_phrase = f"TRADE {self.venue}"
                     self.confirm.setPlaceholderText(
-                        f"Type TRADE {self.venue} to confirm within 60 seconds"
+                        f"Type {self.control.confirm_phrase} to confirm within 60 seconds"
                     )
                     self.confirm.show()
                     self.start.show()

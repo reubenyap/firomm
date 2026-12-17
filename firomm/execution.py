@@ -20,6 +20,14 @@ class TradingError(ValueError):
     """Fixed text safe to show to an operator."""
 
 
+class BookRejected(TradingError):
+    """Keep the external bid for loss checks when the midpoint is unsafe."""
+
+    def __init__(self, message, bid):
+        super().__init__(message)
+        self.bid = bid
+
+
 def amount(n):
     return positive(n) and n <= 10**12 and n.as_tuple().exponent >= -12
 
@@ -97,19 +105,22 @@ class Fill:
 
 
 def outside_book(book, active, bounds=None):
-    # A REST snapshot and private fill reports can race. Remove up to the full
-    # original size, so our resting quote alone never establishes a midpoint.
+    # Remove the maximum remaining size so that our resting quote alone never
+    # establishes a midpoint, even if a fill races the snapshot.
     result = external(book, active)
-    if not result.bids or not result.asks:
+    if not result.bids:
         raise TradingError("Missing external prices after excluding our orders.")
+    bid = result.bids[0][0]
+    if not result.asks:
+        raise BookRejected("No external ask after excluding our orders.", bid)
     if active and bounds is not None:
         # A fill can race the snapshot. At a shared price the external size may
         # be anywhere between the fully stripped and unadjusted book. Require
         # both extreme midpoints to fit, including when only one side moves.
-        low = (result.bids[0][0] + book.asks[0][0]) / 2
+        low = (bid + book.asks[0][0]) / 2
         high = (book.bids[0][0] + result.asks[0][0]) / 2
         if not bounds[0] <= low <= high <= bounds[1]:
-            raise TradingError("Range crossed or uncertain. Stopping both quotes.")
+            raise BookRejected("Range crossed or uncertain. Stopping both quotes.", bid)
     return result
 
 
@@ -192,7 +203,41 @@ def outstanding(profile, key=None):
 
 
 def pending(profile):
-    return next(iter(outstanding(profile)), None)
+    """Give a potentially live order priority over a closed one missing trades."""
+    with _journal(profile) as db:
+        rows = _unresolved(db) if db is not None else ()
+        return _ticket(min(rows, key=lambda row: row["status"] == "Awaiting fills")) if rows else None
+
+
+def last_report(profile, ticket):
+    """Read the verified exchange state for an outstanding ticket, if acknowledged."""
+    with _journal(profile) as db:
+        row = (
+            db
+            and db.execute(
+                "SELECT * FROM orders WHERE client_id=? AND terminal=0", (ticket.client_id,)
+            ).fetchone()
+        )
+        if not row or _ticket(row) != ticket:
+            raise TradingError("Order changed. Check the exchange.")
+        filled = D(row["filled"])
+        terminal = row["status"] == "Awaiting fills"
+        if terminal and (ticket.venue != "MEXC" or not filled):
+            raise TradingError("Invalid final order in the journal. Check the exchange.")
+        quote, basis = _known_quote(row)
+        if row["order_id"] == "" and row["status"] == "Unknown" and not filled and quote is None:
+            return None
+        # A previous quote for a smaller fill is a lower bound, not the final gross.
+        # On retry the original terminal status is unavailable, so use a neutral label.
+        report = Report(
+            row["order_id"],
+            filled,
+            terminal,
+            "Closed" if terminal else row["status"],
+            quote if basis == filled else None,
+        )
+        _validate_report(ticket, report)
+        return report
 
 
 def can_verify(profile, ticket):
@@ -299,7 +344,16 @@ def _ensure_days(db):
     )""")
 
 
-def verify_closed(profile, key, ticket, confirmation, *, server_ms=None):
+def _closure_day(server_ms, sampled_at):
+    day = exchange_day(server_ms)
+    age = time.monotonic() - sampled_at if type(sampled_at) in (int, float) else -1
+    # Include the entire clock request and round the millisecond sample up.
+    if not (0 <= age <= 1 and age * 1000 + 1 < DAY_MS - server_ms % DAY_MS):
+        raise TradingError("MEXC server time expired. Retry manual verification.")
+    return day
+
+
+def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled_at=None):
     """Manual recovery for lost acknowledgements the venue cannot resolve by client ID."""
     if confirmation != "CLOSED " + ticket.client_id or ticket not in outstanding(profile, key):
         raise TradingError("Verify closure at the exchange and enter CLOSED followed by the client ID.")
@@ -315,7 +369,7 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None):
                 raise TradingError("Known MEXC fills require Check status before closing.")
             # Recovery can precede the first trading session of the UTC day,
             # including immediately after upgrading a profile with a lost ack.
-            day = exchange_day(server_ms)
+            day = _closure_day(server_ms, sampled_at)
             _ensure_days(db)
             db.execute(
                 """INSERT INTO mexc_days(day,stopped) VALUES(?,2)
@@ -331,6 +385,9 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None):
             != 1
         ):
             raise TradingError("Order changed. Check the exchange.")
+        if ticket.venue == "MEXC":
+            # Roll back both writes if the UTC day became ambiguous during recovery.
+            _closure_day(server_ms, sampled_at)
 
 
 def reserve(profile, ticket, key, allow=None):
@@ -347,7 +404,7 @@ def reserve(profile, ticket, key, allow=None):
             and ticket.price > allow.price
             and rows[0]["key_hash"] == _fingerprint(key)
             and rows[0]["order_id"]
-            and rows[0]["status"] != "Awaiting fills"
+            and rows[0]["status"] not in ("Unknown", "Awaiting fills")
         ):
             raise TradingError("Resolve outstanding orders before submitting another.")
         db.execute(
@@ -381,8 +438,73 @@ def mark_unsent(profile, ticket):
             raise TradingError("Cannot confirm unused reservation. Check the exchange.")
 
 
+def record_identity(profile, ticket, order_id):
+    """Keep a verified MEXC POST identity even if the status request fails."""
+    if ticket.venue != "MEXC" or not _valid_id(order_id):
+        raise TradingError("Invalid exchange order identity.")
+    with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT * FROM orders WHERE client_id=? AND terminal=0 AND status='Unknown'",
+            (ticket.client_id,),
+        ).fetchone()
+        if not row or _ticket(row) != ticket or row["order_id"] not in ("", order_id):
+            raise TradingError("Order changed. Check the exchange.")
+        db.execute("UPDATE orders SET order_id=? WHERE client_id=?", (order_id, ticket.client_id))
+
+
+def _valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
+
+
+def _validate_report(ticket, report):
+    if not (
+        isinstance(report, Report)
+        and _valid_id(report.order_id)
+        and isinstance(report.filled, D)
+        and report.filled.is_finite()
+        and 0 <= report.filled <= ticket.qty
+        and (
+            report.quote is None
+            or (
+                isinstance(report.quote, D)
+                and report.quote.is_finite()
+                and report.quote >= 0
+                and bool(report.quote) == bool(report.filled)
+            )
+        )
+        and type(report.terminal) is bool
+        and isinstance(report.status, str)
+        and re.fullmatch(r"[a-zA-Z0-9_ -]{1,45}", report.status)
+        and report.status != "Awaiting fills"
+    ):
+        raise TradingError("Inconsistent order response. Check the exchange.")
+
+
+def _known_quote(row):
+    # The 0.4 journal has neither column. A quote must have a valid quantity basis.
+    columns = row.keys()
+    total = row["quote"] if "quote" in columns else None
+    if total is None:
+        return None, None
+    quote = D(total)
+    basis = D(row["quote_filled"] if "quote_filled" in columns else row["filled"])
+    if not (
+        basis.is_finite()
+        and 0 <= basis <= D(row["filled"])
+        and quote.is_finite()
+        and quote >= 0
+        and bool(quote) == bool(basis)
+    ):
+        raise TradingError("Invalid quote totals in the journal. Check the exchange.")
+    return quote, basis
+
+
 @accounting_precision
 def reconcile(profile, ticket, report, *, fills=None):
+    _validate_report(ticket, report)
     with _journal(profile) as db:
         if db is None:
             raise TradingError("Missing real order journal. Check the exchange.")
@@ -392,25 +514,8 @@ def reconcile(profile, ticket, report, *, fills=None):
             row
             and _ticket(row) == ticket
             and row["terminal"] == 0
-            and isinstance(report, Report)
-            and isinstance(report.order_id, str)
-            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", report.order_id)
             and row["order_id"] in ("", report.order_id)
-            and isinstance(report.filled, D)
-            and report.filled.is_finite()
-            and D(row["filled"]) <= report.filled <= ticket.qty
-            and (
-                report.quote is None
-                or (
-                    isinstance(report.quote, D)
-                    and report.quote.is_finite()
-                    and report.quote >= 0
-                    and bool(report.quote) == bool(report.filled)
-                )
-            )
-            and type(report.terminal) is bool
-            and isinstance(report.status, str)
-            and re.fullmatch(r"[a-zA-Z0-9_ -]{1,45}", report.status)
+            and 0 <= D(row["filled"]) <= report.filled
         ):
             raise TradingError("Inconsistent order response. Check the exchange.")
         awaiting = ticket.venue == "MEXC" and report.filled > 0 and fills is None
@@ -432,10 +537,8 @@ def reconcile(profile, ticket, report, *, fills=None):
         if "quote_filled" not in columns:
             db.execute("ALTER TABLE orders ADD COLUMN quote_filled TEXT")
         quote_filled = report.filled if quote is not None else None
-        if "quote" in columns and row["quote"] is not None:
-            previous = D(row["quote"])
-            basis = row["quote_filled"] if "quote_filled" in columns else None
-            previous_filled = D(basis if basis is not None else row["filled"])
+        previous, previous_filled = _known_quote(row)
+        if previous is not None:
             if quote is None:
                 quote, quote_filled = previous, previous_filled
             elif report.filled == previous_filled:
