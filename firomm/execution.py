@@ -34,6 +34,9 @@ class Market:
     firo: D
     usdt: D
     fee: D
+    total_firo: D | None = None
+    total_usdt: D | None = None
+    server_ms: int | None = None
 
     def __post_init__(self):
         r = self.rules
@@ -78,6 +81,19 @@ class Report:
     filled: D
     terminal: bool
     status: str
+    quote: D | None = None
+
+
+@dataclass(frozen=True)
+class Fill:
+    trade_id: str
+    time_ms: int
+    price: D
+    qty: D
+    quote: D
+    fee: D
+    fee_asset: str
+    maker: bool
 
 
 def outside_book(book, active, bounds=None):
@@ -134,7 +150,8 @@ def _journal(profile, *, create=False):
                 db.execute("""CREATE TABLE IF NOT EXISTS orders (
                     client_id TEXT PRIMARY KEY, venue TEXT, side TEXT, price TEXT, qty TEXT,
                     maker INTEGER, key_hash TEXT, created INTEGER, order_id TEXT DEFAULT '',
-                    filled TEXT DEFAULT '0', status TEXT DEFAULT 'Unknown', terminal INTEGER DEFAULT 0
+                    filled TEXT DEFAULT '0', status TEXT DEFAULT 'Unknown', terminal INTEGER DEFAULT 0,
+                    quote TEXT, quote_filled TEXT
                 )""")
             db.row_factory = sqlite3.Row
             with db:
@@ -178,14 +195,135 @@ def pending(profile):
     return next(iter(outstanding(profile)), None)
 
 
-def verify_closed(profile, key, ticket, confirmation):
+def can_verify(profile, ticket):
+    """A known execution cannot be replaced by a manual closure attestation."""
+    if ticket.venue != "MEXC":
+        return True
+    with _journal(profile) as db:
+        row = (
+            db
+            and db.execute(
+                "SELECT filled FROM orders WHERE client_id=? AND terminal=0", (ticket.client_id,)
+            ).fetchone()
+        )
+        return bool(row and D(row["filled"]) == 0)
+
+
+def _ensure_fills(db):
+    # An older profile may be reopened directly into order recovery.
+    db.execute("""CREATE TABLE IF NOT EXISTS mexc_fills (
+        seq INTEGER PRIMARY KEY, trade_id TEXT UNIQUE NOT NULL, client_id TEXT NOT NULL, time_ms INTEGER NOT NULL,
+        price TEXT NOT NULL, qty TEXT NOT NULL, quote TEXT NOT NULL, fee TEXT NOT NULL,
+        fee_asset TEXT NOT NULL, maker INTEGER NOT NULL
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS fills_by_order ON mexc_fills(client_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS fills_by_time ON mexc_fills(time_ms)")
+
+
+def _fills(db, client_id):
+    return {
+        row[0]: Fill(row[0], row[1], D(row[2]), D(row[3]), D(row[4]), D(row[5]), row[6], bool(row[7]))
+        for row in db.execute(
+            """SELECT trade_id,time_ms,price,qty,quote,fee,fee_asset,maker FROM mexc_fills
+               WHERE client_id=? ORDER BY time_ms,trade_id""",
+            (client_id,),
+        )
+    }
+
+
+def _merge_fills(db, ticket, report, fills):
+    """Match a complete per-order trade snapshot. Never infer a price from the limit."""
+    _ensure_fills(db)
+    prior = _fills(db, ticket.client_id)
+    seen = set()
+    qty = quote = D(0)
+    for fill in fills:
+        if not (
+            isinstance(fill, Fill)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", fill.trade_id)
+            and fill.trade_id not in seen
+            and type(fill.time_ms) is int
+            and 0 < fill.time_ms < 32503680000000
+            and positive(fill.qty)
+            and positive(fill.price)
+            and positive(fill.quote)
+            and fill.quote == fill.price * fill.qty
+            and (fill.price <= ticket.price if ticket.side == "buy" else fill.price >= ticket.price)
+            and isinstance(fill.fee, D)
+            and fill.fee.is_finite()
+            and fill.fee >= 0
+            and re.fullmatch(r"[A-Z0-9._-]{1,24}", fill.fee_asset)
+            and type(fill.maker) is bool
+            and (not ticket.maker or fill.maker)
+        ):
+            raise TradingError("Invalid MEXC execution. Verify trades at the exchange.")
+        seen.add(fill.trade_id)
+        qty += fill.qty
+        quote += fill.quote
+        if fill.trade_id in prior:
+            if prior.pop(fill.trade_id) != fill:
+                raise TradingError("MEXC changed a recorded fill. Check trade history.")
+        else:
+            db.execute(
+                "INSERT INTO mexc_fills VALUES(NULL,?,?,?,?,?,?,?,?,?)",
+                (
+                    fill.trade_id,
+                    ticket.client_id,
+                    fill.time_ms,
+                    str(fill.price),
+                    str(fill.qty),
+                    str(fill.quote),
+                    str(fill.fee),
+                    fill.fee_asset,
+                    int(fill.maker),
+                ),
+            )
+    if prior or qty != report.filled or (report.quote is not None and report.quote != quote):
+        raise TradingError("MEXC fills do not match order totals. Retry Check status.")
+    return quote
+
+
+DAY_MS = 86_400_000
+
+
+def exchange_day(server_ms):
+    if type(server_ms) is not int or not 0 < server_ms < 32503680000000:
+        raise TradingError("Missing MEXC server time. Cannot apply daily limits.")
+    return server_ms // DAY_MS
+
+
+def _ensure_days(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS mexc_days (
+        day INTEGER PRIMARY KEY, floor TEXT, cap TEXT, daily TEXT, loss TEXT,
+        opening TEXT, base TEXT, cash TEXT, after_fill INTEGER, stopped INTEGER DEFAULT 0
+    )""")
+
+
+def verify_closed(profile, key, ticket, confirmation, *, server_ms=None):
     """Manual recovery for lost acknowledgements the venue cannot resolve by client ID."""
     if confirmation != "CLOSED " + ticket.client_id or ticket not in outstanding(profile, key):
         raise TradingError("Verify closure at the exchange and enter CLOSED followed by the client ID.")
     with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        db.execute("BEGIN IMMEDIATE")
+        if ticket.venue == "MEXC":
+            row = db.execute(
+                "SELECT filled FROM orders WHERE client_id=?", (ticket.client_id,)
+            ).fetchone()
+            if row is None or D(row["filled"]) != 0:
+                raise TradingError("Known MEXC fills require Check status before closing.")
+            # Recovery can precede the first trading session of the UTC day,
+            # including immediately after upgrading a profile with a lost ack.
+            day = exchange_day(server_ms)
+            _ensure_days(db)
+            db.execute(
+                """INSERT INTO mexc_days(day,stopped) VALUES(?,2)
+                   ON CONFLICT(day) DO UPDATE SET stopped=2""",
+                (day,),
+            )
         if (
-            db is None
-            or db.execute(
+            db.execute(
                 """UPDATE orders SET status='Operator verified closed', terminal=1
                WHERE client_id=? AND key_hash=? AND terminal=0""",
                 (ticket.client_id, _fingerprint(key)),
@@ -209,6 +347,7 @@ def reserve(profile, ticket, key, allow=None):
             and ticket.price > allow.price
             and rows[0]["key_hash"] == _fingerprint(key)
             and rows[0]["order_id"]
+            and rows[0]["status"] != "Awaiting fills"
         ):
             raise TradingError("Resolve outstanding orders before submitting another.")
         db.execute(
@@ -242,7 +381,8 @@ def mark_unsent(profile, ticket):
             raise TradingError("Cannot confirm unused reservation. Check the exchange.")
 
 
-def reconcile(profile, ticket, report):
+@accounting_precision
+def reconcile(profile, ticket, report, *, fills=None):
     with _journal(profile) as db:
         if db is None:
             raise TradingError("Missing real order journal. Check the exchange.")
@@ -259,21 +399,88 @@ def reconcile(profile, ticket, report):
             and isinstance(report.filled, D)
             and report.filled.is_finite()
             and D(row["filled"]) <= report.filled <= ticket.qty
+            and (
+                report.quote is None
+                or (
+                    isinstance(report.quote, D)
+                    and report.quote.is_finite()
+                    and report.quote >= 0
+                    and bool(report.quote) == bool(report.filled)
+                )
+            )
             and type(report.terminal) is bool
             and isinstance(report.status, str)
             and re.fullmatch(r"[a-zA-Z0-9_ -]{1,45}", report.status)
         ):
             raise TradingError("Inconsistent order response. Check the exchange.")
+        awaiting = ticket.venue == "MEXC" and report.filled > 0 and fills is None
+        if row["status"] == "Awaiting fills" and (
+            not report.terminal or report.filled != D(row["filled"])
+        ):
+            raise TradingError("MEXC changed a final order. Check the exchange.")
+        quote = report.quote
+        if fills is not None:
+            if ticket.venue != "MEXC" or not isinstance(fills, tuple):
+                raise TradingError("Unexpected trade history.")
+            quote = _merge_fills(db, ticket, report, fills)
+
+        # Preserve the quantity a known total describes. After more fills it
+        # becomes a strict lower bound until a new total or trade list arrives.
+        columns = row.keys()
+        if "quote" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN quote TEXT")
+        if "quote_filled" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN quote_filled TEXT")
+        quote_filled = report.filled if quote is not None else None
+        if "quote" in columns and row["quote"] is not None:
+            previous = D(row["quote"])
+            basis = row["quote_filled"] if "quote_filled" in columns else None
+            previous_filled = D(basis if basis is not None else row["filled"])
+            if quote is None:
+                quote, quote_filled = previous, previous_filled
+            elif report.filled == previous_filled:
+                if quote != previous:
+                    raise TradingError("MEXC changed order quote totals.")
+            elif quote <= previous:
+                raise TradingError("MEXC quote total did not increase with fills.")
         db.execute(
-            "UPDATE orders SET order_id=?, filled=?, status=?, terminal=? WHERE client_id=?",
+            """UPDATE orders SET order_id=?, filled=?, status=?, terminal=?, quote=?, quote_filled=?
+               WHERE client_id=?""",
             (
                 report.order_id,
                 str(report.filled),
-                report.status,
-                int(report.terminal),
+                "Awaiting fills" if awaiting and report.terminal else report.status,
+                int(report.terminal and not awaiting),
+                str(quote) if quote is not None else None,
+                str(quote_filled) if quote_filled is not None else None,
                 ticket.client_id,
             ),
         )
+
+
+def _has_table(db, name):
+    return (
+        db is not None
+        and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        is not None
+    )
+
+
+@accounting_precision
+def _settlement(db, row):
+    if row["venue"] != "MEXC" or not _has_table(db, "mexc_fills"):
+        return ""
+    fills = _fills(db, row["client_id"])
+    if not fills:
+        return ""
+    fees = {}
+    qty = quote = D(0)
+    for fill in fills.values():
+        qty += fill.qty
+        quote += fill.quote
+        fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
+    paid = ", ".join(f"{value:f} {asset}" for asset, value in sorted(fees.items()))
+    return f"\n    {len(fills)} fills, average {quote / qty:.12f}, {quote:f} USDT gross, fees {paid}"
 
 
 def history(profile):
@@ -283,6 +490,7 @@ def history(profile):
         return "\n".join(
             f"{row['venue']} {row['side']} {row['qty']} at {row['price']}  /  "
             f"{row['status']}  /  filled {row['filled']} FIRO  /  {row['client_id']}"
+            + _settlement(db, row)
             for row in db.execute("SELECT * FROM orders ORDER BY terminal, rowid DESC LIMIT 10")
         )
 

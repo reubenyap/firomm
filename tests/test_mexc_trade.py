@@ -7,15 +7,18 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
+from firomm import live_limits, mexc_trade, venues
 from firomm import mexc_http as api
-from firomm import mexc_trade, venues
-from firomm.execution import Report, Ticket, TradingError
+from firomm.execution import Fill, Report, Ticket, TradingError, history, outstanding
 from firomm.mexc_trade import Client, MexcError
 from firomm.model import EPOCH
+from firomm.trading import Plan, Session
 from tests.test_mexc_http import sample
 
 BUY = Ticket("MEXC", "buy", D(".54"), D(10), "FD" + "a" * 24)
@@ -34,6 +37,25 @@ def order(ticket=BUY, **changes):
         "origQty": str(ticket.qty),
         "status": "NEW",
         "executedQty": "0",
+        **changes,
+    }
+
+
+def trade(ticket=BUY, **changes):
+    return {
+        "symbol": "FIROUSDT",
+        "orderId": "MEXC123",
+        "clientOrderId": ticket.client_id,
+        "id": "fill1",
+        "price": str(ticket.price),
+        "qty": "2",
+        "quoteQty": str(2 * ticket.price),
+        "commission": "0.001",
+        "commissionAsset": "USDT",
+        "time": EPOCH,
+        "isBuyer": ticket.side == "buy",
+        "isMaker": ticket.maker,
+        "isSelfTrade": False,
         **changes,
     }
 
@@ -96,11 +118,11 @@ class TradingTests(unittest.TestCase):
     def reply(self, _limit):
         method, path = self.http.request.call_args.args
         route = path.partition("?")[0].removeprefix("/api/v3/")
-        if route == "order":
+        if route in ("order", "order/test"):
             result = self.orders.popleft()
             if isinstance(result, Exception):
                 raise result
-            if method == "POST":
+            if method == "POST" and route == "order":
                 self.now += 3  # Signed expiry applies to dispatch, not the reply.
         else:
             self.assertEqual(method, "GET")
@@ -114,6 +136,7 @@ class TradingTests(unittest.TestCase):
         before = venues.live_rules("MEXC")
         market = self.client.preflight()
         self.assertEqual((market.firo, market.usdt, market.fee), (100, 70, D(".0005")))
+        self.assertEqual((market.total_firo, market.total_usdt, market.server_ms), (104, 93, EPOCH))
         self.assertEqual((market.bid, market.ask), (D(".5499"), D(".5501")))
         self.assertEqual((market.bid_qty, market.ask_qty), (100, 100))
         self.assertEqual(market.rules.tick, D(".00001"))
@@ -168,6 +191,168 @@ class TradingTests(unittest.TestCase):
                     )
                 self.assertEqual(parse_qs(message), expected)
 
+    def test_public_exchange_time_never_reads_private_data_or_accepts_ambiguous_day(self):
+        client = Client(None, self.cancelled)
+        self.assertEqual(client.server_ms(), EPOCH)
+        (call,) = self.http.request.call_args_list
+        self.assertEqual(call.args, ("GET", "/api/v3/time"))
+        self.assertNotIn("X-MEXC-APIKEY", call.kwargs["headers"])
+
+        delay = 1.25
+
+        def delayed(*args, **kwargs):
+            self.now += delay
+
+        self.http.request.side_effect = delayed
+        with self.assertRaisesRegex(MexcError, "slow"):
+            client.server_ms()
+        delay = 0.5
+        self.data["time"]["serverTime"] = EPOCH - 400
+        with self.assertRaisesRegex(MexcError, "UTC"):
+            client.server_ms()
+        self.data["time"]["serverTime"] = True
+        with self.assertRaises(MexcError):
+            client.server_ms()
+
+    def test_submission_stops_on_utc_rollover_before_signing_or_during_tls(self):
+        self.data["time"]["serverTime"] = EPOCH - 500
+        self.client.preflight()
+        with (
+            patch.object(mexc_trade.Client, "_timestamp", return_value=EPOCH),
+            self.assertRaisesRegex(MexcError, "UTC"),
+        ):
+            self.client.submit(BUY)
+        self.client.preflight()
+
+        def rollover():
+            self.now += 0.5
+
+        self.http.connect.side_effect = rollover
+        with self.assertRaisesRegex(MexcError, "UTC"):
+            self.client.submit(BUY)
+        self.assertFalse(self.client.post_attempted or self.writes())
+
+    def test_signed_order_expires_before_midnight_allowing_for_time_sync_latency(self):
+        self.data["time"]["serverTime"] = EPOCH - 800
+
+        def delay_sync(method, path, **kwargs):
+            if path == "/api/v3/time":
+                self.now += 0.25
+
+        self.http.request.side_effect = delay_sync
+        self.client.preflight()
+        self.orders.extend((order(), order()))
+        self.client.submit(BUY)
+        (call,) = self.writes()
+        params = parse_qs(call.args[1].partition("?")[2])
+        self.assertEqual(int(params["timestamp"][0]), EPOCH - 800)
+        self.assertTrue(0 < int(params["recvWindow"][0]) < 550)
+
+    def test_total_balance_preserves_precision_and_missing_is_unknown(self):
+        usdt = self.data["account"]["balances"].pop()
+        usdt.update(free="10.000000000000000000000000000001", locked="0.125")
+        self.data["account"]["balances"] = [usdt]
+        market = self.client.preflight()
+        self.assertEqual(market.total_usdt, D("10.125000000000000000000000000001"))
+        self.assertEqual(market.firo, 0)
+        self.assertIsNone(market.total_firo)
+
+    def test_diagnostic_signs_only_the_test_route_and_exhausts_preflight(self):
+        self.client.preflight()
+        self.orders.append({})
+
+        def delayed_budget(weight):
+            self.assertEqual(weight, 1)
+            self.now += 0.5
+
+        with patch.object(api, "_budget", side_effect=delayed_budget):
+            self.client.test_order(SELL)
+        for operation in (self.client.test_order, self.client.submit):
+            with self.assertRaises(MexcError):
+                operation(SELL)
+        self.assertFalse(self.client.post_attempted)
+        (call,) = self.writes()
+        self.assertEqual(call.args[0], "POST")
+        self.assertEqual(call.kwargs["headers"]["X-MEXC-APIKEY"], self.entry.key)
+        self.assertNotIn(self.entry.secret, str(call))
+        route, query = call.args[1].split("?")
+        self.assertEqual(route, "/api/v3/order/test")
+        message, signature = query.split("&signature=")
+        self.assertEqual(
+            signature, hmac.digest(self.entry.secret.encode(), message.encode(), "sha256").hex()
+        )
+        self.assertEqual(
+            parse_qs(message),
+            {
+                "symbol": ["FIROUSDT"],
+                "side": ["SELL"],
+                "type": ["LIMIT_MAKER"],
+                "quantity": ["8"],
+                "price": ["0.56"],
+                "newClientOrderId": [SELL.client_id],
+                "stpMode": ["CANCEL_TAKER"],
+                "recvWindow": ["1500"],
+                "timestamp": [str(EPOCH + 500)],
+            },
+        )
+
+    def test_diagnostic_checks_book_until_write_but_accepts_later_reply(self):
+        self.client.preflight()
+        self.now += 1.75
+        self.orders.append({})
+
+        def delay(*args, **kwargs):
+            self.now += 0.5
+
+        self.http.request.side_effect = delay
+        self.client.test_order(BUY)
+        self.http.request.side_effect = None
+        self.client.preflight()
+        self.now += 1.75
+        self.http.connect.side_effect = delay
+        with self.assertRaises(MexcError):
+            self.client.test_order(BUY)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertFalse(self.client.post_attempted)
+
+        # A later reply must still obey cancellation and the operation deadline.
+        self.http.connect.side_effect = None
+        api._recent.clear()
+        self.client.preflight()
+        self.http.request.side_effect = lambda *a, **kw: self.cancelled.set()
+        with self.assertRaises(MexcError):
+            self.client.test_order(BUY)
+        self.assertEqual(len(self.writes()), 2)
+        self.assertFalse(self.client.post_attempted)
+
+    def test_diagnostic_rejection_or_timeout_never_submits_or_retries(self):
+        for result in ([], order(), {"code": 0}, TimeoutError(self.entry.secret)):
+            api._recent.clear()
+            self.client.preflight()
+            self.http.reset_mock()
+            self.orders.append(result)
+            with self.subTest(result=type(result)), self.assertRaises(MexcError) as caught:
+                self.client.test_order(BUY)
+            self.assertNotIn(self.entry.secret, str(caught.exception))
+            with self.assertRaises(MexcError):
+                self.client.submit(BUY)
+            (call,) = self.http.request.call_args_list
+            self.assertEqual(call.args[0], "POST")
+            self.assertTrue(call.args[1].startswith("/api/v3/order/test?"))
+            self.assertFalse(self.client.post_attempted)
+
+    def test_diagnostic_checks_expiry_and_order_constraints_before_post(self):
+        self.client.preflight()
+        with self.assertRaises(TradingError):
+            self.client.test_order(replace(SELL, price=D(".53")))
+        with self.assertRaises(MexcError):
+            self.client.submit(SELL)
+        self.client.preflight()
+        self.now += 2
+        with self.assertRaises(MexcError):
+            self.client.test_order(BUY)
+        self.assertFalse(self.writes())
+
     def test_public_prices_only_use_current_rules_and_no_authorization(self):
         self.assertEqual(self.client.prices(), (D(".5499"), D(".5501")))
         self.assertEqual(len(self.http.request.call_args_list), 3)
@@ -197,6 +382,7 @@ class TradingTests(unittest.TestCase):
                 self.client.preflight,
                 lambda: self.client.query(BUY),
                 lambda: self.client.cancel(BUY),
+                lambda: self.client.fills(BUY, Report("MEXC123", D(10), True, "FILLED")),
             ):
                 self.http.reset_mock()
                 with self.subTest(change=patch_info), self.assertRaises(MexcError):
@@ -334,6 +520,176 @@ class TradingTests(unittest.TestCase):
             self.client.submit(BUY)
         self.assertEqual(self.client.query(BUY), Report("MEXC123", D(10), True, "FILLED"))
         self.assertEqual(len(self.writes()), 1)
+
+    def test_query_preserves_aggregate_quote_and_rejects_inconsistent_totals(self):
+        executed = order(status="FILLED", executedQty="10")
+        for name in ("cumulativeQuoteQty", "cummulativeQuoteQty"):
+            self.orders.append({**executed, name: "5.4"})
+            self.assertEqual(self.client.query(BUY).quote, D("5.4"))
+        for row in (
+            dict(executed, cumulativeQuoteQty="-1"),
+            dict(executed, cumulativeQuoteQty=None),
+            dict(executed, cumulativeQuoteQty="5.4", cummulativeQuoteQty="5.0"),
+            dict(executed, cumulativeQuoteQty="0"),
+            order(cumulativeQuoteQty="1"),
+        ):
+            self.orders.append(row)
+            with self.assertRaises(MexcError):
+                self.client.query(BUY)
+
+    def test_fill_lookup_by_order_preserves_execution_price_and_fee_currency(self):
+        report = Report("MEXC123", D(4), False, "PARTIALLY_FILLED")
+        self.data["myTrades"] = [
+            trade(price="0.53", quoteQty="1.06", commissionAsset="FIRO"),
+            trade(id=321, clientOrderId=None, isMaker=True, commissionAsset="MX"),
+        ]
+        self.assertEqual(
+            self.client.fills(BUY, report),
+            (
+                Fill("fill1", EPOCH, D(".53"), D(2), D("1.06"), D(".001"), "FIRO", False),
+                Fill("321", EPOCH, D(".54"), D(2), D("1.08"), D(".001"), "MX", True),
+            ),
+        )
+        self.assertEqual([w for _, w in api._recent], [1, 1, 10])
+        self.assertFalse(self.writes())
+        call = self.http.request.call_args
+        self.assertEqual(call.kwargs["headers"]["X-MEXC-APIKEY"], self.entry.key)
+        self.assertNotIn(self.entry.secret, str(call))
+        route, query = call.args[1].split("?")
+        self.assertEqual(route, "/api/v3/myTrades")
+        message, signature = query.split("&signature=")
+        self.assertEqual(
+            signature, hmac.digest(self.entry.secret.encode(), message.encode(), "sha256").hex()
+        )
+        self.assertEqual(
+            parse_qs(message),
+            {
+                "symbol": ["FIROUSDT"],
+                "orderId": [report.order_id],
+                "limit": ["1000"],
+                "recvWindow": ["5000"],
+                "timestamp": [str(EPOCH)],
+            },
+        )
+
+    def test_mismatched_fills_and_ambiguous_history_are_not_returned(self):
+        report = Report("MEXC123", D(2), True, "PARTIALLY_CANCELED")
+        for changes in (
+            {"symbol": "OTHER"},
+            {"orderId": "different"},
+            {"clientOrderId": "other"},
+            {"isBuyer": True},
+            {"isBuyer": 0},
+            {"isMaker": False},
+            {"isMaker": 1},
+            {"isSelfTrade": True},
+            {"isSelfTrade": 0},
+            {"isSelfTrade": "false"},
+            {"time": 0},
+            {"id": " "},
+            {"id": False},
+            {"commissionAsset": "MX\n"},
+            {"commission": "-1"},
+            {"price": "0.55"},
+            {"quoteQty": 0},
+            {"qty": "3"},
+            {"id": self.entry.key},
+            {"id": "id_" + self.entry.secret},
+        ):
+            api._recent.clear()
+            self.data["myTrades"] = [trade(SELL, **changes)]
+            with self.subTest(field=next(iter(changes))), self.assertRaises(MexcError) as caught:
+                self.client.fills(SELL, report)
+            self.assertNotIn(self.entry.secret, str(caught.exception))
+            self.assertNotIn(self.entry.key, str(caught.exception))
+        valid = trade(SELL)
+        for rows in (
+            [],
+            {},
+            [valid, valid],
+            [valid, trade(SELL, commission="0")],
+            [trade(SELL, id=i) for i in range(1, 1002)],
+            [{k: v for k, v in valid.items() if k != "commission"}],
+        ):
+            api._recent.clear()
+            self.data["myTrades"] = rows
+            with self.assertRaises(MexcError):
+                self.client.fills(SELL, report)
+        self.assertFalse(self.writes())
+
+    def test_range_session_cancels_both_legs_before_settling_late_fills(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        limits = live_limits.Limits(D(50), D(150), D(100), D(5))
+        plan = Plan(
+            "MEXC",
+            "Two-sided range",
+            D(10),
+            1,
+            D(".1"),
+            clip=D(10),
+            participation=D(10),
+            lower=D(".50"),
+            upper=D(".60"),
+            width=D(100),
+            limits=limits,
+        )
+        tickets = {}
+
+        def exchange(method, path, **kwargs):
+            route, _, query = path.partition("?")
+            if method == "POST":
+                ticket = outstanding(profile)[-1]
+                params = parse_qs(query)
+                self.assertEqual(params["newClientOrderId"], [ticket.client_id])
+                self.assertEqual(params["side"], [ticket.side.upper()])
+                tickets[ticket.side] = ticket
+                row = order(ticket, orderId=ticket.side)
+                self.orders.extend((row, row))
+                self.data["openOrders"].append(row)
+            elif route == "/api/v3/myTrades":
+                self.assertEqual(
+                    [c.args[0] for c in self.writes()], ["POST", "POST", "DELETE", "DELETE"]
+                )
+                side = parse_qs(query)["orderId"][0]
+                row = trade(tickets[side], orderId=side, id="fill_" + side, isSelfTrade=None)
+                if side == "sell":
+                    del row["isSelfTrade"]
+                self.data["myTrades"] = [row]
+
+        def stop_after_pair(_):
+            if len(tickets) == 2 and not self.cancelled.is_set():
+                self.cancelled.set()
+                for side, ticket in tickets.items():
+                    row = order(ticket, orderId=side)
+                    final = dict(
+                        row,
+                        status="PARTIALLY_CANCELED",
+                        executedQty="2",
+                        cumulativeQuoteQty=str(ticket.price * 2),
+                    )
+                    self.orders.extend((row, {}, final))
+
+        self.http.request.side_effect = exchange
+        session = Session(profile, self.entry, plan, self.cancelled, stop_after_pair, preview_ms=EPOCH)
+        session.run()
+        writes = self.writes()
+        self.assertEqual([c.args[0] for c in writes], ["POST", "POST", "DELETE", "DELETE"])
+        self.assertCountEqual(
+            [parse_qs(c.args[1].partition("?")[2])["orderId"][0] for c in writes[2:]],
+            ["buy", "sell"],
+        )
+        self.assertEqual(sum(weight for _, weight in api._recent), 194)
+        self.assertEqual(session.filled, {"buy": D(2), "sell": D(2)})
+        self.assertFalse(outstanding(profile))
+        self.assertEqual(history(profile).count("fees 0.001 USDT"), 2)
+
+        # The next preflight must match two fills at 0.5445 and 0.5555, less both fees.
+        api._recent.clear()
+        self.data["openOrders"].clear()
+        self.data["account"]["balances"][1]["free"] = "90.020"
+        market = Client(self.entry, Event()).preflight()
+        exposure = live_limits.assess(profile, limits, market, (), D(".001"))
+        self.assertEqual((exposure.firo, exposure.usdt, exposure.used), (104, D("93.020"), D("2.20")))
 
     def test_cancel_matches_original_ticket_and_rechecks_late_fills(self):
         self.orders.extend(

@@ -9,8 +9,9 @@ from threading import Event
 from unittest.mock import Mock, call, patch
 
 from firomm import trading
-from firomm.execution import Market, Report, TradingError, history, outstanding, reserve
-from firomm.model import Rules
+from firomm.execution import Fill, Market, Report, TradingError, history, outstanding, reserve
+from firomm.live_limits import Limits
+from firomm.model import EPOCH, Rules
 from firomm.trading import Plan, Session, resolve
 from firomm.vault import Entry
 
@@ -23,8 +24,12 @@ BOOK = Market(
     D(100),
     D(100),
     D("0.002"),
+    total_firo=D(100),
+    total_usdt=D(100),
+    server_ms=EPOCH,
 )
-MANUAL = Plan("MEXC", "Limit buy", D(5), 1, D("0.2"), limit=D("0.56"))
+LIMITS = Limits(D(0), D(120), D(20), D(10))
+MANUAL = Plan("MEXC", "Limit buy", D(5), 1, D("0.2"), limit=D("0.56"), limits=LIMITS)
 RANGE = Plan(
     "NonKYC",
     "Two-sided range",
@@ -46,6 +51,21 @@ def report(ticket, filled=0, *, terminal=False):
     return Report("id-" + ticket.client_id, D(filled), terminal, status)
 
 
+def fills(ticket, response):
+    return (
+        Fill(
+            "trade-" + ticket.client_id,
+            EPOCH,
+            ticket.price,
+            response.filled,
+            ticket.price * response.filled,
+            D(0),
+            "USDT",
+            ticket.maker,
+        ),
+    )
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.profile = Path(self.enterContext(TemporaryDirectory()))
@@ -59,6 +79,7 @@ class SessionTests(unittest.TestCase):
         for factory in self.clients.values():
             client = factory.return_value
             client.preflight.return_value = BOOK
+            client.fills.side_effect = fills
             client.prices.return_value = (BOOK.bid, BOOK.ask)
             client.submit.side_effect = client.query.side_effect = report
             client.cancel.side_effect = lambda t: report(t, terminal=True)
@@ -166,14 +187,36 @@ class SessionTests(unittest.TestCase):
 
     def test_buyback_replaces_only_the_remaining_amount_after_cancellation(self):
         plan = Plan(
-            "MEXC", "Buyback", D(10), 1, D("0.2"), limit=D("0.56"), clip=D(6), participation=D(10)
+            "MEXC",
+            "Buyback",
+            D(10),
+            1,
+            D("0.2"),
+            limit=D("0.56"),
+            clip=D(6),
+            participation=D(10),
+            limits=LIMITS,
         )
         client = self.clients[plan.venue].return_value
+        client.preflight.side_effect = [
+            BOOK,
+            replace(BOOK, total_firo=D(105), usdt=D("97.2505"), total_usdt=D("97.2505")),
+        ]
         client.submit.side_effect = lambda t: (
             report(t, t.qty, terminal=True) if self.now else report(t, 2)
         )
         client.query.side_effect = lambda t: report(t, 3)
         client.cancel.side_effect = lambda t: report(t, 5, terminal=True)
+
+        def executions(t, response):
+            if t.qty != 6 or response.filled != 5:
+                return fills(t, response)
+            # The final two FIRO are a new execution after the observed partial.
+            (first,) = fills(t, report(t, 3))
+            (last,) = fills(t, report(t, 2))
+            return first, replace(last, trade_id="late")
+
+        client.fills.side_effect = executions
         session = self.session(plan)
         session.run()
         first, second = [c.args[0] for c in client.submit.call_args_list]

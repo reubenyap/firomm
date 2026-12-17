@@ -3,6 +3,7 @@
 import os
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,8 +17,19 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea
 
 from firomm import trade_dialog
-from firomm.execution import Market, Report, Ticket, TradingError, new_id, pending, reserve
-from firomm.model import Command, Config, Rules, View
+from firomm.execution import (
+    Fill,
+    Market,
+    Report,
+    Ticket,
+    TradingError,
+    new_id,
+    pending,
+    reconcile,
+    reserve,
+)
+from firomm.live_limits import DAY_MS, Limits, saved
+from firomm.model import EPOCH, Command, Config, Rules, View
 from firomm.store import Store
 from firomm.trade_dialog import TradeDialog
 from firomm.ui import STYLE, Window
@@ -66,6 +78,9 @@ class TradeDialogTests(unittest.TestCase):
                 D(50),
                 D(100),
                 D("0.001"),
+                total_firo=D(50),
+                total_usdt=D(100),
+                server_ms=EPOCH,
             )
             client.submit.return_value = client.query.return_value = Report("123", D(0), False, "Open")
             client.cancel.return_value = Report("123", D(0), True, "Canceled")
@@ -113,6 +128,10 @@ class TradeDialogTests(unittest.TestCase):
             "lower": "0.8",
             "upper": "1.2",
             "width": "100",
+            "min_firo": "0",
+            "max_firo": "80",
+            "daily_usdt": "75",
+            "loss_usdt": "5",
         }.items():
             if d.fields[name].isVisible():
                 d.fields[name].setText(value)
@@ -133,6 +152,127 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(d.confirm.isVisible() and d.stop.isVisible())
         self.clients[d.venue].return_value.submit.assert_not_called()
         self.assertEqual(self.clients[d.venue].call_args.args[0], self.entries[d.venue])
+
+    def test_mexc_diagnostics_require_consent_and_cannot_arm_or_save_limits(self):
+        d = self.dialog()
+        self.assertTrue(d.test_mexc.isVisible() and d.test_order.isVisible())
+        self.assertFalse(any(field.text() for field in d.fields.values()))
+        d.phrase.setText(self.phrase)
+        d.test_mexc.click()
+        self.assertFalse(d.phrase.text() or d.control)
+        self.clients["MEXC"].assert_not_called()
+
+        self.unlock(d, d.test_mexc)
+        self.wait(lambda: d.control is None)
+        client = self.clients["MEXC"].return_value
+        client.preflight.assert_called_once()
+        client.test_order.assert_not_called()
+        self.assertIn("MEXC", d.status.text())
+        self.assertFalse(d.permission.isChecked() or d.start.isVisible() or d.confirm.isVisible())
+
+        self.configure(d, "Two-sided range")
+        for name in trade_dialog._LIMITS:
+            d.fields[name].clear()
+        self.unlock(d, d.preview)
+        self.assertIsNone(d.control)
+        self.assertIn("Minimum FIRO", d.status.text())
+        client.preflight.assert_called_once()
+        self.unlock(d, d.test_order)
+        self.wait(lambda: d.control is None)
+        client.test_order.assert_called_once()
+        bid = client.test_order.call_args.args[0]
+        self.assertEqual((bid.side, bid.maker, bid.qty), ("buy", True, D(5)))
+        self.assertIn("Test accepted", d.status.text())
+        self.assertFalse(d.start.isVisible() or d.permission.isChecked() or d.confirm.isVisible())
+        self.assertIsNone(saved(self.profile))
+        self.assertIsNone(pending(self.profile))
+        client.submit.assert_not_called()
+        client.cancel.assert_not_called()
+
+    def test_mexc_test_is_exclusive_and_stoppable(self):
+        d = self.dialog()
+        running = Event()
+
+        def diagnose(entry, control, plan):
+            running.set()
+            control.abort.wait(3)
+            return "Test stopped."
+
+        with patch.object(trade_dialog, "diagnose", side_effect=diagnose):
+            self.unlock(d, d.test_mexc)
+            self.assertTrue(running.wait(3))
+            self.assertFalse(d.preview.isVisible() or d.test_order.isVisible() or d.start.isVisible())
+            self.assertFalse(d.exchange.isEnabled() or d.keys.isEnabled() or d.form.isEnabled())
+            d.confirm.setText("TRADE MEXC")
+            d.arm()
+            self.assertFalse(d.control.confirm.is_set())
+            d.stop.click()
+            self.wait(lambda: d.control is None)
+        self.assertTrue(d.preview.isVisible() and d.test_mexc.isVisible())
+        self.assertFalse(d.phrase.text() or d.confirm.text() or d.permission.isChecked())
+        self.clients["MEXC"].assert_not_called()
+
+    def test_mexc_limits_persist_only_after_start_and_never_apply_to_nonkyc(self):
+        d = self.dialog()
+        self.preview(d)
+        self.assertIsNone(saved(self.profile))
+        self.assertFalse(d.test_mexc.isVisible() or d.test_order.isVisible())
+        d.fields["daily_usdt"].setText("9999")
+        d.confirm.setText("TRADE MEXC")
+        d.start.click()
+        self.wait(lambda: self.clients["MEXC"].return_value.submit.called)
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        limits = Limits(D(0), D(80), D(75), D(5))
+        self.assertEqual(saved(self.profile), limits)
+        d.close()
+        restored = self.dialog()
+        self.assertTrue(restored.limit_box.isVisible())
+        for name in trade_dialog._LIMITS:
+            self.assertEqual(D(restored.fields[name].text()), getattr(limits, name))
+        restored.exchange.setCurrentText("NonKYC")
+        self.assertFalse(restored.test_mexc.isVisible() or restored.test_order.isVisible())
+        self.assertFalse(restored.limit_box.isVisible())
+        self.configure(restored)
+        self.assertIsNone(restored.read_plan().limits)
+        restored.exchange.setCurrentText("MEXC")
+        self.assertEqual(restored.fields["daily_usdt"].text(), "75")
+        self.clients["NonKYC"].assert_not_called()
+
+    def test_mexc_confirmation_cannot_cross_into_another_utc_day(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        client.preflight.side_effect = (market, replace(market, server_ms=market.server_ms + DAY_MS))
+        self.preview(d)
+        d.confirm.setText("TRADE MEXC")
+        d.start.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("UTC", d.status.text())
+        client.submit.assert_not_called()
+        self.assertIsNone(pending(self.profile))
+        self.assertIsNone(saved(self.profile))
+
+    def test_known_mexc_fills_require_reconciliation_instead_of_manual_release(self):
+        order = Ticket("MEXC", "buy", D(1), D(10), new_id())
+        reserve(self.profile, order, self.entries["MEXC"].key)
+        reconcile(self.profile, order, Report("123", D(1), False, "PARTIALLY_FILLED"))
+        d = self.dialog()
+        self.assertTrue(d.query.isVisible() and d.cancel.isVisible())
+        self.assertFalse(d.test_mexc.isVisible() or d.test_order.isVisible() or d.preview.isVisible())
+        self.assertFalse(d.external.isVisible() or d.confirm.isVisible())
+        self.assertIn("reconcile", d.status.text())
+        self.assertEqual(pending(self.profile), order)
+        self.clients["MEXC"].assert_not_called()
+        client = self.clients["MEXC"].return_value
+        client.query.return_value = Report("123", D(1), True, "PARTIALLY_CANCELED", D(1))
+        client.fills.return_value = (Fill("567", EPOCH, D(1), D(1), D(1), D("0.001"), "USDT", False),)
+        self.unlock(d, d.query)
+        self.wait(lambda: d.control is None)
+        self.assertIsNone(pending(self.profile))
+        self.assertIn("0.001 USDT", d.log.toPlainText())
+        self.assertFalse(d.preview.isVisible() or d.test_mexc.isVisible() or d.test_order.isVisible())
+        client.submit.assert_not_called()
 
     def test_no_consent_or_missing_trading_key_cannot_use_read_only_key(self):
         d = self.dialog()
@@ -259,9 +399,24 @@ class TradeDialogTests(unittest.TestCase):
             d.external.click()
             self.assertEqual(pending(self.profile), order)
             warning.return_value = QMessageBox.Yes
+            factory = self.clients["MEXC"]
+            client = factory.return_value
+            client.server_ms.side_effect = [TradingError("No clock"), EPOCH]
             self.unlock(d, d.external)
+            self.wait(lambda: d.control is None)
+            self.assertEqual(pending(self.profile), order)
+            self.assertIn("No clock", d.status.text())
+            d.confirm.setText("CLOSED " + order.client_id)
+            self.unlock(d, d.external)
+            self.wait(lambda: d.control is None)
         self.assertIsNone(pending(self.profile))
-        self.clients["MEXC"].assert_not_called()
+        self.assertIsNone(saved(self.profile))
+        self.assertEqual(client.server_ms.call_count, 2)
+        for call in factory.call_args_list:
+            self.assertIsNone(call.args[0])
+        client.preflight.assert_not_called()
+        client.submit.assert_not_called()
+        client.cancel.assert_not_called()
 
     def test_cannot_rearm_after_profile_lock_loss(self):
         d = self.dialog()

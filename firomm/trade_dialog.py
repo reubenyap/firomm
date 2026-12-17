@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -23,11 +24,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import TradingError, history, pending, verify_closed
+from .execution import TradingError, can_verify, history, pending, verify_closed
 from .key_dialog import KeyDialog, _field
+from .live_limits import Limits, saved
 from .model import LIVE_VENUES
 from .reads import ReadError
-from .trading import CLIENTS, INTERVAL, MODES, Plan, Session, preview, resolve
+from .trading import CLIENTS, INTERVAL, MODES, Plan, Session, diagnose, preview, resolve
 from .vault import Vault, VaultError, trading_slot
 
 
@@ -69,17 +71,28 @@ class _Control:
         self.events.put(("progress", message))
 
 
-def _run(profile, entry, venue, plan, action, control):
+def _run(profile, entry, venue, plan, action, control, verification=None):
     result = "Stopped. Check the exchange for any outstanding orders."
     try:
-        if action != "preview":
+        if action == "verify" and venue == "MEXC":
+            server_ms = CLIENTS[venue](None, control).server_ms()
+            if not control.is_set():
+                verify_closed(profile, entry.key, *verification, server_ms=server_ms)
+                result = "Recorded external verification. MEXC orders are blocked until midnight UTC."
+            return
+        if action in ("query", "cancel"):
             resolve(profile, entry, venue, cancel=action == "cancel")
             result = "All tracked orders are closed."
             return
         if pending(profile) or control.is_set():
             raise TradingError("Check outstanding orders before starting.")
+        if venue == "MEXC" and action in ("test", "test_order"):
+            result = diagnose(entry, control, plan)
+            return
+        if action != "preview":
+            raise TradingError("Unsupported trading action.")
         market = CLIENTS[venue](entry, control).preflight()
-        detail = preview(plan, market)
+        detail = preview(plan, market, profile)
         ready = time.monotonic()
         control.events.put(("preview", detail))
         while not control.is_set():
@@ -93,7 +106,9 @@ def _run(profile, entry, venue, plan, action, control):
                     "Armed. Waiting for the request budget, then rechecking balances and prices."
                 )
                 if not control.wait(max(0, ready + INTERVAL - time.monotonic())):
-                    result = Session(profile, entry, plan, control, control.notify).run()
+                    result = Session(
+                        profile, entry, plan, control, control.notify, preview_ms=market.server_ms
+                    ).run()
                 return
     except (TradingError, ReadError) as exc:
         result = str(exc)
@@ -113,6 +128,12 @@ _FIELDS = {
     "lower": "Range floor (USDT)",
     "upper": "Range ceiling (USDT)",
     "width": "Half-width (basis points)",
+}
+_LIMITS = {
+    "min_firo": "Minimum FIRO held",
+    "max_firo": "Maximum FIRO held",
+    "daily_usdt": "Daily order value (USDT)",
+    "loss_usdt": "Daily loss stop (USDT)",
 }
 
 
@@ -160,16 +181,33 @@ class TradeDialog(QDialog):
         self.mode.addItems(MODES)
         form.addRow("Strategy", self.mode)
         self.fields = {}
-        for name, title in _FIELDS.items():
+        for name, title in (_FIELDS | _LIMITS).items():
             field = QLineEdit()
             field.setAccessibleName(title)
             field.setMaxLength(28)
             self.fields[name] = field
-            form.addRow(title, field)
+            if name in _FIELDS:
+                form.addRow(title, field)
         self.mode.currentIndexChanged.connect(self._select)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         form.addRow(self.hint)
+        self.limit_box = QWidget()
+        limits = QGridLayout(self.limit_box)
+        limits.setContentsMargins(0, 0, 0, 0)
+        caption = QLabel(
+            "Start saves these MEXC limits. You can only tighten them until midnight UTC, "
+            "when the daily loss stop resets."
+        )
+        caption.setWordWrap(True)
+        caption.setObjectName("muted")
+        limits.addWidget(caption, 0, 0, 1, len(_LIMITS))
+        for column, (name, title) in enumerate(_LIMITS.items()):
+            label = QLabel(title)
+            label.setWordWrap(True)
+            limits.addWidget(label, 1, column)
+            limits.addWidget(self.fields[name], 2, column)
+        form.addRow(self.limit_box)
         inner.addWidget(self.form)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
         self.details = QLabel()
@@ -204,11 +242,26 @@ class TradeDialog(QDialog):
 
         self.preview = button("Preview real orders", lambda: self.begin("preview"))
         self.preview.setObjectName("primary")
+        self.test_mexc = button("Test MEXC", lambda: self.begin("test"))
+        self.test_mexc.setToolTip("Check the trading key, account and market without an order.")
+        self.test_order = button("Test order (no trade)", lambda: self.begin("test_order"))
+        self.test_order.setToolTip(
+            "Check the first strategy order with MEXC's test endpoint. "
+            "For two-sided range, only the bid is tested."
+        )
         self.start = button("Start real trading", self.arm)
         self.start.setObjectName("danger")
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))
         self.external = button("Verify manually", self.manual_close)
+        self._idle_actions = (
+            self.preview,
+            self.test_mexc,
+            self.test_order,
+            self.query,
+            self.cancel,
+            self.external,
+        )
         self.stop = button("Stop and cancel", self.halt)
         self.stop.setObjectName("danger")
         buttons.addStretch()
@@ -239,8 +292,17 @@ class TradeDialog(QDialog):
         )
         for field in self.fields.values():
             field.clear()
+        self.limit_box.setVisible(venue == "MEXC")
         self._select()
         self.reset()
+        if venue == "MEXC" and not self.preview.isHidden():
+            try:
+                limits = saved(self.profile)
+                if limits:
+                    for name in _LIMITS:
+                        self.fields[name].setText(format(getattr(limits, name), "f"))
+            except TradingError as exc:
+                self.status.setText(str(exc))
 
     def manage_keys(self):
         if self.control or self.invalidated:
@@ -258,14 +320,14 @@ class TradeDialog(QDialog):
         mode = self.mode.currentText()
         paired = mode == "Two-sided range"
         form = self.form.layout()
-        for name, field in self.fields.items():
+        for name in _FIELDS:
             visible = (
                 name in ("total", "minutes", "fee_pct")
                 or (name == "limit" and not paired)
                 or (name in ("lower", "upper", "width") and paired)
                 or (name in ("clip", "participation") and not mode.startswith("Limit"))
             )
-            form.setRowVisible(field, visible)
+            form.setRowVisible(self.fields[name], visible)
         total = self.fields["total"]
         title = "Total FIRO per side" if paired else _FIELDS["total"]
         form.labelForField(total).setText(title)
@@ -303,46 +365,54 @@ class TradeDialog(QDialog):
         self.keys.setEnabled(False)
         try:
             self.order = pending(self.profile)
+            manual = bool(self.order and can_verify(self.profile, self.order))
             log = history(self.profile)
         except TradingError as exc:
             self.status.setText(str(exc))
             self.form.hide()
-            for b in (self.preview, self.query, self.cancel, self.external):
+            for b in self._idle_actions:
                 b.hide()
             return
-        self.exchange.setEnabled(not self.order and not recovery)
+        ready = not self.order and not recovery
+        self.exchange.setEnabled(ready)
         self.keys.setEnabled(True)
         self.log.setPlainText(log)
         self.log.setVisible(bool(log))
-        self.form.setVisible(not self.order)
+        self.form.setVisible(ready)
         self.form.setEnabled(True)
-        self.preview.setVisible(not self.order)
-        for b in (self.query, self.cancel, self.external):
+        self.preview.setVisible(ready)
+        for b in (self.test_mexc, self.test_order):
+            b.setVisible(ready and self.venue == "MEXC")
+        self.external.setVisible(manual)
+        for b in (self.query, self.cancel):
             b.setVisible(bool(self.order))
         self.permission.setEnabled(True)
         self.phrase.setEnabled(True)
         if self.order:
             message += f"\nUnresolved on {self.order.venue}. Check the venue before any new order."
-            self.confirm.setPlaceholderText(f"Manual closure only: CLOSED {self.order.client_id}")
-            self.confirm.show()
+            if manual:
+                self.confirm.setPlaceholderText(f"Manual closure only: CLOSED {self.order.client_id}")
+                self.confirm.show()
+            else:
+                message += "\nUse Check status to reconcile MEXC fills before trading again."
         self.status.setText(message.strip())
         if recovery and not self.order:
-            self.form.hide()
-            self.preview.hide()
             self.phrase.hide()
             self.permission.hide()
             self.details.hide()
 
-    def read_plan(self):
-        values = {}
-        for name, field in self.fields.items():
-            if field.isHidden():
-                continue
+    def read_plan(self, *, test_order=False):
+        def read(name):
+            field = self.fields[name]
             value = field.text().strip()
             pattern = r"[0-9]{1,4}" if name == "minutes" else r"[0-9]{1,12}(?:\.[0-9]{1,12})?"
             if not re.fullmatch(pattern, value):
-                raise TradingError(f"Enter a decimal number for {_FIELDS[name]}.")
-            values[name] = int(value) if name == "minutes" else D(value)
+                raise TradingError(f"Enter a decimal number for {field.accessibleName()}.")
+            return int(value) if name == "minutes" else D(value)
+
+        values = {name: read(name) for name in _FIELDS if not self.fields[name].isHidden()}
+        if self.venue == "MEXC" and not test_order:
+            values["limits"] = Limits(**{name: read(name) for name in _LIMITS})
         return Plan(self.venue, self.mode.currentText(), **values)
 
     def unlock(self):
@@ -364,7 +434,7 @@ class TradeDialog(QDialog):
             vault.lock()
 
     def manual_close(self):
-        if self.invalidated or self.control or not self.order:
+        if self.invalidated or self.control or not self.order or self.external.isHidden():
             return
         try:
             if self.confirm.text() != "CLOSED " + self.order.client_id:
@@ -377,7 +447,12 @@ class TradeDialog(QDialog):
                     self,
                     "External verification",
                     "This only clears the local hold. It sends no cancellation. I verified directly on "
-                    "the exchange that this order cannot fill again and accounted for any fills.",
+                    "the exchange that this order cannot fill again and accounted for any fills."
+                    + (
+                        " FiroMM will read MEXC's public clock and block further MEXC orders until midnight UTC."
+                        if self.venue == "MEXC"
+                        else ""
+                    ),
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -386,18 +461,28 @@ class TradeDialog(QDialog):
                 return
             if self.invalidated:
                 return
+            if self.venue == "MEXC":
+                self.begin("verify", verification=(self.order, self.confirm.text()))
+                return
             verify_closed(self.profile, self.unlock().key, self.order, self.confirm.text())
             self.reset("Recorded external verification. Check actual fills on the exchange.")
         except (TradingError, VaultError) as exc:
             self.status.setText(str(exc))
 
-    def begin(self, action):
-        if self.invalidated or self.control or bool(self.order) != (action != "preview"):
+    def begin(self, action, *, verification=None):
+        recovery = action in ("query", "cancel", "verify")
+        if self.invalidated or self.control or bool(self.order) != recovery:
+            return
+        testing = action in ("test", "test_order")
+        if testing and self.venue != "MEXC":
             return
         try:
-            plan = self.read_plan() if not self.order else None
+            plan = None
+            if action in ("preview", "test_order"):
+                plan = self.read_plan(test_order=testing)
             entry = self.unlock()
         except (TradingError, VaultError) as exc:
+            self.phrase.clear()
             self.status.setText(str(exc))
             return
         self.control = _Control(self.worker_failed)
@@ -407,15 +492,16 @@ class TradeDialog(QDialog):
         self.form.setEnabled(False)
         self.permission.setEnabled(False)
         self.phrase.setEnabled(False)
-        for widget in (self.preview, self.query, self.cancel, self.external, self.confirm):
+        for widget in (*self._idle_actions, self.confirm):
             widget.hide()
+        self.stop.setText("Stop test" if testing else "Stop and cancel")
         self.stop.setVisible(not self.order)
         self.stop.setEnabled(True)
         self.status.setText(f"Checking {self.venue}…")
         try:
             Thread(
                 target=_run,
-                args=(self.profile, entry, self.venue, plan, action, self.control),
+                args=(self.profile, entry, self.venue, plan, action, self.control, verification),
                 name="real-spot",
             ).start()
         except RuntimeError:

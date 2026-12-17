@@ -82,6 +82,21 @@ def read_json(open_connection, path, headers, *, error, defer_reads, account_tim
     return _request(open_connection, path, headers, error, defer_reads, account_time, "GET", None)
 
 
+def mexc_order_test(open_connection, query, headers, *, error, defer_reads, account_time, send_time):
+    """Keep diagnostics on a fixed non-matching route, separate from order submission."""
+    return _request(
+        open_connection,
+        "/api/v3/order/test?" + query,
+        headers,
+        error,
+        defer_reads,
+        account_time,
+        "POST",
+        None,
+        send_time=send_time,
+    )
+
+
 def order_json(
     open_connection,
     path,
@@ -112,15 +127,25 @@ def order_json(
 
 
 def _request(
-    open_connection, path, headers, error, defer_reads, account_time, method, body, submission=None
+    open_connection,
+    path,
+    headers,
+    error,
+    defer_reads,
+    account_time,
+    method,
+    body,
+    submission=None,
+    send_time=None,
 ):
-    sending = submission is not None
+    if submission is not None:
+        send_time = submission.send_time
     started = time.monotonic()
 
     def remaining():
         seconds = 5 - (time.monotonic() - started)
-        if sending:
-            seconds = min(seconds, submission.send_time())
+        if send_time is not None:
+            seconds = min(seconds, send_time())
         elif account_time:
             seconds = min(seconds, account_time())
         if not 0 < seconds <= 5:
@@ -131,18 +156,18 @@ def _request(
         remaining()
         with closing(open_connection(remaining)) as connection:
             connection.remaining = remaining
-            if sending:
+            if send_time is not None:
                 # Establish TLS before marking the first possible order write.
                 # The socket also checks remaining() on each sendall.
                 connection.connect()
             remaining()
-            if sending:
+            if submission is not None:
                 submission.post_attempted = True
             if body is None:
                 connection.request(method, path, headers=headers)
             else:
                 connection.request(method, path, body=body, headers=headers)
-            sending = False
+            send_time = None
             remaining()
             with connection.getresponse() as response:
                 # A canceled read can still receive a venue-wide cooldown

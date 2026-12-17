@@ -10,15 +10,16 @@ from urllib.parse import urlencode
 
 from . import mexc_http as api
 from . import venues
-from .execution import Market, Report, Ticket, TradingError, outside_book, validate_ticket
+from .execution import DAY_MS, Fill, Market, Report, Ticket, TradingError, outside_book, validate_ticket
 from .mexc_feed import _rules
 from .mexc_http import MexcError
 from .model import MAX_FEED_AGE
 from .offline import mexc_network
-from .reads import _amount, _when, order_json, read_json
+from .reads import _amount, _when, mexc_order_test, order_json, read_json
 from .risk import accounting_precision
 
 _PERMISSIONS = {"SPOT_ACCOUNT_READ", "SPOT_DEAL_READ", "SPOT_DEAL_WRITE"}
+_FILL_LIMIT = 1000
 
 
 def _kind(ticket):
@@ -30,14 +31,20 @@ def _check_ticket(ticket):
         raise MexcError("Expected a MEXC FIRO/USDT ticket.")
 
 
+def _identifier(value):
+    if (
+        type(value) not in (str, int)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", str(value))
+        or str(value) == "0"
+    ):
+        raise MexcError("Unexpected MEXC identifier.")
+    return str(value)
+
+
 def _identity(row, ticket):
     # The query documentation names the quantity Qty. Open orders and POST use origQty.
-    order_id = row["orderId"]
     if (
-        type(order_id) not in (str, int)
-        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", str(order_id))
-        or str(order_id) == "0"
-        or row["symbol"] != api._PAIR
+        row["symbol"] != api._PAIR
         or row["type"] != _kind(ticket)
         or row["side"] != ticket.side.upper()
         or _amount(row["price"]) != ticket.price
@@ -45,7 +52,7 @@ def _identity(row, ticket):
         or ("Qty" in row and _amount(row["Qty"]) != ticket.qty)
     ):
         raise MexcError("MEXC order does not match the submitted ticket.")
-    return str(order_id)
+    return _identifier(row["orderId"])
 
 
 def _report(row, ticket):
@@ -66,7 +73,14 @@ def _report(row, ticket):
         or (status in ("PARTIALLY_CANCELED", "PARTIALLY_FILLED") and 0 < filled < ticket.qty)
     ):
         raise MexcError("MEXC returned an inconsistent order status.")
-    return Report(order_id, filled, status not in ("NEW", "PARTIALLY_FILLED"), status)
+    quote = None
+    for field in ("cumulativeQuoteQty", "cummulativeQuoteQty"):
+        if field in row:
+            value = _amount(row[field])
+            if bool(value) != bool(filled) or (quote is not None and value != quote):
+                raise MexcError("Inconsistent MEXC quote total.")
+            quote = value
+    return Report(order_id, filled, status not in ("NEW", "PARTIALLY_FILLED"), status, quote)
 
 
 def _book(rules, data):
@@ -91,7 +105,18 @@ class Client:
             raise MexcError("MEXC order operation canceled or timed out.")
         return left
 
+    def _day_left(self):
+        # The server sampled its clock between the start of our time request and
+        # receipt of the reply. Budget the full round trip and 1 ms of rounding.
+        left = (DAY_MS - self._server % DAY_MS - 1) / 1000 - (time.monotonic() - self._start)
+        if left <= 0:
+            raise MexcError("MEXC UTC day may have changed. Check daily limits and preview again.")
+        return left
+
     def send_time(self):
+        return min(self._depth_time(), self._day_left())
+
+    def _depth_time(self):
         left = MAX_FEED_AGE / 1000 - (time.monotonic() - self._depth_at)
         if not 0 < left <= MAX_FEED_AGE / 1000:
             raise MexcError("MEXC order book expired. Check the order status before continuing.")
@@ -121,11 +146,26 @@ class Client:
         except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
             raise MexcError("Unexpected MEXC trading response. Verify the order on MEXC.") from None
 
+    def _sync(self):
+        self._server = _when(api._get("time", account_time=self._remaining)["serverTime"])
+        self._synced = time.monotonic()
+
+    def _check_sync(self):
+        if not 0 <= self._synced - self._start <= 1:
+            raise MexcError("MEXC server time check was too slow.")
+        self._day_left()
+
+    def server_ms(self):
+        """Verify the current exchange day without accessing account data."""
+        with self._operation(public=True):
+            self._sync()
+            self._check_sync()
+            return self._server
+
     def _authorize(self):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", self._entry.key) or not self._entry.secret:
             raise MexcError("A MEXC trading key and secret are required.")
-        self._server = _when(api._get("time", account_time=self._remaining)["serverTime"])
-        self._synced = time.monotonic()
+        self._sync()
         info = self._get("apiKeyInfo")
         validity = info.get("remainingValidity")
         if (
@@ -138,22 +178,28 @@ class Client:
         ):
             raise MexcError("Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE on MEXC.")
 
-    def _signed(self, method, ticket=None, order_id=None):
-        route = "order"
-        stamp, window = self._timestamp(), 5000
-        if method == "GET" and ticket is None:
-            route, params = "selfSymbols", {}
-        elif method == "GET":
-            params = {"symbol": api._PAIR, "origClientOrderId": ticket.client_id}
-        elif method == "DELETE" and order_id:
-            params = {"symbol": api._PAIR, "orderId": order_id}
-        elif method == "POST" and ticket:
-            # A slow TLS handshake must not extend the usable lifetime of
-            # this depth snapshot. Leave the normal timeout for the response.
-            window = int(self.send_time() * 1000)
-            if window < 1:
-                raise MexcError("MEXC order book expired.")
-            params = {
+    def _sign(self, params, *, weight=1, use_depth=False):
+        api._budget(weight)
+        # Sample the timestamp before the remaining book lifetime so a stall
+        # cannot extend the signed deadline of a submission or test.
+        stamp = self._timestamp()
+        if use_depth and stamp // DAY_MS != self._server // DAY_MS:
+            raise MexcError("MEXC UTC day changed. Check daily limits and preview again.")
+        window = int(self.send_time() * 1000) if use_depth else 5000
+        if window < 1:
+            raise MexcError("MEXC order book expired.")
+        query = urlencode(dict(params, recvWindow=window, timestamp=stamp))
+        signature = hmac.digest(self._entry.secret.encode(), query.encode(), "sha256").hex()
+        headers = {
+            "Accept": "application/json",
+            "Connection": "close",
+            "X-MEXC-APIKEY": self._entry.key,
+        }
+        return f"{query}&signature={signature}", headers
+
+    def _order_query(self, ticket):
+        return self._sign(
+            {
                 "symbol": api._PAIR,
                 "side": ticket.side.upper(),
                 "type": _kind(ticket),
@@ -161,18 +207,31 @@ class Client:
                 "price": format(ticket.price, "f"),
                 "newClientOrderId": ticket.client_id,
                 "stpMode": "CANCEL_TAKER",
-            }
+            },
+            use_depth=True,
+        )
+
+    def _signed(self, method, ticket=None, order_id=None):
+        route = "order"
+        if method == "GET" and order_id is not None:
+            route = "myTrades"
+            query, headers = self._sign(
+                {"symbol": api._PAIR, "orderId": order_id, "limit": _FILL_LIMIT}, weight=10
+            )
+        elif method == "GET" and ticket is None:
+            route = "selfSymbols"
+            query, headers = self._sign({})
+        elif method == "GET":
+            query, headers = self._sign(
+                {"symbol": api._PAIR, "origClientOrderId": ticket.client_id}, weight=2
+            )
+        elif method == "DELETE" and order_id:
+            query, headers = self._sign({"symbol": api._PAIR, "orderId": order_id})
+        elif method == "POST" and ticket:
+            query, headers = self._order_query(ticket)
         else:
             raise MexcError("Missing order parameters.")
-        api._budget(2 if method == "GET" and ticket is not None else 1)
-        query = urlencode(dict(params, recvWindow=window, timestamp=stamp))
-        signature = hmac.digest(self._entry.secret.encode(), query.encode(), "sha256").hex()
-        path = f"/api/v3/{route}?{query}&signature={signature}"
-        headers = {
-            "Accept": "application/json",
-            "Connection": "close",
-            "X-MEXC-APIKEY": self._entry.key,
-        }
+        path = f"/api/v3/{route}?{query}"
         if method == "GET":
             return read_json(
                 api._open,
@@ -225,8 +284,8 @@ class Client:
 
     def _depth(self, rules):
         self._depth_at = time.monotonic()
-        book = Context().run(_book, rules, api._get("depth", account_time=self.send_time))
-        self.send_time()
+        book = Context().run(_book, rules, api._get("depth", account_time=self._depth_time))
+        self._depth_time()
         return book
 
     def prices(self, active=(), bounds=None):
@@ -235,10 +294,10 @@ class Client:
             book = outside_book(self._depth(rules), active, bounds)
             return book.bids[0][0], book.asks[0][0]
 
+    @accounting_precision
     def preflight(self, allow=None, bounds=None):
         with self._operation():
-            if not 0 <= self._synced - self._start <= 1:
-                raise MexcError("MEXC server time check was too slow for order entry.")
+            self._check_sync()
             if allow is not None:
                 _check_ticket(allow)
                 if allow.side != "buy":
@@ -250,6 +309,12 @@ class Client:
                 raise MexcError("MEXC has disabled trading on this account.")
             snapshot = api._parse(account, self._get("tradeFee"), [], [], self._server)
             funds = {asset: free or D(0) for asset, free, _ in snapshot.balances}
+            # Available can be lower than free. An omitted asset has no spendable
+            # funds and no confirmed balance for inventory reconciliation.
+            totals = {
+                asset: free + locked if free is not None else None
+                for asset, free, locked in snapshot.balances
+            }
             for row in account["balances"]:
                 asset = row["asset"]
                 if asset in funds and row.get("available") is not None:
@@ -278,7 +343,11 @@ class Client:
                 funds["FIRO"],
                 funds["USDT"],
                 max(snapshot.maker, snapshot.taker),
+                total_firo=totals["FIRO"],
+                total_usdt=totals["USDT"],
+                server_ms=self._timestamp(),
             )
+            self._day_left()
             self._ready = market, allow
             return market
 
@@ -310,6 +379,26 @@ class Client:
         ):
             raise MexcError("Order exceeds MEXC price or value limits.")
 
+    def test_order(self, ticket):
+        """Consume one preflight, even if the diagnostic is rejected or times out."""
+        try:
+            self.validate(ticket)
+        finally:
+            self._ready = None
+        with self._operation(resume=True):
+            query, headers = self._order_query(ticket)
+            result = mexc_order_test(
+                api._open,
+                query,
+                headers,
+                error=MexcError,
+                defer_reads=api.defer_reads,
+                account_time=self._remaining,
+                send_time=self.send_time,
+            )
+            if result != {}:
+                raise MexcError("MEXC did not confirm the test order.")
+
     def submit(self, ticket):
         self.validate(ticket)
         self._ready = None
@@ -329,6 +418,61 @@ class Client:
         _check_ticket(ticket)
         with self._operation():
             return self._query(ticket)
+
+    def fills(self, ticket, report):
+        """Read executions only for the exchange order matched to this ticket."""
+        _check_ticket(ticket)
+        with self._operation():
+            if (
+                not isinstance(report, Report)
+                or _identifier(report.order_id) != report.order_id
+                or any(value in report.order_id for value in (self._entry.key, self._entry.secret))
+                or not 0 < report.filled <= ticket.qty
+            ):
+                raise MexcError("Verify the MEXC order before reading fills.")
+            rows = self._signed("GET", order_id=report.order_id)
+            if not isinstance(rows, list) or not 0 < len(rows) <= _FILL_LIMIT:
+                raise MexcError("Missing or excessive MEXC fills. Check the exchange.")
+            result = {}
+            for row in rows:
+                trade_id = _identifier(row["id"])
+                asset = row["commissionAsset"]
+                maker = row["isMaker"]
+                price = _amount(row["price"])
+                qty = _amount(row["qty"])
+                quote = _amount(row["quoteQty"])
+                if (
+                    row["symbol"] != api._PAIR
+                    or _identifier(row["orderId"]) != report.order_id
+                    or row.get("clientOrderId") not in (None, ticket.client_id)
+                    or row["isBuyer"] is not (ticket.side == "buy")
+                    or (row.get("isSelfTrade") is not None and row["isSelfTrade"] is not False)
+                    or type(maker) is not bool
+                    or (ticket.maker and not maker)
+                    or not price
+                    or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
+                    or not 0 < qty <= report.filled
+                    or not quote
+                    or trade_id in result
+                    or not re.fullmatch(r"[A-Z0-9._-]{1,24}", asset)
+                    or any(
+                        value in field
+                        for value in (self._entry.key, self._entry.secret)
+                        for field in (trade_id, asset)
+                    )
+                ):
+                    raise MexcError("Inconsistent MEXC trade history. Check the exchange.")
+                result[trade_id] = Fill(
+                    trade_id,
+                    _when(row["time"]),
+                    price,
+                    qty,
+                    quote,
+                    _amount(row["commission"]),
+                    asset,
+                    maker,
+                )
+            return tuple(result.values())
 
     def cancel(self, ticket):
         _check_ticket(ticket)

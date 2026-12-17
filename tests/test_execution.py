@@ -28,7 +28,7 @@ from firomm.mexc_http import MexcError
 from firomm.model import Book
 from firomm.reads import order_json
 from firomm.trading import preview
-from tests.test_trading import BOOK, MANUAL, RANGE
+from tests.test_trading import BOOK, MANUAL, RANGE, fills
 
 
 class PolicyTests(unittest.TestCase):
@@ -181,7 +181,8 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(TradingError):
             reserve(self.profile, replace(self.ask, client_id=new_id()), self.key, self.bid)
         for t, oid in ((self.bid, "venue1"), (self.ask, "venue2")):
-            reconcile(self.profile, t, Report(oid, D("2.2"), True, "CANCELED"))
+            result = Report(oid, D("2.2"), True, "CANCELED")
+            reconcile(self.profile, t, result, fills=fills(t, result))
         self.assertIsNone(pending(self.profile))
         self.assertEqual(history(self.profile).count("filled 2.2"), 2)
         with self.assertRaises(TradingError):
@@ -190,6 +191,35 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn(self.key.encode(), path.read_bytes())
         if os.name == "posix":
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_missing_quote_after_more_fills_keeps_strict_lower_bound(self):
+        reserve(self.profile, self.bid, self.key)
+        reconcile(self.profile, self.bid, replace(self.report, quote=D(".81")))
+        larger = replace(self.report, filled=D(2))
+        for _ in range(2):
+            reconcile(self.profile, self.bid, larger)
+        for quote in (D(".80"), D(".81")):
+            with self.subTest(quote=quote), self.assertRaisesRegex(TradingError, "increase"):
+                reconcile(self.profile, self.bid, replace(larger, quote=quote))
+
+        final = replace(larger, terminal=True, status="CANCELED")
+        reconcile(self.profile, self.bid, final)
+        (fill,) = fills(self.bid, final)
+        cheaper = replace(fill, price=D(".40"), quote=D(".80"))
+        with self.assertRaisesRegex(TradingError, "increase"):
+            reconcile(self.profile, self.bid, final, fills=(cheaper,))
+        self.assertEqual(pending(self.profile), self.bid)
+        self.assertNotIn("gross", history(self.profile))
+        reconcile(self.profile, self.bid, final, fills=(fill,))
+        self.assertIsNone(pending(self.profile))
+
+    def test_trade_snapshot_supplies_missing_order_quote(self):
+        reserve(self.profile, self.bid, self.key)
+        trades = fills(self.bid, self.report)
+        reconcile(self.profile, self.bid, self.report, fills=trades)
+        with self.assertRaisesRegex(TradingError, "quote totals"):
+            reconcile(self.profile, self.bid, replace(self.report, quote=D(".80")))
+        reconcile(self.profile, self.bid, replace(self.report, quote=D(".81")))
 
     def test_missing_first_leg_and_corrupt_terminal_flags_block_new_reservations(self):
         with self.assertRaises(TradingError):
@@ -213,7 +243,10 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(TradingError):
                 verify_closed(self.profile, key, self.bid, phrase)
         self.assertEqual(pending(self.profile), self.bid)
-        verify_closed(self.profile, self.key, self.bid, confirmation)
+        with self.assertRaisesRegex(TradingError, "server time"):
+            verify_closed(self.profile, self.key, self.bid, confirmation)
+        self.assertEqual(pending(self.profile), self.bid)
+        verify_closed(self.profile, self.key, self.bid, confirmation, server_ms=BOOK.server_ms)
         self.assertIsNone(pending(self.profile))
         self.assertIn("Operator verified closed", history(self.profile))
         (self.profile / "real-orders.sqlite").write_bytes(b"damaged")

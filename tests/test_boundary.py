@@ -178,6 +178,8 @@ for network, dial, host, other_dial, other_host in (
                         self.assertEqual(path.name, "trade_dialog.py")
                     if "trade_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
+                    if "mexc_order_test" in modules:
+                        self.assertEqual(path.name, "mexc_trade.py")
                     if {"order_json", "_request"} & modules:
                         self.assertIn(path.name, ("mexc_trade.py", "nonkyc_trade.py"))
                     for prefix in ("mexc", "nonkyc"):
