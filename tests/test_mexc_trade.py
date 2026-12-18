@@ -809,6 +809,91 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(last_report(profile, bid).filled, int(buy in rows))
         self.assertFalse(self.writes())
 
+    def test_range_session_replans_after_partial_between_status_and_open_orders(self):
+        for side, conflict in (("buy", None), ("sell", None), ("buy", "changed"), ("sell", "missing")):
+            with self.subTest(side=side, conflict=conflict), TemporaryDirectory() as td:
+                self.check_snapshot_fill(Path(td), side, conflict)
+
+    def check_snapshot_fill(self, profile, side, conflict):
+        self.orders.clear()
+        api._recent.clear()
+        posted = {}
+        working = {}
+        polled = {}
+        events = []
+
+        def advance(seconds):
+            self.now += seconds
+            return False
+
+        def exchange(method, path, **kwargs):
+            route, _, query = path.partition("?")
+            params = parse_qs(query)
+            if method == "POST":
+                ticket = outstanding(profile)[-1]
+                oid = f"id{len(posted)}"
+                posted[oid] = ticket
+                working[oid] = order(ticket, orderId=oid)
+                self.orders.extend((working[oid], working[oid]))
+                events.append("post")
+            elif method == "DELETE":
+                row = working.pop(params["orderId"][0])
+                canceled = "PARTIALLY_CANCELED" if row["executedQty"] != "0" else "CANCELED"
+                self.orders.extend(({}, dict(row, status=canceled)))
+                events.append("cancel")
+            elif route == "/api/v3/order" and not self.orders:
+                cid = params["origClientOrderId"][0]
+                row = next(r for r in working.values() if r["clientOrderId"] == cid)
+                self.orders.append(row)
+                polled[row["side"]] = row["status"]
+            elif route == "/api/v3/openOrders":
+                rows = list(working.values())
+                if len(posted) == len(rows) == 2:
+                    # Both status reads returned NEW. Only the later snapshot saw the fill.
+                    self.assertEqual(polled, {"BUY": "NEW", "SELL": "NEW"})
+                    i = 0 if side == "buy" else 1
+                    rows[i].update(status="PARTIALLY_FILLED", executedQty="2")
+                    if conflict == "missing":
+                        rows.pop(1 - i)
+                    elif conflict == "changed":
+                        rows[1 - i] = dict(rows[1 - i], orderId="other")
+                self.data["openOrders"] = rows
+            elif route == "/api/v3/myTrades":
+                oid = params["orderId"][0]
+                ticket = posted[oid]
+                self.data["myTrades"] = [trade(ticket, orderId=oid)]
+                sign = 1 if side == "buy" else -1
+                base, cash = self.data["account"]["balances"]
+                base["free"] = str(100 + sign * 2)
+                cash["free"] = str(90 - sign * 2 * ticket.price - D(".001"))
+                events.append("settle")
+
+        self.http.request.side_effect = exchange
+        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
+        with (
+            patch("firomm.trading.time", mexc_trade.time),
+            patch.object(api, "time", mexc_trade.time),
+            patch.object(self.cancelled, "wait", side_effect=advance),
+            patch.dict(self.data, account=deepcopy(self.data["account"])),
+        ):
+            if conflict == "missing":
+                with self.assertRaisesRegex(MexcError, "Resolve all other"):
+                    session.run()
+            elif conflict == "changed":
+                with self.assertRaisesRegex(TradingError, "Inconsistent order"):
+                    session.run()
+            else:
+                session.run()
+                replacements = {t.side: t.qty for t in list(posted.values())[2:]}
+                expected = {"buy": 10, "sell": 10}
+                expected[side] = 8
+                self.assertEqual(replacements, expected)
+        cycle = ["post", "post", "cancel", "cancel"]
+        self.assertEqual(events, cycle + ["settle"] + ([] if conflict else cycle))
+        self.assertEqual(session.filled[side], 2)
+        self.assertEqual(history(profile).count("fees 0.001 USDT"), 1)
+        self.assertFalse(outstanding(profile))
+
     def test_newer_bid_fill_prevents_ask_even_when_account_totals_are_unchanged(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
 

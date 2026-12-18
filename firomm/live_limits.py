@@ -196,6 +196,15 @@ class Exposure:
 
     def after_partial(self, profile, ticket, filled):
         """Mark the confirmed position, reserving only the remainder of this order."""
+        remaining = tuple(
+            replace(ticket, qty=ticket.qty - filled) if t.client_id == ticket.client_id else t
+            for t in self.orders
+            if t.client_id != ticket.client_id or filled < ticket.qty
+        )
+        return self.after_fills(profile, remaining)
+
+    def after_fills(self, profile, remaining=()):
+        """Rebuild holdings from settled history and reserve only orders still working."""
         with _journal(profile) as db:
             row = _last(db)
             if not row or row["day"] != self.day or row["stopped"]:
@@ -206,11 +215,7 @@ class Exposure:
             firo=D(row["base"]) + base,
             usdt=D(row["cash"]) + cash,
             used=used,
-            orders=tuple(
-                replace(ticket, qty=ticket.qty - filled) if t.client_id == ticket.client_id else t
-                for t in self.orders
-                if t.client_id != ticket.client_id or filled < ticket.qty
-            ),
+            orders=remaining,
         )
 
     def check(self, bid, *, profile=None):

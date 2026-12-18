@@ -111,6 +111,10 @@ def _book(rules, data):
     return venues.Mexc(allow_snapshot=True).ingest(data, 0)
 
 
+class PartialFill(MexcError):
+    """All expected open orders matched, but execution raced the status check."""
+
+
 class OperationCanceled(MexcError):
     """A cooperative stop requested by the session, distinct from a timeout."""
 
@@ -352,9 +356,12 @@ class Client:
         self._depth_time()
         return book
 
-    def prices(self, active=(), bounds=None):
+    def prices(self, active=(), bounds=None, *, rules=None):
         with self._operation(public=True):
-            rules, _ = self._market_rules()
+            # After a pair closes, fetch only a fresh mark under the last
+            # verified rules. Replacements still need a full preflight.
+            if rules is None:
+                rules, _ = self._market_rules()
             book = outside_book(self._depth(rules), active, bounds)
             return book.bids[0][0], book.asks[0][0]
 
@@ -456,7 +463,7 @@ class Client:
         if len(rows) != len(active) or verified != expected.keys():
             raise MexcError("Resolve all other FIRO/USDT orders on MEXC before trading.")
         if partial:
-            raise MexcError("Range order partly filled during the MEXC check. Check fills.")
+            raise PartialFill("Range order partly filled during the MEXC check. Check fills.")
 
     def _report(self, row, ticket, order, *, remember=False):
         try:

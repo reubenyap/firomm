@@ -272,6 +272,85 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(session.exposure.orders, ())
         self.assertIsNone(pending(self.profile))
 
+    def test_immediate_bid_fill_stops_on_out_of_range_second_book(self):
+        outside = replace(
+            BOOK,
+            bid=D(".6099"),
+            ask=D(".6101"),
+            firo=D(104),
+            total_firo=D(104),
+            usdt=D("97.822"),
+            total_usdt=D("97.822"),
+        )
+        self.client.preflight.side_effect = [BOOK, outside]
+        self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        with (
+            patch.object(Session, "_wait", return_value=False),
+            self.assertRaisesRegex(TradingError, "Midpoint outside"),
+        ):
+            self.session().run()
+        self.client.submit.assert_called_once()
+        self.client.fills.assert_called_once()
+        self.assertIsNone(pending(self.profile))
+
+    def test_submission_fill_retires_pair_before_wait_or_history(self):
+        for side, qty, private in (
+            ("sell", 4, True),
+            ("sell", 4, False),
+            ("sell", 2, False),
+            ("buy", 2, True),
+        ):
+            with self.subTest(side=side, qty=qty, private=private), TemporaryDirectory() as td:
+                self.check_submission_fill(Path(td), side, qty, private)
+
+    def check_submission_fill(self, profile, side, qty, private):
+        self.profile = profile
+        self.stop.clear()
+        self.client.reset_mock()
+        self.now = 0
+        self.hint.set()
+        actions = []
+
+        def result(ticket, *, canceled=False):
+            filled = qty if ticket.side == side else 0
+            return report(ticket, filled, terminal=canceled or filled == ticket.qty)
+
+        def cancel(ticket):
+            actions.append((ticket.side, self.now))
+            return result(ticket, canceled=True)
+
+        def history(ticket, status):
+            actions.append(("history", self.now))
+            self.now += 9
+            self.stop.set()
+            return fills(ticket, status)
+
+        self.client.submit.side_effect = self.client.query.side_effect = result
+        self.client.fills.side_effect = history
+        self.client.cancel.side_effect = cancel
+        session = self.session(replace(PAIR, private_updates=private))
+        session.run()
+        expected = [("buy", 0)]
+        if side == "sell" and qty < 4:
+            expected.append(("sell", 0))
+        self.assertEqual(actions, [*expected, ("history", 0)])
+        self.assertEqual(session.filled[side], qty)
+        self.assertEqual(self.client.submit.call_count, 1 if side == "buy" else 2)
+        self.client.query.assert_not_called()
+        self.assertIsNone(pending(self.profile))
+
+    def test_ask_fill_cannot_restart_with_uncertain_bid(self):
+        self.client.submit.side_effect = lambda t: (
+            report(t, t.qty, terminal=True) if t.side == "sell" else report(t)
+        )
+        self.client.cancel.side_effect = TradingError("Unknown bid status")
+        with self.assertRaisesRegex(TradingError, "may still be live"):
+            self.session().run()
+        self.assertEqual(self.now, 0)
+        self.assertEqual(self.client.submit.call_count, 2)
+        self.client.fills.assert_called_once()
+        self.assertEqual(pending(self.profile).side, "buy")
+
     def test_slow_second_preflight_cannot_submit_after_bid_expires(self):
         def delay(allow=None, bounds=None):
             if allow:
@@ -312,6 +391,54 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.client.cancel.call_count, 2)
         with self.assertRaisesRegex(TradingError, "Daily loss"):
             preview(PAIR, BOOK, self.profile)
+
+    def test_full_request_window_delays_only_the_settled_mark(self):
+        # Two rapid partial fills and a disconnected stream can consume the
+        # last local requests. Keep cancellation ahead of history and the wait.
+        def status(ticket, *, canceled=False):
+            return report(ticket, 2 if canceled or ticket.side == "sell" else 0, terminal=canceled)
+
+        def mark(*, rules):
+            self.assertEqual(self.now, 10)
+            self.assertEqual(rules, BOOK.rules)
+            self.stop.set()
+            return BOOK.bid, BOOK.ask
+
+        def delay():
+            self.assertEqual(self.now, 0)
+            self.assertEqual(self.client.cancel.call_count, 2)
+            self.assertEqual(self.client.fills.call_count, 2)
+            self.assertIsNone(pending(self.profile))
+            return 10
+
+        self.client.submit.side_effect = status
+        self.client.cancel.side_effect = lambda t: status(t, canceled=True)
+        self.client.prices.side_effect = mark
+        session = self.session()
+        with patch.object(trading, "depth_delay", side_effect=delay):
+            session.run()
+        self.client.prices.assert_called_once()
+        self.assertEqual(session.filled, {"buy": 2, "sell": 2})
+        self.assertEqual(session.exposure.orders, ())
+
+    def test_closed_pair_uses_settled_inventory_for_loss_stop(self):
+        # At this bid the initial position is 0.01 USDT above the stop.
+        # The two FIRO bought at .5445 take the position through it.
+        self.client.query.side_effect = lambda t: report(t, 2)
+        self.client.cancel.side_effect = lambda t: report(t, 2 if t.side == "buy" else 0, terminal=True)
+        self.client.prices.return_value = D(".45"), D(".55")
+        session = self.session()
+        with self.assertRaisesRegex(TradingError, "Daily loss"):
+            session.run()
+        self.assertEqual(session.exposure.firo, 102)
+        self.assertEqual(session.exposure.orders, ())
+        self.assertEqual(
+            [c[0] for c in self.client.method_calls][-4:], ["cancel", "cancel", "fills", "prices"]
+        )
+        self.assertIsNone(pending(self.profile))
+        recovered = replace(BOOK, total_firo=D(102), total_usdt=D("98.911"), usdt=D("98.911"))
+        with self.assertRaisesRegex(TradingError, "Daily loss"):
+            preview(PAIR, recovered, self.profile)
 
     def test_partial_ends_pair_and_cannot_hang_or_refill_early(self):
         self.client.query.side_effect = lambda t: report(t, int(t.side == "sell"))

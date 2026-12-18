@@ -148,7 +148,7 @@ for network, dial, host, other_dial, other_host in (
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
         stream_imports = {
-            ("trading.py", "mexc_http"): {"can_poll_orders"},
+            ("trading.py", "mexc_http"): {"can_poll_orders", "depth_delay"},
             ("mexc_private.py", "mexc_trade"): {"Client"},
             ("mexc_private.py", "mexc_http"): {"defer_reads", "MexcError"},
             ("mexc_private.py", "mexc_feed"): {"_control"},

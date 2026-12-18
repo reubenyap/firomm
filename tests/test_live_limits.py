@@ -504,13 +504,13 @@ class JournalTests(unittest.TestCase):
                         preview(plan, latest, profile)
                 self.assertIsNone(pending(profile))
 
-    def test_completed_ask_is_settled_before_marking_the_remaining_bid(self):
+    def test_completed_ask_retires_bid_before_settlement_and_loss_mark(self):
         plan = replace(RANGE, venue="MEXC", limits=LIMITS)
         self.client.preflight.return_value = BOOK
         self.client.fills.side_effect = fills
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         # Marking 100 FIRO at .4498 would stop the day. The 4 FIRO sale at
-        # .5555 covers even the remaining bid's worst case at this mark.
+        # .5555 prevents that loss once the bid is confirmed canceled.
         self.client.prices.return_value = D(".4498"), D(".56")
 
         def completed_ask(t):
@@ -523,10 +523,16 @@ class JournalTests(unittest.TestCase):
                 self.client.submit.side_effect = completed_ask if immediate else report
                 self.client.query.side_effect = completed_ask
                 session = Session(profile, self.entry, plan, Event(), Mock())
-                with patch.object(Session, "_wait", side_effect=[True, False, False]):
+                waits = [False] if immediate else [True, False]
+                with patch.object(Session, "_wait", side_effect=waits):
                     session.run()
-                (remaining,) = self.client.prices.call_args.args[0]
+                self.client.prices.assert_called_once_with(rules=BOOK.rules)
+                remaining = self.client.cancel.call_args.args[0]
                 self.assertEqual(remaining.side, "buy")
+                self.assertEqual(session.exposure.orders, ())
+                self.assertEqual(
+                    [call[0] for call in self.client.method_calls][-3:], ["cancel", "fills", "prices"]
+                )
                 self.assertEqual(session.exposure.firo, D(96))
                 self.assertEqual(session.exposure.usdt, D("102.222"))
                 self.client.fills.assert_called_once()

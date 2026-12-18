@@ -319,13 +319,13 @@ class TransportTests(unittest.TestCase):
             clock.monotonic.return_value = 10
             for count in (True, 0, 3):
                 self.assertFalse(api.can_poll_orders(count))
-            api._recent.extend(((0, 49), (1, 151)))
+            api._recent.extend(((0, 52), (1, 148)))
             self.assertTrue(api.can_poll_orders(2))
-            self.assertEqual(list(api._recent), [(0, 49), (1, 151)])
+            self.assertEqual(list(api._recent), [(0, 52), (1, 148)])
             api._budget(1)
             self.assertFalse(api.can_poll_orders(2))
             self.assertTrue(api.can_poll_orders(1))
-            api._budget(22)
+            api._budget(25)
             self.assertTrue(api.can_poll_orders(1))
             api._budget(1)
             self.assertFalse(api.can_poll_orders(1))
@@ -333,6 +333,19 @@ class TransportTests(unittest.TestCase):
             self.assertTrue(api.can_poll_orders(2))
             api.defer_reads(10)
             self.assertFalse(api.can_poll_orders(1))
+
+    def test_depth_wait_releases_only_the_needed_weight_and_never_bypasses_cooldown(self):
+        with patch.object(api, "time") as clock:
+            clock.monotonic.return_value = 10
+            api._recent.extend(((1, 1), (2, 2), (9, 197)))
+            self.assertEqual(api.depth_delay(), 2)
+            self.assertEqual(len(api._recent), 3)
+            clock.monotonic.return_value = 12
+            self.assertEqual(api.depth_delay(), 0)
+            api._budget(3)
+            api.defer_reads(60)
+            with self.assertRaises(api.MexcError):
+                api.depth_delay()
 
     def test_fixed_public_request_allowlist(self):
         self.assertEqual(set(api._PUBLIC), {"time", "depth", "exchangeInfo", "defaultSymbols"})

@@ -72,16 +72,34 @@ def _budget(weight):
         _recent.append((now, weight))
 
 
+def depth_delay():
+    """Wait only for local capacity after both quotes have been settled."""
+    with _lock:
+        now = time.monotonic()
+        if now < _retry_at:
+            raise _paused(now)
+        needed = _PUBLIC["depth"][1]
+        for at, weight in reversed(_recent):
+            if at <= now - _WINDOW:
+                break
+            needed += weight
+            if needed > _CAPACITY:
+                return at + _WINDOW - now
+        return 0
+
+
 def can_poll_orders(count):
     """Check spare capacity for an optional private-stream wakeup without spending it."""
     if type(count) is not int or count not in (1, 2):
         return False
     # Per ticket, leave room for a status read (4), cancel and verify (7),
-    # and fill history (12). One listen-key operation takes another 3.
+    # and fill history (12). Reserve one listen-key operation (3) and
+    # a depth mark after settling a pair (3).
+    mark = _PUBLIC["depth"][1] if count == 2 else 0
     with _lock:
         now = time.monotonic()
         used = sum(w for at, w in _recent if at > now - _WINDOW)
-        return now >= _retry_at and used + count * (4 + 7 + 12) + 3 <= _CAPACITY
+        return now >= _retry_at and used + count * (4 + 7 + 12) + 3 + mark <= _CAPACITY
 
 
 class _Connection(HTTPSConnection):

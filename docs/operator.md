@@ -76,7 +76,7 @@ For **Two-sided range**, each regular check compares the resting bid and ask wit
 
 For example, with a target of 80 FIRO, a cap of 120 and holdings of 100, a bid capped at 4 FIRO becomes 2 FIRO. The desk rounds down to the venue step. If either side falls below the minimum, the desk cannot open a new pair. The target cannot sell or buy inventory on its own. The hard limits still apply if only one side fills.
 
-FiroMM keeps or replaces the pair together. If the bid fills before the ask is submitted, the desk checks the resulting holdings and plans again. A fill on a working pair leads to a cancellation attempt for the remainder at the next check. An identity conflict, unverified status or accounting error stops new orders. Resolve any remaining orders directly with the exchange.
+FiroMM manages the two orders together. As soon as a signed check confirms a partial or full fill, the desk tries to cancel the remaining orders before fetching trade history. This includes a fill during submission or between the order status and open order checks. After settlement, the desk checks the updated holdings and daily limits before it can quote again. An identity conflict, unverified status or accounting error stops new orders. Resolve any remaining orders directly with the exchange.
 
 ### Private MEXC updates
 

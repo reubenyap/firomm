@@ -21,7 +21,7 @@ from .execution import (
     reserve,
     validate_ticket,
 )
-from .mexc_http import can_poll_orders
+from .mexc_http import can_poll_orders, depth_delay
 from .mexc_private import THROTTLED, PrivateStream
 from .model import LIVE_VENUES
 from .reads import ReadError
@@ -410,6 +410,7 @@ class Session:
         self.bounds = (plan.lower, plan.upper) if plan.paired else None
         self.started = None
         self.quote_until = None
+        self.rules = None
         self.stream = None
 
     def _client(self, stop):
@@ -435,11 +436,11 @@ class Session:
                 return False  # cancel remaining size before settling the cycle
         return bool(self.active)
 
-    def _wait(self):
+    def _wait(self, seconds=INTERVAL):
         if self.is_set():
             return False
         now = time.monotonic()
-        until = min(now + INTERVAL, self.started + self.plan.minutes * 60)
+        until = min(now + seconds, self.started + self.plan.minutes * 60)
         if self.midnight is not None:
             until = min(until, self.midnight)
         if self.quote_until is not None:
@@ -486,13 +487,17 @@ class Session:
                 self._record(ticket, self._client(Event()).cancel(ticket))
             except Exception:  # noqa: BLE001 - still cancel the other side
                 failed = True
-        self._settle_reports(possibly_live=failed or bool(self.active))
+        return self._settle_reports(possibly_live=failed or bool(self.active))
 
     def _mark(self):
         # Strip only the confirmed remainder. Keep original tickets intact for
         # order lookup, cancellation and validating subsequent executions.
         resting = self.exposure.orders if self.exposure else tuple(self.active.values())
-        bid, ask = self._client(self).prices(resting, self.bounds)
+        client = self._client(self)
+        if self.active:
+            bid, ask = client.prices(resting, self.bounds)
+        else:
+            bid, ask = client.prices(rules=self.rules)
         if self.exposure:
             self.exposure.check(bid, profile=self.profile)
         if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
@@ -523,6 +528,8 @@ class Session:
                 client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
+                if self.quote_until is not None and report.filled:
+                    return  # retire both legs before reading trade history
                 if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
                 fills = client.fills(ticket, report)
@@ -530,19 +537,11 @@ class Session:
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
             if self.exposure and self.active and not self.is_set():
-                if self.quote_until is not None and not partials and len(self.active) == 2:
+                if self.quote_until is not None:
                     if not self._retain_pair():
                         return
-                    continue
-                # A completed order leaves active even when it filled at
-                # submission. Settle it before marking the other side.
-                for ticket, report in self._settle_reports():
-                    self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
-                self._mark()
-                if self.quote_until is not None:
-                    # A fill changes inventory and exposure. Never leave a lone
-                    # quote hanging or refill it before both sides reconcile.
-                    return
+                else:
+                    self._mark()
 
     def _observe(self, ticket, result):
         self._record(ticket, result)
@@ -557,6 +556,7 @@ class Session:
             if self.day is not None and self.day != day:
                 raise TradingError("MEXC UTC day changed. Check daily limits and preview again.")
             self.day = day
+            self.rules = market.rules
             # Never extend an existing deadline. Charge all preflight latency
             # to the session, including the server clock request's round trip.
             until = live_limits.DAY_MS - market.server_ms % live_limits.DAY_MS
@@ -603,6 +603,7 @@ class Session:
                             self.plan.fee_pct / 100,
                             commit=True,
                         )
+                        self.plan.check(market)
                         self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
                         return
                     # Locked funds are included. A change can be a racing
@@ -637,6 +638,10 @@ class Session:
                     mark_unsent(self.profile, ticket)
                 raise
             self._observe(ticket, result)
+            if self.quote_until is not None and result.filled and self.active:
+                # Cancel remaining size before waiting or fetching history.
+                # A fully filled first bid has no live remainder to cancel.
+                return
         self._rest()
 
     @accounting_precision
@@ -664,6 +669,10 @@ class Session:
         while not self.is_set():
             try:
                 self._cycle()
+            except mexc_trade.PartialFill:
+                # The open-orders snapshot verified the entire expected set.
+                # Any conflicting status or identity still stops the session.
+                self.notify("Range fill confirmed. Canceling remaining orders.")
             except mexc_trade.OperationCanceled:
                 # Age can expire during a signed check, not just while waiting.
                 # Cleanup must confirm both orders before a new cycle can start.
@@ -678,7 +687,15 @@ class Session:
                 raise
             finally:
                 self.quote_until = None
-                self._cleanup()
+                settled = self._cleanup()
+            if settled and self.plan.paired and not self.is_set():
+                # Both cancellations and all fills are final. Revalue the
+                # settled balances without subtracting either closed order.
+                self.exposure = self.exposure.after_fills(self.profile)
+                delay = depth_delay()
+                if delay and not self._wait(delay):
+                    break
+                self._mark()
             if self.plan.manual or any(
                 self.filled[side] >= self.plan.total for side in self.plan.sides
             ):
