@@ -58,21 +58,27 @@ class Market:
     def update(self, engine, clock):
         if self.failed:
             return
-        now = int(clock() * 1000) + self.offset
         active = engine.config.live and engine.control != "Stopped"
-        failure = ""
-        if not self.feed.is_alive():
-            # A terminal refusal may have been dropped from a full queue.
-            failure = self.feed.stop_reason or f"{self.venue} reader stopped. Disconnect and reconnect."
-        elif self.overflow.is_set() or (active and engine.now > now + MAX_FEED_AGE):
-            failure = "Feed backlog or clock shift. Disconnect and reconnect."
-        if failure:
-            self.failed = True
-            self.rules = None
-            self.invalidate(engine, now, failure)
-            self.feed.stop()
-            return
-        for _ in range(self.queue.qsize()):
+        # A live tick can block on a checkpoint. Recheck the clock and feed
+        # before each queued event and once more before the final idle tick.
+        for left in range(self.queue.qsize(), -1, -1):
+            now = int(clock() * 1000) + self.offset
+            failure = ""
+            if not self.feed.is_alive():
+                # A terminal refusal may have been dropped from a full queue.
+                failure = (
+                    self.feed.stop_reason or f"{self.venue} reader stopped. Disconnect and reconnect."
+                )
+            elif self.overflow.is_set() or (active and engine.now > now + MAX_FEED_AGE):
+                failure = "Feed backlog or clock shift. Disconnect and reconnect."
+            if failure:
+                self.failed = True
+                self.rules = None
+                self.invalidate(engine, now, failure)
+                self.feed.stop()
+                return
+            if not left:
+                break
             event = self.queue.get_nowait()
             if isinstance(event, str):
                 self.invalidate(engine, now, event)
@@ -96,8 +102,6 @@ class Market:
             if active and self.rules != engine.live_rules:
                 continue
             at = event.at + self.offset
-            if at > now:
-                now = int(clock() * 1000) + self.offset
             # Preserve source deadlines and execution times even if the
             # simulation clock has advanced since the reader queued the event.
             expires = at + MAX_FEED_AGE
@@ -134,7 +138,16 @@ class Market:
                 if type(event) is Trade and at < engine.now:
                     continue
                 stamp = max(at, engine.now)
-                engine.live_tick(stamp, replace(event, at=stamp))
+                deadline = min(expires, self.book.valid_until)
+
+                def still_current(at=at, deadline=deadline):
+                    return (
+                        self.feed.is_alive()
+                        and not self.overflow.is_set()
+                        and at <= int(clock() * 1000) + self.offset <= deadline
+                    )
+
+                engine.live_tick(stamp, replace(event, at=stamp), still_current=still_current)
                 if engine.control != "Stopped" and not engine.books[self.venue].healthy:
                     self.book = None
                     self.generation += 1
@@ -525,7 +538,7 @@ class Worker(Thread):
                     if heartbeat is None:
                         # Ready desks have no advancing tape on which to warm up.
                         start_ready = now + 5
-                        if e.control == "Paused" and not e.hedge_waiting:
+                        if e.control == "Paused" and not e.deferred_warmup and not e.hedge_waiting:
                             e.warm_until = max(e.warm_until, e.now + 5000)
                     heartbeat = now
             elif cmd:

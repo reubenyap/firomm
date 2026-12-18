@@ -41,17 +41,23 @@ def alternating_books():
 
 class ExitLimitTests(unittest.TestCase):
     def test_pending_hedge_keeps_its_original_window_during_restart_and_interrupt(self):
-        for action in ("restart", "interrupt"):
-            with self.subTest(action=action), TemporaryDirectory() as folder:
+        for action, at in (
+            ("restart", 1150),
+            ("restart", 1200),
+            ("restart", 2000),
+            ("interrupt", 1200),
+            ("interrupt", 2000),
+        ):
+            with self.subTest(action=action, at=at), TemporaryDirectory() as folder:
                 path = Path(folder) / "decision.jsonl"
                 record(path, alternating_books(), permitted=True)
                 with closing(Store(Path(folder))) as store, ExitStack() as tapes:
                     e = Engine(replace(CROSS, replay=str(path)), store)
                     tapes.callback(e.tape.close)
                     e.start()
-                    e.advance(EPOCH + 2000, wait_for_hedge=True)
-                    self.assertTrue(e.hedge_waiting)
-                    self.assertEqual(e.hedge_remaining_ms, 4850)
+                    e.advance(EPOCH + at, wait_for_hedge=True)
+                    self.assertEqual(e.hedge_waiting, at >= 1280)
+                    self.assertEqual(bool(e.broker.active), at < 1280)
                     if action == "restart":
                         e.tape.close()
                         original = path.read_bytes()
@@ -75,6 +81,18 @@ class ExitLimitTests(unittest.TestCase):
                     self.assertEqual((e.status, e.residual), ("Paused", 0))
                     self.assertEqual(e.warm_until, e.now + 5000)
                     self.assertIn("Warming up", e.reason)
+
+    def test_interrupted_pair_with_no_residual_warms_up_after_settlement(self):
+        events = [b for b in alternating_books() if b.at != EPOCH + 1200]
+        e = Engine(CROSS, events=events)
+        e.start()
+        e.advance(EPOCH + 1150)
+        self.assertTrue(e.broker.active)
+        e.interrupt("lost heartbeat")
+        e.advance(EPOCH + 1280, wait_for_hedge=True)
+        self.assertEqual((e.residual, e.warm_until), (0, e.now + 5000))
+        self.assertFalse(e.deferred_warmup or e.broker.active)
+        self.assertIn("Warming up", e.reason)
 
     def test_opposite_routes_share_caps_in_replay_and_after_restart(self):
         for restart in (False, True):

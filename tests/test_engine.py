@@ -183,6 +183,26 @@ class RequoteTests(unittest.TestCase):
     def rejections(self, e):
         return [row for row in e.activity if row[1] == "rejected"]
 
+    def test_opposite_bid_replans_when_it_blocks_the_refill_under_the_open_value_cap(self):
+        book = replace(opening()[0], bids=((D(".5399"), D(1000)),), asks=((D(".5401"), D(1000)),))
+        e, first = self.run_desk(
+            [Trade("MEXC", "buy", D(".5454"), D(10), EPOCH + 2500)],
+            "-.0009",
+            book,
+            inventory=D(95),
+            budget=D("499.75"),
+            basis=D(".5"),
+            order_value=D(10),
+        )
+        e.advance(EPOCH + 15000)
+        # The retained bid and new ask would exceed the 9.995 USDT open cap.
+        bid = e.broker.orders[first[D(".5346")]]
+        self.assertEqual(bid.state, "cancel pending")
+        self.assertIn(bid.id, e.ledgers["MEXC"].reserves)
+        e.advance(EPOCH + 16000)
+        self.assertEqual(set(self.resting(e)), {D(".5337"), D(".5445")})
+        self.assertFalse(self.rejections(e))
+
     def test_oversized_order_is_replaced_at_its_own_level(self):
         # The fill lifts the FIRO weight past the deadband, so each bid target shrinks.
         e, _ = self.run_desk(

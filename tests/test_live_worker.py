@@ -168,6 +168,45 @@ class LiveWorkerTests(unittest.TestCase):
         self.assertEqual(e.status, "Paused")
         self.assertFalse(e.broker.executions or e.broker.active)
 
+    def test_slow_book_save_can_expire_a_queued_print(self):
+        e = self.launch()
+        self.time = 500
+        self.publish()
+        self.time = 1900
+        book = replace(self.first, at=1000, seq=110)
+        trade = LiveTrade("MEXC", "sell", D(".54"), D(4), 1450, 190)
+        with patch.object(e, "save", side_effect=lambda: setattr(self, "time", 2250)):
+            self.publish(book, trade)
+        self.assertIn("Delayed", self.w.market.status)
+        self.assertEqual(e.status, "Paused")
+        self.assertFalse(e.broker.executions or e.broker.active)
+
+    def test_last_book_in_a_batch_can_expire_during_its_save(self):
+        e = self.launch()
+        self.time = 1900
+        with patch.object(e, "save", side_effect=lambda: setattr(self, "time", 2250)):
+            self.publish(replace(self.first, at=1000, seq=110, expires_at=2000))
+        self.assertIsNone(self.w.market.book)
+        self.assertEqual(e.status, "Paused")
+        self.assertFalse(e.broker.active)
+
+    def test_order_arrival_checkpoint_can_expire_the_print_in_the_same_tick(self):
+        e = self.launch()
+        self.time = 1900
+        save = e.save
+
+        def slow_save():
+            save()
+            # The 150 ms order arrival is committed before handling the print.
+            if e.now == EPOCH + 150:
+                self.time = 2250
+
+        with patch.object(e, "save", side_effect=slow_save):
+            self.publish(LiveTrade("MEXC", "sell", D(".54"), D(4), 1450, 190))
+        self.assertFalse(e.broker.executions or e.broker.active)
+        self.assertIsNone(self.w.market.book)
+        self.assertEqual(self.w.store.read()["control"], "Paused")
+
     def test_disconnected_schedule_times_out_without_reconnecting(self):
         e = self.launch_schedule()
         self.w.handle(Command("disconnect"))
@@ -282,6 +321,16 @@ class LiveWorkerTests(unittest.TestCase):
         self.run_loop((3000, "heartbeat"), (3100, "heartbeat"), (4000, "heartbeat"), (4000, "close"))
         self.assertTrue(e.deferred_warmup and e.hedge_waiting)
         self.assertEqual((e.now, e.warm_until), original)
+
+    def test_heartbeat_recovery_while_second_leg_is_pending_preserves_hedge(self):
+        self.w.handle(Command("disconnect"))
+        e = self.w.engine = Engine(preset("Cross-venue lab"), events=alternating_books())
+        e.start()
+        e.advance(EPOCH + 1150)
+        self.assertTrue(e.broker.active)
+        self.run_loop((3000, "heartbeat"), (3100, "heartbeat"), (4000, "heartbeat"), (4000, "close"))
+        self.assertTrue(e.deferred_warmup and e.hedge_waiting)
+        self.assertEqual((e.now, e.hedge_remaining_ms), (EPOCH + 1280, 4850))
 
     def test_latched_stopped_schedules_and_replays_stay_frozen(self):
         self.w.handle(Command("disconnect"))

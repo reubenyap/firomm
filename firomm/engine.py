@@ -319,6 +319,11 @@ class Engine:
             and self.hedge_remaining_ms >= 0
         )
 
+    def _defer_warmup(self):
+        # A mismatch is only known after both legs settle. Starting warm-up
+        # between legs could consume the entire five-second hedge window.
+        return self.hedge_waiting or bool(self.pair and self.broker.active)
+
     @property
     def status(self):
         if self.control == "Stopped" or (
@@ -550,7 +555,7 @@ class Engine:
         self._stop_completed_replay()
         if self.control != "Stopped":
             self.control = "Paused"
-            if self.hedge_waiting and (self.demo or state.get("recording_hash")):
+            if self._defer_warmup() and (self.demo or state.get("recording_hash")):
                 self.deferred_warmup = True
             else:
                 self.warm_until = max(self.now + 5000, self.warm_until)
@@ -655,15 +660,13 @@ class Engine:
         if self.config.live:
             self.live_tick(self.now, reason)
             return
-        if self.hedge_waiting:
-            self.deferred_warmup = True
-            self.log("interlock", reason)
-            self.save()
-            return
         if self.control == "Running":
             self.control = "Paused"
-        self.warm_until = self.now + 5000
-        self.reason = "Warming up after an interruption"
+        if self._defer_warmup():
+            self.deferred_warmup = True
+        else:
+            self.warm_until = self.now + 5000
+            self.reason = "Warming up after an interruption"
         self.broker.cancel(self.now)
         self.log("interlock", reason)
         self.save()
@@ -972,7 +975,7 @@ class Engine:
             return
         # The plan assumed no bot orders. Size a missing ask to the lots the kept
         # orders leave free. If a refill still cannot be reserved beside them,
-        # release the kept orders on its side and replan after settlement.
+        # release its side first or the opposite side if that is all we kept.
         trial = replace(ledger, reserves=dict(ledger.reserves), order_ids=dict(ledger.order_ids))
         for n, q in enumerate(missing):
             if q.side == "sell":
@@ -984,10 +987,9 @@ class Engine:
                 trial.reserve(f"refill/{n}", q, c, remaining[c.venue], self.now, typical=typical)
                 missing[n] = q
             except ValueError:
-                stale += [o for o in active if o.q.side == q.side]
-        if stale:
-            self.broker.cancel(self.now, stale)
-            return
+                same_side = [o for o in active if o.q.side == q.side]
+                self.broker.cancel(self.now, same_side or active)
+                return
         for quote in missing:
             self.broker.submit([quote], c, self.ledgers, self.books, self.now, typical)
         self.reprice = self.now + 15000
@@ -1061,7 +1063,14 @@ class Engine:
         if not self.config.scheduled:
             self.reprice = 0
 
-    def live_tick(self, now: int, event: Book | LiveTrade | str | None = None):
+    def _interrupt_live(self, now):
+        self.now = now
+        self._disconnect()
+        self._evaluate(False)
+        self.log("interlock", "Live feed interrupted")
+        self.save()
+
+    def live_tick(self, now: int, event: Book | LiveTrade | str | None = None, *, still_current=None):
         """Accept one public increment or age the book using the worker's UTC clock."""
         if not self.config.live:
             raise ValueError("Live ticks require a live paper session.")
@@ -1073,13 +1082,9 @@ class Engine:
         if venues.live_rules(self.config.venue) != self.live_rules or (
             event is not None and not self._valid_live(now, event)
         ):
-            self.now = now
-            self._disconnect()
-            self._evaluate(False)
-            self.log("interlock", "Live feed interrupted")
-            self.save()
+            self._interrupt_live(now)
             return
-        self._advance(now, event)
+        self._advance(now, event, still_current=still_current)
 
     def advance(self, until, *, wait_for_hedge=False):
         if self.config.live:
@@ -1096,7 +1101,7 @@ class Engine:
         ):
             self.control = "Stopped"
 
-    def _advance(self, until, event=None, *, wait_for_hedge=False):
+    def _advance(self, until, event=None, *, wait_for_hedge=False, still_current=None):
         """Visit every input and broker deadline in chronological order."""
         if until < self.now:
             raise ValueError("Event time moved backwards.")
@@ -1171,3 +1176,8 @@ class Engine:
                 self._stop_completed_replay()
             self._evaluate(material)
             self.save()
+            # An earlier broker deadline can block on SQLite while this
+            # public event is still waiting to be applied.
+            if event is not None and still_current is not None and not still_current():
+                self._interrupt_live(until)
+                return
