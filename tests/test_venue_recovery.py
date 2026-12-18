@@ -19,6 +19,7 @@ from firomm.execution import (
     TradingError,
     can_verify,
     confirm_fee,
+    history,
     last_report,
     mark_rejected,
     new_id,
@@ -121,6 +122,31 @@ class VenueRecoveryTests(unittest.TestCase):
                     self.assess(venue, next_day)
                 self.assess(venue, replace(next_day, server_ms=EPOCH + 2 * DAY_MS))
                 self.assess("MEXC")
+
+    def test_legacy_profile_records_manual_closure_day_and_unknown_fill(self):
+        ticket = self.ticket("Biconomy")
+        db = sqlite3.connect(self.profile / "real-orders.sqlite")
+        self.addCleanup(db.close)
+        with db:
+            for column in ("fee", "fee_filled", "closed_day"):
+                db.execute(f"ALTER TABLE orders DROP COLUMN {column}")
+        verify_closed(
+            self.profile,
+            self.entry.key,
+            ticket,
+            "CLOSED " + ticket.client_id,
+            server_ms=BOOK.server_ms,
+            sampled_at=time.monotonic(),
+        )
+        self.assertEqual(
+            db.execute("SELECT closed_day FROM orders").fetchone(), (BOOK.server_ms // DAY_MS,)
+        )
+        self.assertIn("fill unknown", history(self.profile))
+        self.assertNotIn("filled 0 FIRO", history(self.profile))
+        next_ticket = self.ticket("Biconomy")
+        partial = Report("78", D(1), False, "Partly Filled", D(".5"), D(".001"))
+        reconcile(self.profile, next_ticket, partial)
+        self.assertEqual(last_report(self.profile, next_ticket), partial)
 
     def test_refusal_cannot_close_acknowledged_or_ambiguous_orders(self):
         ticket = self.ticket("Biconomy")

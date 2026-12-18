@@ -108,7 +108,23 @@ def _activity(db, ledger, day, after, *, rollover=False):
 
 
 class BalanceMismatch(TradingError):
-    """Only a new day without current-day executions can accept verified transfers."""
+    """Explain a discrepancy before the first session on a later UTC day."""
+
+    def __init__(self, venue, expected, totals, closed_ids):
+        self.closed_ids = closed_ids
+        reason = "Only confirm if you independently verified the difference as a transfer."
+        if closed_ids:
+            reason = (
+                f"Check manually closed tickets {', '.join(closed_ids)} at {venue}. "
+                f"Use FILLS {venue} only if you verified their executions and fees explain the change. "
+                f"Use BALANCES {venue} only for a verified transfer."
+            )
+        super().__init__(
+            f"Expected {expected[0]:f} FIRO and {expected[1]:f} USDT. "
+            f"{venue} reports {totals[0]:f} FIRO and {totals[1]:f} USDT including locked funds.\n"
+            f"Retry after balances update. {reason} "
+            "Confirmation records balances without creating trades or sending orders."
+        )
 
 
 def _totals(market, ledger):
@@ -127,9 +143,28 @@ def _sequence(db, ledger):
     return db.execute(f"SELECT COALESCE(MAX(seq),0) FROM {ledger.fills}").fetchone()[0]
 
 
+def _has_column(db, table, name):
+    return any(row["name"] == name for row in db.execute(f"PRAGMA table_info({table})"))
+
+
+def _manual_closures(db, ledger, since, day):
+    # Earlier journals cannot link a manual closure to the exchange's UTC day.
+    if not _has_column(db, "orders", "closed_day") or not _has_table(db, ledger.days):
+        return ()
+    return tuple(
+        row["client_id"]
+        for row in db.execute(
+            f"""SELECT o.client_id FROM orders o JOIN {ledger.days} d ON d.day=o.closed_day
+                WHERE o.venue=? AND o.terminal=1 AND o.status='Operator verified closed'
+                AND d.stopped=2 AND o.closed_day>=? AND o.closed_day<? ORDER BY o.rowid""",
+            (ledger.venue, since, day),
+        )
+    )
+
+
 def _rollover(db, ledger, day, totals):
     # Daily counters reset, but expected holdings survive midnight. An explicit
-    # transfer confirmation can be newer than the last day with trading limits.
+    # balance confirmation can be newer than the last day with trading limits.
     previous = None
     if _has_table(db, ledger.days):
         previous = db.execute(
@@ -149,18 +184,14 @@ def _rollover(db, ledger, day, totals):
                 raise TradingError(
                     f"{ledger.venue} balances differ from recorded fills. Check trades and retry after balances update."
                 )
-            raise BalanceMismatch(
-                f"Expected {expected[0]:f} FIRO and {expected[1]:f} USDT. "
-                f"{ledger.venue} reports {totals[0]:f} FIRO and {totals[1]:f} USDT including locked funds.\n"
-                "Retry after balances update. Only confirm if you independently verified the difference "
-                "as a transfer. Confirmation records balances only and sends no order."
-            )
+            closed_ids = _manual_closures(db, ledger, previous["day"], day)
+            raise BalanceMismatch(ledger.venue, expected, totals, closed_ids)
     return used
 
 
 @accounting_precision
-def confirm_balances(profile, market, fresh_market, *, venue="MEXC"):
-    """Record an operator-verified transfer before the day's first session."""
+def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_ids=()):
+    """Record verified totals and any manually closed tickets the operator matched to fills."""
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
     totals = _totals(market, ledger)
@@ -180,13 +211,24 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC"):
         _check_day(db, ledger, day)
         try:
             _rollover(db, ledger, day, totals)
-        except BalanceMismatch:
+        except BalanceMismatch as mismatch:
+            if external_ids and external_ids != mismatch.closed_ids:
+                raise TradingError("Manually closed tickets changed. Preview again.")
             db.execute(f"""CREATE TABLE IF NOT EXISTS {ledger.balances} (
-                day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL, after_fill INTEGER NOT NULL
+                day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL,
+                after_fill INTEGER NOT NULL, external_ids TEXT
             )""")
+            if not _has_column(db, ledger.balances, "external_ids"):
+                db.execute(f"ALTER TABLE {ledger.balances} ADD COLUMN external_ids TEXT")
             db.execute(
-                f"INSERT INTO {ledger.balances} VALUES(?,?,?,?)",
-                (day, str(totals[0]), str(totals[1]), _sequence(db, ledger)),
+                f"INSERT INTO {ledger.balances}(day,base,cash,after_fill,external_ids) VALUES(?,?,?,?,?)",
+                (
+                    day,
+                    str(totals[0]),
+                    str(totals[1]),
+                    _sequence(db, ledger),
+                    ",".join(external_ids) or None,
+                ),
             )
         else:
             raise TradingError("Balances already match. Preview again.")

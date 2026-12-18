@@ -52,6 +52,8 @@ class _Control:
         self.abort = Event()
         self.confirm = Event()
         self.confirm_phrase = None
+        self.external_ids = ()
+        self.confirm_fills = False
         self.events = Queue()
         self.beat = time.monotonic()
         self.offset = time.time() - self.beat
@@ -121,6 +123,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
             stage = "preview"
         except BalanceMismatch as exc:
             detail = str(exc)
+            control.external_ids = exc.closed_ids
             stage = "balances"
         ready = time.monotonic()
         control.events.put((stage, detail))
@@ -141,8 +144,12 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
                 if stage == "balances":
                     fresh = CLIENTS[venue](entry, control).preflight()
                     if not control.is_set():
-                        confirm_balances(profile, market, fresh, venue=venue)
-                        result = f"{venue} balances confirmed. Unlock and preview again to trade."
+                        ids = control.external_ids if control.confirm_fills else ()
+                        confirm_balances(profile, market, fresh, venue=venue, external_ids=ids)
+                        reason = " for external fills" if ids else ""
+                        result = (
+                            f"{venue} balances confirmed{reason}. Unlock and preview again to trade."
+                        )
                     return
                 result = Session(
                     profile, entry, plan, control, control.notify, preview_ms=market.server_ms
@@ -651,7 +658,9 @@ class TradeDialog(QDialog):
     def arm(self):
         if not self.control or self.start.isHidden() or self.control.is_set():
             return
-        if self.confirm.text() != self.control.confirm_phrase:
+        if self.control.external_ids and self.confirm.text() == f"FILLS {self.venue}":
+            self.control.confirm_fills = True
+        elif self.confirm.text() != self.control.confirm_phrase:
             self.confirm.setFocus()
             return
         self.start.hide()
@@ -672,14 +681,18 @@ class TradeDialog(QDialog):
                     self.status.setText(message)
                     if stage == "balances":
                         self.control.confirm_phrase = f"BALANCES {self.venue}"
-                        self.confirm.setAccessibleName("Confirm balances")
-                        self.start.setText("Confirm balances")
+                        label = (
+                            "Reconcile balances" if self.control.external_ids else "Confirm balances"
+                        )
+                        self.confirm.setAccessibleName(label)
+                        self.start.setText(label)
                         self.stop.setText("Stop balance check")
                     else:
                         self.control.confirm_phrase = f"TRADE {self.venue}"
-                    self.confirm.setPlaceholderText(
-                        f"Type {self.control.confirm_phrase} to confirm within 60 seconds"
-                    )
+                    phrase = self.control.confirm_phrase
+                    if self.control.external_ids:
+                        phrase = f"FILLS {self.venue} or {phrase}"
+                    self.confirm.setPlaceholderText(f"Type {phrase} to confirm within 60 seconds")
                     self.confirm.show()
                     self.start.show()
                     self.confirm.setFocus()

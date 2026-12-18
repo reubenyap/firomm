@@ -271,7 +271,19 @@ class JournalTests(unittest.TestCase):
                 self.assertIsNone(pending(profile))
                 with self.assertRaisesRegex(TradingError, "Manual closure"):
                     preview(MANUAL, replace(BOOK, server_ms=EPOCH + DAY_MS), profile)
-                preview(MANUAL, replace(BOOK, server_ms=EPOCH + 2 * DAY_MS), profile)
+                later = replace(BOOK, server_ms=EPOCH + 2 * DAY_MS)
+                preview(MANUAL, later, profile)
+                transfer = replace(later, total_firo=D(103))
+                if previous:
+                    with self.assertRaises(BalanceMismatch) as caught:
+                        preview(MANUAL, transfer, profile)
+                    self.assertEqual(caught.exception.closed_ids, (self.ticket.client_id,))
+                    fresh = replace(transfer, server_ms=transfer.server_ms + 12_000)
+                    confirm_balances(profile, transfer, fresh)
+                    with closing(sqlite3.connect(profile / "real-orders.sqlite")) as db:
+                        row = db.execute("SELECT external_ids FROM mexc_balances").fetchone()
+                    self.assertIsNone(row[0])
+                preview(MANUAL, transfer, profile)
 
     def test_preview_latches_saved_loss_before_limit_edit_or_range_rejection(self):
         for plan in (
@@ -777,6 +789,76 @@ class JournalTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "balances differ"):
             self.assess(replace(later, total_firo=D(109)))
         self.assertEqual(self.assess(later).firo, D(102))
+
+    def test_external_balances_are_bound_to_the_reviewed_manual_closures(self):
+        self.assess()
+        sell = Ticket("MEXC", "sell", D(".60"), D(2), new_id())
+        other = replace(self.ticket, venue="Biconomy", client_id=new_id())
+        reserve(self.profile, self.ticket, self.entry.key)
+        reconcile(self.profile, self.ticket, Report("ex1", D(0), False, "New"))
+        reserve(self.profile, sell, self.entry.key, allow=self.ticket)
+        for ticket in (self.ticket, sell, other):
+            if ticket == other:
+                reserve(self.profile, other, self.entry.key)
+            verify_closed(
+                self.profile,
+                self.entry.key,
+                ticket,
+                "CLOSED " + ticket.client_id,
+                server_ms=EPOCH,
+                sampled_at=time.monotonic(),
+            )
+        ids = (self.ticket.client_id, sell.client_id)
+        changed = replace(BOOK, total_firo=D(102), total_usdt=D("98.9"), usdt=D("98.9"))
+        with self.assertRaisesRegex(TradingError, "current MEXC day"):
+            confirm_balances(
+                self.profile, changed, replace(changed, server_ms=EPOCH + 12_000), external_ids=ids
+            )
+        day = replace(changed, server_ms=EPOCH + DAY_MS)
+        fresh = replace(day, server_ms=day.server_ms + 12_000)
+        with self.assertRaises(BalanceMismatch) as caught:
+            preview(MANUAL, day, self.profile)
+        self.assertEqual(caught.exception.closed_ids, ids)
+        with self.assertRaisesRegex(TradingError, "balances or day changed"):
+            confirm_balances(self.profile, day, replace(fresh, total_firo=D(103)), external_ids=ids)
+        for wrong in (ids[:1], (*ids, other.client_id)):
+            with self.assertRaisesRegex(TradingError, "tickets changed"):
+                confirm_balances(self.profile, day, fresh, external_ids=wrong)
+        confirm_balances(self.profile, day, fresh, external_ids=ids)
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT base,cash,external_ids FROM mexc_balances").fetchone()
+        self.assertEqual(row, ("102", "98.9", ",".join(ids)))
+        self.assertEqual(self.assess(fresh).used, 0)
+        # A later, unrelated change cannot reuse these tickets.
+        with self.assertRaises(BalanceMismatch) as caught:
+            preview(MANUAL, replace(BOOK, server_ms=EPOCH + 2 * DAY_MS), self.profile)
+        self.assertFalse(caught.exception.closed_ids)
+
+    def test_unfilled_manual_closure_still_allows_a_verified_transfer_on_upgrade(self):
+        self.assess()
+        reserve(self.profile, self.ticket, self.entry.key)
+        verify_closed(
+            self.profile,
+            self.entry.key,
+            self.ticket,
+            "CLOSED " + self.ticket.client_id,
+            server_ms=EPOCH,
+            sampled_at=time.monotonic(),
+        )
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("ALTER TABLE orders DROP COLUMN closed_day")
+            db.execute("""CREATE TABLE mexc_balances (
+                day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL, after_fill INTEGER NOT NULL
+            )""")
+        day = replace(BOOK, server_ms=EPOCH + DAY_MS, total_firo=D(103))
+        with self.assertRaises(BalanceMismatch) as caught:
+            preview(MANUAL, day, self.profile)
+        self.assertFalse(caught.exception.closed_ids)
+        fresh = replace(day, server_ms=day.server_ms + 12_000)
+        confirm_balances(self.profile, day, fresh)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT external_ids FROM mexc_balances").fetchone()[0])
+        self.assertEqual(self.assess(fresh).firo, 103)
 
     def test_untradable_paced_order_does_not_lock_policy(self):
         plan = replace(

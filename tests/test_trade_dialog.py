@@ -27,6 +27,7 @@ from firomm.execution import (
     pending,
     reconcile,
     reserve,
+    verify_closed,
 )
 from firomm.live_limits import DAY_MS, Limits, assess, saved
 from firomm.model import EPOCH, TRADING_VENUES, Command, Config, Rules, View
@@ -445,6 +446,49 @@ class TradeDialogTests(unittest.TestCase):
                 self.wait(lambda d=d: d.control is None)
                 client.submit.assert_not_called()
                 d.close()
+
+    def test_external_fill_reconciliation_requires_separate_consent_before_trading(self):
+        venue = "Biconomy"
+        d, client, next_day = self.balance_transfer(venue)
+        ticket = Ticket(venue, "buy", D("1.01"), D(3), new_id())
+        key = self.entries[venue].key
+        reserve(self.profile, ticket, key)
+        verify_closed(
+            self.profile,
+            key,
+            ticket,
+            "CLOSED " + ticket.client_id,
+            server_ms=EPOCH,
+            sampled_at=monotonic(),
+        )
+        after = replace(next_day, usdt=D("97.99"), total_usdt=D("97.99"))
+        updated = replace(after, server_ms=after.server_ms + 12_000)
+        client.preflight.side_effect = [after, updated, updated]
+        with patch.object(trade_dialog, "Session") as session:
+            self.unlock(d, d.preview)
+            self.wait(d.start.isVisible)
+            self.assertEqual(d.start.text(), "Reconcile balances")
+            self.assertIn(ticket.client_id, d.status.text())
+            self.assertIn("FILLS Biconomy", d.confirm.placeholderText())
+            self.assertIn("BALANCES Biconomy", d.confirm.placeholderText())
+            for other in ("FILLS MEXC", "TRADE Biconomy"):
+                d.confirm.setText(other)
+                d.start.click()
+                self.assertFalse(d.control.confirm.is_set())
+            d.confirm.setText("FILLS Biconomy")
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            self.assertIn("external fills", d.status.text())
+            self.assertFalse(d.permission.isChecked() or d.phrase.text() or d.confirm.text())
+            self.preview(d)
+            self.assertIn("TRADE Biconomy", d.confirm.placeholderText())
+            d.confirm.setText("FILLS Biconomy")
+            d.start.click()
+            self.assertFalse(d.control.confirm.is_set())
+            d.stop.click()
+            self.wait(lambda: d.control is None)
+            session.assert_not_called()
+        client.submit.assert_not_called()
 
     def test_balance_confirmation_cannot_arm_or_carry_consent_to_a_new_preview(self):
         d, client, transfer = self.balance_transfer()

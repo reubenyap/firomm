@@ -164,7 +164,7 @@ def _journal(profile, *, create=False):
                     client_id TEXT PRIMARY KEY, venue TEXT, side TEXT, price TEXT, qty TEXT,
                     maker INTEGER, key_hash TEXT, created INTEGER, order_id TEXT DEFAULT '',
                     filled TEXT DEFAULT '0', status TEXT DEFAULT 'Unknown', terminal INTEGER DEFAULT 0,
-                    quote TEXT, quote_filled TEXT, fee TEXT, fee_filled TEXT
+                    quote TEXT, quote_filled TEXT, fee TEXT, fee_filled TEXT, closed_day INTEGER
                 )""")
                 db.execute("CREATE INDEX IF NOT EXISTS orders_by_exchange_id ON orders(venue,order_id)")
             db.row_factory = sqlite3.Row
@@ -414,11 +414,14 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled
                ON CONFLICT(day) DO UPDATE SET stopped=2""",
             (day,),
         )
+        columns = row.keys()
+        if "closed_day" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN closed_day INTEGER")
         if (
             db.execute(
-                """UPDATE orders SET status='Operator verified closed', terminal=1
+                """UPDATE orders SET status='Operator verified closed', terminal=1, closed_day=?
                WHERE client_id=? AND key_hash=? AND terminal=0""",
-                (ticket.client_id, _fingerprint(key)),
+                (day, ticket.client_id, _fingerprint(key)),
             ).rowcount
             != 1
         ):
@@ -786,7 +789,13 @@ def history(profile):
             return ""
         return "\n".join(
             f"{row['venue']} {row['side']} {row['qty']} at {row['price']}  /  "
-            f"{row['status']}  /  filled {row['filled']} FIRO  /  {row['client_id']}"
+            f"{row['status']}  /  "
+            + (
+                "fill unknown"
+                if row["status"] == "Operator verified closed"
+                else f"filled {row['filled']} FIRO"
+            )
+            + f"  /  {row['client_id']}"
             + (f"  /  order {row['order_id']}" if row["order_id"] else "")
             + _settlement(db, row)
             for row in db.execute("SELECT * FROM orders ORDER BY terminal, rowid DESC LIMIT 10")
