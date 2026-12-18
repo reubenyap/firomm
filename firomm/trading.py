@@ -1,6 +1,7 @@
 """Bounded, one-venue real spot sessions. No paper balances, fill models or restart automation."""
 
 import time
+from contextlib import closing
 from dataclasses import dataclass, replace
 from decimal import Decimal as D
 from threading import Event
@@ -21,7 +22,7 @@ from .execution import (
     validate_ticket,
 )
 from .mexc_http import can_poll_orders
-from .mexc_private import PrivateStream
+from .mexc_private import THROTTLED, PrivateStream
 from .model import LIVE_VENUES
 from .reads import ReadError
 from .risk import BP, ZERO, accounting_precision, down, up
@@ -645,15 +646,19 @@ class Session:
         if self.plan.venue == "MEXC" and not isinstance(self.plan.limits, live_limits.Limits):
             raise TradingError("Set daily and inventory limits for MEXC.")
         self.started = time.monotonic()
-        if self.plan.private_updates and not self.is_set():
-            self.stream = PrivateStream(self.entry, self.stop, self.notify)
-        try:
-            if self.stream:
-                self.stream.start()
+        if not self.plan.private_updates or self.is_set():
             return self._run()
-        finally:
-            if self.stream:
-                self.stream.close()
+        self.stream = PrivateStream(self.entry, self.stop, self.notify)
+        try:
+            with closing(self.stream):
+                self.stream.start()
+                result = self._run()
+        except (TradingError, ReadError) as exc:
+            # Key deletion can itself trigger a cooldown after an order error.
+            if self.stream.throttled:
+                raise TradingError(f"{exc} {THROTTLED}") from None
+            raise
+        return THROTTLED if self.stream.throttled else result
 
     def _run(self):
         while not self.is_set():

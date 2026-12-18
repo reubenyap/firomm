@@ -82,7 +82,9 @@ FiroMM keeps or replaces the pair together. If the bid fills before the ask is s
 
 Select **Stream private orders and trades** for earlier checks during one real session. It is off by default. The app opens the connection only after you confirm `TRADE MEXC`. The subscription covers orders and trades across the account. The app filters for FIRO/USDT and uses notifications to request a signed status check. Only confirmed REST responses update orders and fills.
 
-Repeated messages are combined. The desk can run one extra status pass per regular interval when enough request capacity remains for cancellation and settlement. A quiet or disconnected stream never suppresses the regular checks. The reader can reconnect with the same temporary key. When the session ends, the desk requests order cleanup first, then waits up to 25 seconds for the private stream to close and its temporary key to be deleted. Keep checking the exchange directly after an interruption.
+Repeated messages are combined. The desk can run one extra status pass per regular interval when enough request capacity remains for cancellation and settlement. A quiet stream or ordinary disconnect leaves the regular checks running. The reader can reconnect with the same temporary key. When the session ends, the desk requests order cleanup first, then waits up to 25 seconds for the private stream to close and its temporary key to be deleted. Keep checking the exchange directly after an interruption.
+
+**If MEXC pauses requests, check open orders directly on MEXC.** The private reader stops the session when it detects a rate limit. FiroMM checks the cooldown again before sending an order. Orders already sent may still fill, and the same cooldown can block status checks and cancellation. Resolve any pending orders before starting another session.
 
 ### MEXC diagnostics and daily limits
 

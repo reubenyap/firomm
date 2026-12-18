@@ -23,7 +23,7 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 **New in 0.6.0 for MEXC.** Two-sided range now keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. [Quote management](docs/operator.md#mexc-quote-management) explains how these controls interact with hard limits.
 
-For earlier fill checks, enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue if the stream disconnects.
+For earlier fill checks, enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue during ordinary disconnects. If MEXC imposes a cooldown, even cancellations may be blocked. Check open orders directly on MEXC.
 
 If an order might still be live, resolve it first. See [balance checks](docs/operator.md#mexc-diagnostics-and-daily-limits) and [order recovery](docs/operator.md#recover-actual-orders) before upgrading. Keep the original profile and journal.
 

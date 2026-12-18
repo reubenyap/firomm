@@ -161,6 +161,7 @@ class MaintenanceTests(unittest.TestCase):
         self.private = self.enterContext(patch.object(trading, "PrivateStream"))
         self.hint = Event()
         self.private.return_value.changed = self.hint
+        self.private.return_value.throttled = False
         self.budget = self.enterContext(patch.object(trading, "can_poll_orders", return_value=True))
         self.client = Mock()
         self.enterContext(patch.dict(trading.CLIENTS, {"MEXC": lambda *args: self.client}))
@@ -372,6 +373,23 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual([c[0] for c in self.client.method_calls][-3:], ["query", "cancel", "fills"])
         self.private.return_value.close.assert_called_once()
         self.assertIsNone(pending(self.profile))
+
+    def test_throttle_during_listener_close_preserves_both_warnings(self):
+        self.hint.set()
+        self.client.query.side_effect = TradingError("Lookup failed")
+        self.client.cancel.side_effect = TradingError("No final status")
+        stream = self.private.return_value
+
+        def close():
+            # Deleting the listen key can receive a 429 after cleanup failed.
+            stream.throttled = True
+
+        stream.close.side_effect = close
+        with self.assertRaises(TradingError) as failure:
+            self.session(replace(PAIR, private_updates=True)).run()
+        self.assertIn(trading.OPEN_WARNING, str(failure.exception))
+        self.assertIn(trading.THROTTLED, str(failure.exception))
+        self.assertEqual(len(outstanding(self.profile)), 2)
 
     def test_private_updates_cannot_restart_after_uncertain_cancellation(self):
         self.hint.set()

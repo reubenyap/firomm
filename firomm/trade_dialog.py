@@ -59,6 +59,9 @@ class _Control:
                 self.beat = now
             return self.abort.is_set()
 
+    def set(self):
+        self.abort.set()
+
     def wait(self, seconds):
         until = time.monotonic() + seconds
         while not self.is_set():

@@ -45,6 +45,22 @@ def defer_reads(seconds):
         _retry_at = max(_retry_at, time.monotonic() + seconds)
 
 
+def _paused(now):
+    return MexcError(
+        "MEXC requests paused. Wait before retrying.",
+        status=429,
+        retry_after=max(1, int(_retry_at - now) + 1),
+    )
+
+
+def check_cooldown():
+    """Recheck an already budgeted order without charging it twice."""
+    with _lock:
+        now = time.monotonic()
+        if now < _retry_at:
+            raise _paused(now)
+
+
 def _budget(weight):
     # Shared per-process ceiling, including reconnects and account refreshes.
     with _lock:
@@ -52,11 +68,7 @@ def _budget(weight):
         while _recent and _recent[0][0] <= now - _WINDOW:
             _recent.popleft()
         if now < _retry_at or sum(w for _, w in _recent) + weight > _CAPACITY:
-            raise MexcError(
-                "MEXC requests paused. Wait before retrying.",
-                status=429,
-                retry_after=max(1, int(_retry_at - now) + 1),
-            )
+            raise _paused(now)
         _recent.append((now, weight))
 
 

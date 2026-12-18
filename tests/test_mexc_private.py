@@ -188,10 +188,38 @@ class PrivateStreamTests(unittest.TestCase):
             defer.assert_any_call(120)
         self.connect.assert_called_once()
         self.dial.return_value.close.assert_called_once()
-        self.assertEqual(
-            self.client.listen_key.call_args_list, [call("POST"), call("DELETE", self.key)]
-        )
-        self.assertIn("REST", self.messages[-1])
+        self.client.listen_key.assert_called_once_with("POST")
+        self.assertTrue(self.stop.is_set())
+        self.assertTrue(self.stream.throttled)
+        self.assertEqual(self.messages, [private.THROTTLED])
+
+    def test_private_control_throttle_stops_session_before_socket_cleanup(self):
+        self.ws.recv.side_effect = [ack(ORDERS), ack(EXECUTIONS), json.dumps({"code": 418})]
+        closed = []
+        self.ws.close.side_effect = lambda: closed.append(self.stop.is_set())
+        with patch("firomm.mexc_feed.defer_reads") as defer:
+            self.stream._run(self.entry)
+            defer.assert_called_once_with(60)
+        self.assertEqual(closed, [True])
+        self.assertTrue(self.stream.throttled)
+        self.assertIn("Check MEXC directly", self.messages[-1])
+        self.assertNotIn(private._FALLBACK, self.messages)
+        self.client.listen_key.assert_called_once_with("POST")
+
+    def test_throttled_listen_key_stops_session_without_promising_fallback(self):
+        self.client.listen_key.side_effect = MexcError(self.key, status=429, retry_after=60)
+        self.stream._run(self.entry)
+        self.assertTrue(self.stop.is_set())
+        self.assertTrue(self.stream.throttled)
+        self.assertEqual(self.messages, [private.THROTTLED])
+        self.dial.assert_not_called()
+
+    def test_cleanup_cooldown_also_interrupts_rest_fallback(self):
+        self.connect.side_effect = RuntimeError(self.key)
+        self.client.listen_key.side_effect = [self.key, MexcError(self.key, status=503, retry_after=60)]
+        self.stream._run(self.entry)
+        self.assertTrue(self.stop.is_set())
+        self.assertEqual(self.messages[-1], private.THROTTLED)
 
     def test_unrelated_handshake_error_cannot_impose_a_rest_cooldown(self):
         response = Mock(status_code=503)

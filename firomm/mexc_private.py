@@ -2,7 +2,6 @@
 
 import json
 import time
-from contextlib import suppress
 from logging import Logger
 from threading import Event, Thread
 
@@ -11,7 +10,7 @@ from websockets.sync.client import ClientConnection, connect
 
 from . import offline
 from .mexc_feed import _control
-from .mexc_http import defer_reads
+from .mexc_http import MexcError, defer_reads
 from .mexc_trade import Client
 from .mexc_wire import EXECUTIONS, MAX_FRAME, ORDERS, order_changed
 from .reads import _retry_after
@@ -20,6 +19,10 @@ from .refresh import close_stream
 _HOST = "wbs-api.mexc.com"
 _RENEW = 30 * 60
 _FALLBACK = "MEXC private updates unavailable. Continuing with REST checks."
+THROTTLED = (
+    "MEXC requests paused. REST checks and cancellations may be blocked. "
+    "Orders may still be live. Check MEXC directly."
+)
 
 
 def _connect(sock, key, stop):
@@ -59,6 +62,7 @@ class PrivateStream:
     def __init__(self, entry, stop, notify):
         self.changed = Event()
         self.online = Event()
+        self.throttled = False
         self._stop = stop
         self._notify = notify
         self._closing = Event()
@@ -87,6 +91,20 @@ class PrivateStream:
         self._finished.set()
         self.online.clear()
 
+    def _failure(self, exc):
+        # The request cooldown is shared with the trading worker. Wake it
+        # immediately, even if closing the WebSocket takes time.
+        if isinstance(exc, InvalidStatus) and exc.response.status_code in (418, 429):
+            delays = exc.response.headers.get_all("Retry-After")
+            defer_reads(max((_retry_after(value) for value in delays), default=60))
+        elif not (isinstance(exc, MexcError) and (exc.status in (418, 429) or exc.retry_after)):
+            if not self._cleanup and not self.is_set():
+                self._notify(_FALLBACK)
+            return
+        self.throttled = True
+        self._stop.set()
+        self._notify(THROTTLED)
+
     def _run(self, entry):
         key = None
         try:
@@ -97,18 +115,25 @@ class PrivateStream:
             key = client.listen_key("POST")
             with offline.mexc_network():
                 self._reconnect(client, key)
-        except Exception:  # noqa: BLE001 - exceptions may include the private URL or payload
-            if not self.is_set():
-                self._notify(_FALLBACK)
+        except Exception as exc:  # noqa: BLE001 - never log a private URL or payload
+            self._failure(exc)
         finally:
             self.online.clear()
             # On an emergency stop the session calls close() after order
             # cancellation. Keep its request budget available until then.
-            if key and (not self._stop.is_set() or self._closing.wait(60)):
+            if (
+                key
+                and not self.throttled
+                and (not self._stop.is_set() or self._closing.wait(60))
+                and not self._finished.is_set()
+            ):
                 self._cleanup = True
-                if not self._finished.is_set():
-                    with suppress(Exception):
-                        client.listen_key("DELETE", key)
+                try:
+                    client.listen_key("DELETE", key)
+                except Exception as exc:  # noqa: BLE001 - best effort, never expose the key
+                    self._failure(exc)
+                finally:
+                    self._cleanup = False
 
     def _reconnect(self, client, key):
         delay = 1
@@ -126,11 +151,9 @@ class PrivateStream:
                 ws.socket.settimeout(30)
                 self._listen(ws, client, key)
                 return
-            except InvalidStatus as exc:
-                if exc.response.status_code in (418, 429):
-                    delays = exc.response.headers.get_all("Retry-After")
-                    defer_reads(max((_retry_after(value) for value in delays), default=60))
-                raise
+            except (MexcError, InvalidStatus) as exc:
+                self._failure(exc)
+                return
             except ConnectionClosed as exc:
                 # Never retry a policy or application-level refusal.
                 if exc.rcvd and exc.rcvd.code not in (1000, 1001, 1011, 1012, 1013):

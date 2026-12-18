@@ -9,8 +9,8 @@ from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
-from unittest.mock import patch
+from threading import Event, current_thread
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
 
 from firomm import live_limits, mexc_trade, venues
@@ -492,6 +492,94 @@ class TradingTests(unittest.TestCase):
             self.client.submit(BUY)
         self.http.connect.assert_called_once()
         self.assertFalse(self.client.post_attempted or self.writes())
+
+    def test_cooldown_during_order_tls_blocks_dispatch_without_spending_weight_twice(self):
+        self.client.preflight()
+        before = len(api._recent)
+        self.orders.append(order(BUY))
+        self.http.connect.side_effect = lambda: api.defer_reads(60)
+        with self.assertRaises(MexcError) as raised:
+            self.client.submit(BUY)
+        self.assertEqual(raised.exception.status, 429)
+        self.http.connect.assert_called_once()
+        self.assertFalse(self.client.post_attempted or self.writes())
+        self.assertEqual(len(api._recent), before + 1)
+
+    def test_private_key_throttle_during_tls_disarms_either_leg(self):
+        for leg in ("buy", "sell"):
+            with self.subTest(leg=leg), TemporaryDirectory() as td:
+                self.http.reset_mock()
+                self.cancelled.clear()
+                api._recent.clear()
+                self.data["openOrders"] = []
+                with patch.object(api, "_retry_at", 0):
+                    self._throttle_at_dispatch(Path(td), leg)
+
+    def _throttle_at_dispatch(self, profile, leg):
+        release = Event()
+        worker = MagicMock()
+
+        def open_connection(remaining):
+            return worker if current_thread().name == "mexc-private" else self.http
+
+        def private_response():
+            _, path = worker.request.call_args.args
+            route = path.partition("?")[0].removeprefix("/api/v3/")
+            response = worker.getresponse.return_value.__enter__.return_value
+            if route == "userDataStream":
+                self.assertTrue(release.wait(3))
+                response.status = 429
+                response.getheader.return_value = "60"
+            else:
+                response.status, response.length = 200, 0
+                response.read.return_value = json.dumps(self.data[route]).encode()
+            return worker.getresponse.return_value
+
+        def handshake():
+            ticket = outstanding(profile)[-1]
+            if ticket.side == leg:
+                release.set()
+                self.assertTrue(self.cancelled.wait(3))
+            else:
+                row = order(ticket)
+                self.orders.extend([row, row])
+                self.data["openOrders"].append(row)
+
+        worker.getresponse.side_effect = private_response
+        self.http.connect.side_effect = handshake
+        events = []
+        plan = replace(self.range_plan(), private_updates=True)
+        session = Session(profile, self.entry, plan, self.cancelled, events.append)
+        with patch.object(api, "_open", open_connection), self.assertRaises(TradingError) as failure:
+            session.run()
+        self.assertIn("MEXC requests paused", str(failure.exception))
+        self.assertTrue(any("Check MEXC directly" in event for event in events))
+        self.assertFalse(any("Continuing with REST" in event for event in events))
+        self.assertTrue(release.is_set())
+        self.assertGreater(api._retry_at, api.time.monotonic())
+        # The throttle blocks cancellation of a previously dispatched bid.
+        expected = [] if leg == "buy" else ["buy"]
+        self.assertEqual([t.side for t in outstanding(profile)], expected)
+        self.assertEqual([c.args[0] for c in self.writes()], ["POST"] * len(expected))
+
+    def test_cooldown_inside_order_write_preserves_uncertain_order(self):
+        wrote = Event()
+
+        def write(method, path, **kwargs):
+            if method == "POST":
+                api.defer_reads(60)
+                self.http.remaining()  # The socket rechecks this before every sendall.
+                wrote.set()
+
+        self.http.request.side_effect = write
+        with TemporaryDirectory() as td:
+            profile = Path(td)
+            session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
+            with self.assertRaisesRegex(TradingError, "may still be live"):
+                session.run()
+            self.assertFalse(wrote.is_set())
+            self.assertEqual(len(outstanding(profile)), 1)
+            self.assertEqual(len(self.writes()), 1)
 
     def test_slow_server_time_or_depth_rejected_before_arming(self):
         for route in ("time", "depth"):

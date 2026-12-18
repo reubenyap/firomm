@@ -143,7 +143,11 @@ class Client:
         return left
 
     def send_time(self):
-        return min(self._depth_time(), self._day_left())
+        # Another reader can receive a rate limit while we establish TLS.
+        # This guard runs again before dispatch and on every socket write.
+        remaining = min(self._depth_time(), self._day_left())
+        api.check_cooldown()
+        return remaining
 
     def _depth_time(self):
         left = MAX_FEED_AGE / 1000 - (time.monotonic() - self._depth_at)
