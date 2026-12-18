@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tomllib
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,11 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # The spec lives in an isolated build directory. PyInstaller runs from the repository root.
 SPEC = """
 import sys
-import tomllib
 from pathlib import Path
 
 src = Path.cwd() / "firomm"
-version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
 resource = None
 a = Analysis(
     [str(src / "__main__.py")],
@@ -59,6 +58,13 @@ if sys.platform == "darwin":
 """
 
 
+def release_version():
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
+    if os.getenv("GITHUB_REF_TYPE") == "tag" and os.getenv("GITHUB_REF_NAME") != f"v{version}":
+        raise SystemExit(f"Release tag must match pyproject.toml. Expected v{version}.")
+    return version
+
+
 def profile_ready(database):
     if not database.is_file():
         return False
@@ -90,6 +96,7 @@ def smoke_test(executable, profile):
 
 
 def main():
+    version = release_version()
     target = {
         ("win32", "amd64"): "Windows-x64",
         ("darwin", "arm64"): "macOS-arm64",
@@ -104,7 +111,7 @@ def main():
     with TemporaryDirectory(dir=build) as tmp:
         work = Path(tmp).resolve()
         spec = work / "FiroMM.spec"
-        spec.write_text(SPEC, encoding="utf8")
+        spec.write_text(f"version = {version!r}\n" + SPEC, encoding="utf8")
         subprocess.run(
             [
                 sys.executable,
