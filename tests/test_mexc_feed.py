@@ -8,7 +8,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.http11 import Response
 
 from firomm import mexc_feed as feed
@@ -189,6 +189,32 @@ class PublicFeedTests(unittest.TestCase):
 
     def test_blocked_clock_resample_does_not_prevent_updates(self):
         self._blocked_refresh("time")
+
+    def test_late_rest_access_denial_blocks_the_next_connection_after_recv_fails(self):
+        started, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def read(name):
+            if name != "depth" or len(self.events) < 2:
+                return self.data[name]
+            started.set()
+            release.wait(2)
+            raise MexcError("denied", status=403)
+
+        def disconnect():
+            self.assertTrue(started.wait(2))
+            raise ConnectionClosedError(None, None)
+
+        self.read.side_effect = read
+        # The refusal arrives after the stream is gone, during reconnect backoff.
+        self.market.cancelled.wait.side_effect = lambda _: release.set()
+        self.drive(
+            [(10, ack(DEPTH)), (200, ack(DEALS)), (1200, None), (1250, disconnect)],
+            [change(11, 11, 200)],
+        )
+        self.assertEqual(self.read.call_count, 5)
+        self.connect.assert_called_once()
+        self.assertIn("access refused", self.events[-1])
 
     def _blocked_refresh(self, route):
         started, release = Event(), Event()

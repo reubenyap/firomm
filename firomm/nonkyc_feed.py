@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal as D
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import connect
@@ -15,7 +15,7 @@ from . import offline, venues
 from .model import MAX_FEED_AGE, LiveTrade, Rules
 from .nonkyc_http import NonKycError, defer_reads, public_get
 from .reads import _retry_after, wait_retry
-from .refresh import Refresh, clock_sample, close_stream
+from .refresh import PublicReads, Refresh, access_refused, clock_sample, close_stream
 
 _HOST = "ws.nonkyc.io"
 _SYMBOL = "FIRO/USDT"
@@ -234,19 +234,15 @@ class MarketFeed(Thread):
         self.publish = publish
         self.cancelled = Event()
         self.stop_reason = ""
-        self.read_lock = Lock()
+        self.reads = PublicReads(self.cancelled)
         self.seen = {}
 
     def stop(self):
         self.cancelled.set()
 
     def _read(self, name):
-        # A canceled subscription can still have one bounded read finishing
-        # while a new connection starts. Never overlap the two requests.
-        with self.read_lock, offline.nonkyc_network():
-            if self.cancelled.is_set():
-                raise InterruptedError
-            return public_get(name)
+        with offline.nonkyc_network():
+            return self.reads.get(public_get, name)
 
     def _listen(self, ws, rules, clock):
         stream = _Stream(rules, clock, self.seen)
@@ -356,13 +352,13 @@ class MarketFeed(Thread):
                     close_stream(ws, sock)
                 if self.cancelled.is_set():
                     return
-                if status == 429:
-                    self.publish("NonKYC rate limit. Market data paused.")
-                    retry = retry or 60
-                elif status in (401, 403, 451) or 300 <= status < 400:
+                if self.reads.refused or access_refused(status):
                     self.stop_reason = "NonKYC access refused. Market data stopped."
                     self.publish(self.stop_reason)
                     self.stop()
+                elif status == 429:
+                    self.publish("NonKYC rate limit. Market data paused.")
+                    retry = retry or 60
                 else:
                     self.publish("NonKYC data unavailable or out of sync. Reconnecting.")
                 if _ms() - started > 30000:

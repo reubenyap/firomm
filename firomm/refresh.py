@@ -1,9 +1,34 @@
 """Bounded, subscription-local public REST checks for the live price readers."""
 
 from contextlib import suppress
-from threading import Thread
+from threading import Lock, Thread
 
 from .reads import ReadError
+
+
+def access_refused(status):
+    return status in (401, 403, 451) or 300 <= status < 400
+
+
+class PublicReads:
+    """Serialize a feed's REST reads across connections, including a late refresh."""
+
+    def __init__(self, cancelled):
+        self._lock = Lock()
+        self._cancelled = cancelled
+        self.refused = False
+
+    def get(self, read, route):
+        with self._lock:
+            if self._cancelled.is_set() or self.refused:
+                raise InterruptedError
+            try:
+                return read(route)
+            except ReadError as exc:
+                # recv() or a book timeout can end the listener before it checks
+                # the refresh result. Block the next read before releasing the lock.
+                self.refused = access_refused(exc.status)
+                raise
 
 
 def close_stream(ws, sock):
@@ -46,19 +71,17 @@ class Refresh(Thread):
             self.reply = OSError("Market refresh failed.")
 
     def applicable(self, ws, book):
-        if ws.close_code is not None:
-            raise OSError("Disconnected during refresh.")
         # An accepted WebSocket change supersedes a pending confirmation,
         # even if the REST response caught up to the new sequence number.
         superseded = self.route == "depth" and self.book is not book
-        if isinstance(self.reply, Exception):
-            # Always honor access refusals and cooldowns, even for old depth.
-            if (
-                superseded
-                and isinstance(self.reply, ReadError)
-                and self.reply.status in (500, 502, 503, 504)
-                and not self.reply.retry_after
-            ):
-                return False
+        # Access refusals and cooldowns also outrank a concurrent disconnect.
+        if isinstance(self.reply, Exception) and not (
+            superseded
+            and isinstance(self.reply, ReadError)
+            and self.reply.status in (500, 502, 503, 504)
+            and not self.reply.retry_after
+        ):
             raise self.reply
+        if ws.close_code is not None:
+            raise OSError("Disconnected during refresh.")
         return not superseded

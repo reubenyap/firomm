@@ -4,7 +4,7 @@ import json
 import time
 from dataclasses import replace
 from decimal import Decimal
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.sync.client import connect
@@ -14,7 +14,7 @@ from .mexc_http import MexcError, defer_reads, public_get
 from .mexc_wire import DEALS, DEPTH, MAX_FRAME, decode, depth_frame
 from .model import MAX_FEED_AGE, LiveTrade
 from .reads import _retry_after, wait_retry
-from .refresh import Refresh, clock_sample, close_stream
+from .refresh import PublicReads, Refresh, access_refused, clock_sample, close_stream
 
 _HOST = "wbs-api.mexc.com"
 _CLOCK_INTERVAL = 60_000
@@ -200,16 +200,14 @@ class MarketFeed(Thread):
         self.cancelled = Event()
         self.stop_reason = ""
         self.seen = {}
-        self.read_lock = Lock()
+        self.reads = PublicReads(self.cancelled)
 
     def stop(self):
         self.cancelled.set()
 
     def _read(self, name):
-        with self.read_lock, offline.mexc_network():
-            if self.cancelled.is_set():
-                raise InterruptedError
-            return public_get(name)
+        with offline.mexc_network():
+            return self.reads.get(public_get, name)
 
     def _listen(self, ws, rules, clock):
         offset, uncertainty = clock
@@ -335,13 +333,13 @@ class MarketFeed(Thread):
                 finally:
                     venues.use_live_rules({})
                     if not self.cancelled.is_set():
-                        if status in (418, 429):
-                            self.publish("MEXC rate limit. Market data paused.")
-                            retry = retry or 60
-                        elif status in (401, 403, 451) or 300 <= status < 400:
+                        if self.reads.refused or access_refused(status):
                             self.stop_reason = "MEXC access refused. Market data stopped."
                             self.publish(self.stop_reason)
                             self.stop()
+                        elif status in (418, 429):
+                            self.publish("MEXC rate limit. Market data paused.")
+                            retry = retry or 60
                         else:
                             self.publish("MEXC data unavailable or out of sync. Reconnecting.")
                     close_stream(ws, sock)

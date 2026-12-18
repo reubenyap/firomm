@@ -200,10 +200,12 @@ class PrivateStream:
                 raw = ws.recv(timeout=0.2)
             except TimeoutError:
                 continue
-            if self.is_set():
-                return
             if isinstance(raw, str):
+                # Stop can race the last frame. Preserve a venue cooldown before
+                # deciding whether to handle acknowledgements or delete the key.
                 msg = _control(raw)
+                if self.is_set():
+                    return
                 if msg == "PONG" and pong_due is not None:
                     pong_due = None
                 else:
@@ -211,5 +213,5 @@ class PrivateStream:
                     if not pending:
                         self.online.set()
                         self._notify("MEXC private updates connected. REST verifies fills.")
-            elif order_changed(raw):
+            elif not self.is_set() and order_changed(raw):
                 self.changed.set()

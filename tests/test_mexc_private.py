@@ -214,6 +214,21 @@ class PrivateStreamTests(unittest.TestCase):
         self.assertEqual(self.messages, [private.THROTTLED])
         self.dial.assert_not_called()
 
+    def test_stop_during_recv_preserves_private_control_cooldown(self):
+        def receive(timeout):
+            self.stop.set()
+            return json.dumps({"code": 429})
+
+        self.ws.recv.side_effect = receive
+        with patch("firomm.mexc_feed.defer_reads") as defer:
+            self.stream.start()
+            self.assertTrue(self.stop.wait(2))
+            self.stream.close()
+            defer.assert_called_once_with(60)
+        self.assertTrue(self.stream.throttled)
+        self.assertEqual(self.messages, [private.THROTTLED])
+        self.client.listen_key.assert_called_once_with("POST")
+
     def test_cleanup_cooldown_also_interrupts_rest_fallback(self):
         self.connect.side_effect = RuntimeError(self.key)
         self.client.listen_key.side_effect = [self.key, MexcError(self.key, status=503, retry_after=60)]

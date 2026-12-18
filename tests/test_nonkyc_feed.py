@@ -8,7 +8,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.http11 import Response
 
 from firomm import nonkyc_feed as feed
@@ -221,7 +221,17 @@ class NonKycFeedTests(unittest.TestCase):
         self._supersede_depth(feed.NonKycError("denied", status=403))
         self.assertIn("access refused", self.events[-1])
 
-    def _supersede_depth(self, failure=None):
+    def test_access_denial_still_stops_the_stream_if_the_socket_also_closes(self):
+        self._supersede_depth(feed.NonKycError("denied", status=403), disconnect="closed")
+        self.assertIn("access refused", self.events[-1])
+        self.market.cancelled.wait.assert_not_called()
+
+    def test_access_denial_survives_recv_raising_before_next_refresh_check(self):
+        self._supersede_depth(feed.NonKycError("denied", status=403), disconnect="recv")
+        self.assertIn("access refused", self.events[-1])
+        self.market.cancelled.wait.assert_not_called()
+
+    def _supersede_depth(self, failure=None, *, disconnect=None):
         started, release = Event(), Event()
         self.addCleanup(release.set)
         original = self.rest.side_effect
@@ -245,6 +255,10 @@ class NonKycFeedTests(unittest.TestCase):
             self.assertEqual(self.events[-1].seq, 11)
             release.set()
             self.finish_job()
+            if disconnect:
+                self.ws.close_code = 1000
+                if disconnect == "recv":
+                    raise ConnectionClosedError(None, None)
 
         self.rest.side_effect = read
         self.drive(
