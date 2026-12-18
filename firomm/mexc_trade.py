@@ -13,6 +13,7 @@ from . import mexc_http as api
 from . import venues
 from .execution import (
     DAY_MS,
+    BookRejected,
     Fill,
     Market,
     Report,
@@ -411,7 +412,11 @@ class Client:
             self._price_limits(info["symbols"][0])
             for ticket in active:
                 self._check_limits(ticket)
-            book = outside_book(self._depth(rules), active, bounds)
+            try:
+                book = outside_book(self._depth(rules), active, bounds)
+            except BookRejected as exc:
+                exc.totals = totals["FIRO"], totals["USDT"]
+                raise
             bid, bid_qty = book.bids[0]
             ask, ask_qty = book.asks[0]
             market = Market(

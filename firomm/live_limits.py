@@ -180,6 +180,10 @@ def confirm_balances(profile, market, fresh_market):
 _STOP = "Daily loss stop. Check MEXC orders and wait until the next UTC day."
 
 
+class WorkingOrderRisk(TradingError):
+    """A possible fill would reach the stop, but the observed holdings have not."""
+
+
 @dataclass(frozen=True)
 class Exposure:
     day: int
@@ -193,6 +197,33 @@ class Exposure:
 
     def equity(self, bid):
         return self.usdt + self.firo * bid
+
+    def _check_loss(self, equity, profile):
+        if equity <= self.opening - self.limits.loss_usdt:
+            if profile is not None:
+                with _journal(profile) as db:
+                    if db is None:
+                        raise TradingError("Missing real order journal.")
+                    db.execute("UPDATE mexc_days SET stopped=1 WHERE day=?", (self.day,))
+            raise TradingError(_STOP)
+
+    def defer_mark(self, profile, bid, totals=None):
+        """Preserve the observed bid until a racing fill can be reconciled."""
+        # A later fill during cancellation can improve equity. Latch a loss
+        # already visible in the account before checking the final position.
+        firo, usdt = totals if totals and None not in totals else (self.firo, self.usdt)
+        self._check_loss(usdt + firo * bid, profile)
+        with _journal(profile) as db:
+            if db is None:
+                raise TradingError("Missing real order journal.")
+            db.execute("BEGIN IMMEDIATE")
+            row = _last(db)
+            if not row or row["day"] != self.day or row["stopped"]:
+                raise TradingError("Cannot verify active MEXC daily limits.")
+            columns = row.keys()
+            if "pending_bid" not in columns:
+                db.execute("ALTER TABLE mexc_days ADD COLUMN pending_bid TEXT")
+            db.execute("UPDATE mexc_days SET pending_bid=? WHERE day=?", (str(bid), self.day))
 
     def after_partial(self, profile, ticket, filled):
         """Mark the confirmed position, reserving only the remainder of this order."""
@@ -234,13 +265,9 @@ class Exposure:
                 low -= t.qty * (1 + self.fee)
                 gain = (t.price - bid) * t.qty
             worst += min(ZERO, gain - max(bid, t.price) * t.qty * self.fee)
-        if equity <= self.opening - self.limits.loss_usdt:
-            if profile is not None:
-                with _journal(profile) as db:
-                    db.execute("UPDATE mexc_days SET stopped=1 WHERE day=?", (self.day,))
-            raise TradingError(_STOP)
+        self._check_loss(equity, profile)
         if worst <= self.opening - self.limits.loss_usdt:
-            raise TradingError("Working orders could reach the daily loss stop.")
+            raise WorkingOrderRisk("Working orders could reach the daily loss stop.")
         if low < self.limits.min_firo or high > self.limits.max_firo:
             raise TradingError("FIRO inventory including possible fills exceeds the confirmed range.")
         if value > self.limits.daily_usdt:
@@ -270,6 +297,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
         if row and day < row["day"]:
             raise TradingError("MEXC clock went backwards. Verify server time.")
         new_day = not row or day != row["day"]
+        bid = market.bid
         if new_day:
             used = _rollover(db, day, (firo, usdt))
             after = _sequence(db)
@@ -287,8 +315,19 @@ def assess(profile, limits, market, orders, rate, *, commit=False):
                 raise TradingError(
                     "MEXC balances differ from recorded fills. Review trades and transfers."
                 )
+            # Cancellation or settlement may have been interrupted. Before any
+            # new orders, value the reconciled holdings at the missed mark too.
+            columns = row.keys()
+            if "pending_bid" in columns and row["pending_bid"] is not None:
+                if _unresolved(db):
+                    raise TradingError("Resolve pending MEXC orders before checking the loss stop.")
+                prior_bid = D(row["pending_bid"])
+                if not amount(prior_bid):
+                    raise TradingError("Invalid saved MEXC bid. Check the real order journal.")
+                bid = min(bid, prior_bid)
+                db.execute("UPDATE mexc_days SET pending_bid=NULL WHERE day=?", (day,))
         # A rejected edit must not hide a breach of the already confirmed stop.
-        breached = not new_day and usdt + firo * market.bid <= opening - prior.loss_usdt
+        breached = not new_day and usdt + firo * bid <= opening - prior.loss_usdt
         if breached:
             limits = prior
         elif not new_day and not limits.tighter_than(prior):

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from firomm import trading
 from firomm.execution import (
+    BookRejected,
     Fill,
     Report,
     Ticket,
@@ -295,6 +296,23 @@ class JournalTests(unittest.TestCase):
                 self.assertIsNone(pending(self.profile))
                 self.client.reset_mock()
 
+    def test_fully_filled_bid_is_marked_even_if_second_balances_lag(self):
+        plan = replace(RANGE, venue="MEXC", limits=replace(LIMITS, loss_usdt=D("1.102")))
+        weak = replace(BOOK, bid=D(".5389"), ask=D(".5455"))
+        self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        self.client.fills.side_effect = fills
+        for result in (weak, BookRejected("No external ask", weak.bid)):
+            with self.subTest(result=result), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.client.preflight.side_effect = [BOOK, result]
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    self.session(plan).run()
+                self.assertIsNone(pending(self.profile))
+                self.client.cancel.assert_not_called()
+                rebound = replace(BOOK, total_firo=D(104), usdt=D("97.822"), total_usdt=D("97.822"))
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    preview(plan, rebound, self.profile)
+
     def test_racing_partial_before_ask_is_canceled_and_reconciled(self):
         plan = replace(RANGE, venue="MEXC", limits=LIMITS)
         self.client.preflight.side_effect = [
@@ -314,6 +332,135 @@ class JournalTests(unittest.TestCase):
         total = bid.price * D(".5")
         recovered = replace(BOOK, total_firo=D("100.5"), total_usdt=D(100) - total, usdt=D(99))
         self.assertEqual(self.assess(recovered).used, total)
+
+    def test_balance_race_marks_settled_fills_even_after_recovery_and_price_rebound(self):
+        # At .5389 the prior position loses 1.10. The half FIRO bid fill
+        # at .5445 takes the loss to 1.1028, just through the saved stop.
+        plan = replace(RANGE, venue="MEXC", limits=replace(LIMITS, loss_usdt=D("1.102")))
+        settled = replace(
+            BOOK, firo=D("100.5"), total_firo=D("100.5"), usdt=D("99.72775"), total_usdt=D("99.72775")
+        )
+        weak = replace(settled, bid=D(".5389"), ask=D(".5455"))
+        self.client.submit.side_effect = report
+        self.client.query.side_effect = report
+        self.client.cancel.side_effect = lambda t: report(
+            t, D(".5") if t.side == "buy" else 0, terminal=True
+        )
+        for resting, delay in ((False, False), (True, False), (False, True)):
+            with self.subTest(resting=resting, delay=delay), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.client.reset_mock()
+                self.client.preflight.side_effect = [BOOK, BOOK, weak] if resting else [BOOK, weak]
+                self.client.fills.side_effect = TimeoutError if delay else fills
+                error = "Unresolved MEXC fills" if delay else "Daily loss"
+                with (
+                    patch.object(Session, "_wait", return_value=True),
+                    self.assertRaisesRegex(TradingError, error),
+                ):
+                    self.session(plan).run()
+                self.assertEqual(self.client.submit.call_count, 2 if resting else 1)
+                self.assertEqual(self.client.cancel.call_count, 2 if resting else 1)
+                if delay:
+                    self.assertFalse(can_verify(self.profile, pending(self.profile)))
+                    self.client.fills.side_effect = fills
+                    resolve(self.profile, self.entry, "MEXC", cancel=False)
+                self.assertIsNone(pending(self.profile))
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    preview(plan, settled, self.profile)
+                preview(plan, replace(settled, server_ms=EPOCH + DAY_MS), self.profile)
+
+    def test_sale_during_cancellation_cannot_erase_a_measured_loss(self):
+        plan = replace(RANGE, venue="MEXC", limits=replace(LIMITS, loss_usdt=D("1.102")))
+        # The account already reflects half a FIRO bought at .5445. At .5389
+        # the loss is 1.1028. A later half FIRO sale at .5555 reduces it to 1.0945.
+        weak = replace(
+            BOOK,
+            bid=D(".5389"),
+            ask=D(".5455"),
+            total_firo=D("100.5"),
+            usdt=D(97),
+            total_usdt=D("99.72775"),
+        )
+        rejected = BookRejected("No external ask", weak.bid)
+        rejected.totals = weak.total_firo, weak.total_usdt
+        self.client.submit.side_effect = self.client.query.side_effect = report
+        self.client.cancel.side_effect = lambda t: report(t, D(".5"), terminal=True)
+        self.client.fills.side_effect = fills
+        for result in (weak, rejected):
+            with self.subTest(result=result), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.client.reset_mock()
+                self.client.preflight.side_effect = [BOOK, BOOK, result]
+                with (
+                    patch.object(Session, "_wait", return_value=True),
+                    self.assertRaisesRegex(TradingError, "Daily loss"),
+                ):
+                    self.session(plan).run()
+                self.assertEqual(self.client.cancel.call_count, 2)
+                self.assertIsNone(pending(self.profile))
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    preview(plan, replace(BOOK, total_usdt=D("100.0055")), self.profile)
+
+    def test_working_order_risk_latches_only_if_cancellation_confirms_loss(self):
+        # Both reads still show the original position. A .5 FIRO fill raises
+        # the loss from 1.10 to 1.1028, but an unfilled cancellation must not stop the day.
+        plan = replace(RANGE, venue="MEXC", limits=replace(LIMITS, loss_usdt=D("1.102")))
+        weak = replace(BOOK, bid=D(".5389"), ask=D(".5455"))
+        self.client.submit.side_effect = report
+        self.client.fills.side_effect = fills
+        for qty in (D(0), D(".5")):
+            with self.subTest(qty=qty), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.client.reset_mock()
+                self.client.preflight.side_effect = [BOOK, weak]
+                self.client.cancel.side_effect = lambda t, qty=qty: report(t, qty, terminal=True)
+                error = "Daily loss" if qty else "Working orders"
+                with self.assertRaisesRegex(TradingError, error):
+                    self.session(plan).run()
+                self.client.submit.assert_called_once()
+                self.client.cancel.assert_called_once()
+                self.assertIsNone(pending(self.profile))
+                if qty:
+                    settled = replace(BOOK, total_firo=D("100.5"), usdt=D(99), total_usdt=D("99.72775"))
+                    with self.assertRaisesRegex(TradingError, "Daily loss"):
+                        preview(plan, settled, self.profile)
+                else:
+                    preview(plan, BOOK, self.profile)
+
+    def test_rejected_book_marks_racing_fill_at_settlement_or_recovery(self):
+        plan = replace(RANGE, venue="MEXC", limits=replace(LIMITS, loss_usdt=D(11)))
+        settled = replace(BOOK, total_firo=D("100.5"), usdt=D(99), total_usdt=D("99.72775"))
+
+        def snapshot(allow=None, bounds=None):
+            if not allow:
+                return BOOK
+            # Only our remaining size sits above the external bid. Stripping
+            # it rejects the midpoint and exposes a 10.99 loss before fills,
+            # 11.04225 once the half FIRO purchase is included.
+            bids = ((allow.price, allow.qty - D(".5")), (D(".44"), D(100)))
+            book = Book("MEXC", bids, ((D(".55"), D(100)),), EPOCH)
+            outside_book(book, (allow,), bounds)
+            self.fail("Expected range refusal")
+
+        self.client.preflight.side_effect = snapshot
+        self.client.submit.side_effect = report
+        self.client.cancel.side_effect = lambda t: report(t, D(".5"), terminal=True)
+        for delay in (False, True):
+            with self.subTest(delay=delay), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.client.reset_mock()
+                self.client.fills.side_effect = TimeoutError if delay else fills
+                error = "Unresolved MEXC fills" if delay else "Daily loss"
+                with self.assertRaisesRegex(TradingError, error):
+                    self.session(plan).run()
+                self.client.submit.assert_called_once()
+                self.client.cancel.assert_called_once()
+                if delay:
+                    self.client.fills.side_effect = fills
+                    resolve(self.profile, self.entry, "MEXC", cancel=False)
+                self.assertIsNone(pending(self.profile))
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    preview(plan, settled, self.profile)
 
     def test_no_resubmission_on_failure_between_final_status_and_ledger_write(self):
         self.client.preflight.return_value = BOOK

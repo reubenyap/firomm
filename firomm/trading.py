@@ -411,6 +411,7 @@ class Session:
         self.bounds = (plan.lower, plan.upper) if plan.paired else None
         self.started = None
         self.quote_until = None
+        self.deferred_bid = None
         self.rules = None
         self.stream = None
 
@@ -490,6 +491,19 @@ class Session:
                 failed = True
         return self._settle_reports(possibly_live=failed or bool(self.active))
 
+    def _defer_mark(self, bid, totals=None):
+        self.exposure.defer_mark(self.profile, bid, totals)
+        self.deferred_bid = bid
+
+    def _check_exposure(self, bid):
+        try:
+            self.exposure.check(bid, profile=self.profile)
+        except live_limits.WorkingOrderRisk:
+            # Both account and order status can lag a fill. Recheck the same
+            # bid once cancellation establishes how much actually traded.
+            self._defer_mark(bid)
+            raise
+
     def _mark(self):
         # Strip only the confirmed remainder. Keep original tickets intact for
         # order lookup, cancellation and validating subsequent executions.
@@ -500,16 +514,14 @@ class Session:
         else:
             bid, ask = client.prices(rules=self.rules)
         if self.exposure:
-            self.exposure.check(bid, profile=self.profile)
+            self._check_exposure(bid)
         if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
             raise TradingError("Range crossed. Stopping both quotes.")
 
     def _retain_pair(self):
         pair = tuple(self.active.values())
         market = self._preflight(self._client(self), resting=pair, bounds=self.bounds)
-        self.exposure.check(market.bid, profile=self.profile)
-        if (market.total_firo, market.total_usdt) != (self.exposure.firo, self.exposure.usdt):
-            raise TradingError("MEXC balances changed while quoting. Check fills and transfers.")
+        self._check_exposure(market.bid)
         if not self.plan.retain(market, self.filled, pair):
             self.notify("The planned prices or sizes changed. Canceling the pair.")
             return False
@@ -563,6 +575,12 @@ class Session:
             until = live_limits.DAY_MS - market.server_ms % live_limits.DAY_MS
             deadline = start + until / 1000
             self.midnight = deadline if self.midnight is None else min(self.midnight, deadline)
+            totals = market.total_firo, market.total_usdt
+            if self.active and self.exposure and totals != (self.exposure.firo, self.exposure.usdt):
+                # The account and open-orders responses may straddle a fill.
+                # Value the actual position after cancellation, even on restart.
+                self._defer_mark(market.bid, totals)
+                raise TradingError("MEXC balances changed while quoting. Check fills and transfers.")
         return market
 
     def _cycle(self):
@@ -587,9 +605,14 @@ class Session:
                 return
             allow = next(iter(self.active.values()), None)
             if index:
-                self._settle_reports()
+                if self._settle_reports() and self.exposure:
+                    # The first bid filled completely. Even a rejected book or
+                    # lagging account snapshot must mark the settled position.
+                    self.exposure = self.exposure.after_fills(self.profile)
                 client = self._client(self)
                 market = self._preflight(client, allow=allow, bounds=self.bounds)
+                if self.exposure and allow is None:
+                    self.exposure.check(market.bid, profile=self.profile)
                 if self.is_set():
                     return
                 if self.exposure:
@@ -607,14 +630,7 @@ class Session:
                         self.plan.check(market)
                         self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
                         return
-                    # Locked funds are included. A change can be a racing
-                    # partial fill or external account activity. Cancel first.
-                    if (market.total_firo, market.total_usdt) != (
-                        self.exposure.firo,
-                        self.exposure.usdt,
-                    ):
-                        raise TradingError("MEXC balances changed before the ask. Check fills.")
-                    self.exposure.check(market.bid, profile=self.profile)
+                    self._check_exposure(market.bid)
                     if not self.plan.retain(market, self.filled, orders, bid_only=True):
                         self.notify("The book changed before the ask. Canceling the bid.")
                         return
@@ -683,12 +699,20 @@ class Session:
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
-                if self.exposure:
+                if self.exposure and self.active:
+                    # Check any observed balance now and the final position
+                    # again after cancellation.
+                    self._defer_mark(exc.bid, exc.totals)
+                elif self.exposure:
                     self.exposure.check(exc.bid, profile=self.profile)
                 raise
             finally:
                 self.quote_until = None
                 settled = self._cleanup()
+                if self.deferred_bid is not None:
+                    self.exposure.after_fills(self.profile).check(
+                        self.deferred_bid, profile=self.profile
+                    )
             if settled and self.plan.paired and not self.is_set():
                 # Both cancellations and all fills are final. Revalue the
                 # settled balances without subtracting either closed order.

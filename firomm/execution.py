@@ -21,11 +21,12 @@ class TradingError(ValueError):
 
 
 class BookRejected(TradingError):
-    """Keep the external bid for loss checks when the midpoint is unsafe."""
+    """Keep the external bid and any preflight balances when the midpoint is unsafe."""
 
     def __init__(self, message, bid):
         super().__init__(message)
         self.bid = bid
+        self.totals = None
 
 
 def amount(n):

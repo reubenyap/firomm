@@ -16,6 +16,7 @@ from urllib.parse import parse_qs
 from firomm import live_limits, mexc_trade, venues
 from firomm import mexc_http as api
 from firomm.execution import (
+    BookRejected,
     Fill,
     Report,
     Ticket,
@@ -758,6 +759,16 @@ class TradingTests(unittest.TestCase):
         self.row["maxQuoteAmount"] = "1"
         with self.assertRaisesRegex(MexcError, "price or value"):
             self.client.preflight(resting=pair)
+        self.assertFalse(self.writes())
+
+    def test_rejected_range_keeps_the_external_bid_and_preflight_totals(self):
+        bid = replace(BUY, price=D(".5499"), maker=True)
+        self.data["openOrders"] = [order(bid)]
+        self.data["depth"]["bids"] = [["0.5499", "8"], ["0.44", "100"]]
+        with self.assertRaises(BookRejected) as rejected:
+            self.client.preflight(allow=bid, bounds=(D(".50"), D(".60")))
+        self.assertEqual(rejected.exception.bid, D(".44"))
+        self.assertEqual(rejected.exception.totals, (D(104), D(93)))
         self.assertFalse(self.writes())
 
     def test_resting_check_rejects_changed_ids_and_preserves_racing_fills(self):
