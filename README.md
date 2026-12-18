@@ -21,7 +21,9 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.6.0 for MEXC.** Two-sided range now keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. [Quote management](docs/operator.md#mexc-quote-management) explains how these controls interact with hard limits.
+**Order recovery in 0.6.1.** FiroMM keeps verified partial fills when later exchange replies disagree. Repeated status checks leave room for cancellation requests on both venues. MEXC also rechecks the daily loss stop after fills settle, even if the price has recovered.
+
+**MEXC quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. [Quote management](docs/operator.md#mexc-quote-management) explains how these controls interact with hard limits.
 
 For earlier fill checks, enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue during ordinary disconnects. If MEXC imposes a cooldown, even cancellations may be blocked. Check open orders directly on MEXC.
 
@@ -89,7 +91,7 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.6.0` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+After the intended commit passes on `main`, push a version tag such as `v0.6.1` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
 With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. If any archive changes, regenerate `SHA256SUMS` and update the draft.
 

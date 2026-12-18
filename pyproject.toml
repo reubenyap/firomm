@@ -1,6 +1,6 @@
 [project]
 name = "firomm"
-version = "0.6.0"
+version = "0.6.1"
 license = "GPL-3.0-only"
 description = "Firo Market Maker (FiroMM) for automated FIRO/USDT spot trading on MEXC and NonKYC"
 requires-python = ">=3.11,<3.14"
