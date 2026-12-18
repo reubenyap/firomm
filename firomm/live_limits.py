@@ -310,7 +310,6 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
         raise TradingError(f"Set daily and inventory limits for {venue}.")
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
-    firo, usdt = _totals(market, ledger)
     with _journal(profile, create=commit) as db:
         if commit:
             db.execute("BEGIN IMMEDIATE")
@@ -320,6 +319,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
         new_day = not row or day != row["day"]
         bid = market.bid
         if new_day:
+            firo, usdt = _totals(market, ledger)
             used = _rollover(db, ledger, day, (firo, usdt))
             after = _sequence(db, ledger)
             opening = usdt + firo * market.bid
@@ -334,7 +334,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
             after = row["after_fill"]
             opening = D(row["opening"])
             base, cash, used = _activity(db, ledger, day, after)
-            expected_firo, expected_usdt = D(row["base"]) + base, D(row["cash"]) + cash
+            firo, usdt = D(row["base"]) + base, D(row["cash"]) + cash
             # Cancellation or settlement may have been interrupted. Before any
             # new orders, value the reconciled holdings at the missed mark too.
             columns = row.keys()
@@ -350,12 +350,12 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
                     )
                 bid = min(bid, prior_bid)
                 db.execute(f"UPDATE {ledger.days} SET pending_bid=NULL WHERE day=?", (day,))
-        # Value the settled position even if the account snapshot lags a fill.
-        # Neither a balance mismatch nor a rejected edit may erase a breach.
-        breached = not new_day and expected_usdt + expected_firo * bid <= opening - prior.loss_usdt
+        # A missing or lagging balance cannot hide a loss on settled holdings.
+        # Still require both account totals before authorizing any order.
+        breached = not new_day and usdt + firo * bid <= opening - prior.loss_usdt
         if breached:
             limits = prior
-        elif not new_day and (expected_firo, expected_usdt) != (firo, usdt):
+        elif not new_day and _totals(market, ledger) != (firo, usdt):
             raise TradingError(
                 f"{ledger.venue} balances differ from recorded fills. Review trades and transfers."
             )

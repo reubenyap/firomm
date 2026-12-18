@@ -200,6 +200,24 @@ class JournalTests(unittest.TestCase):
             self.assess()
         self.assess(replace(BOOK, server_ms=EPOCH + DAY_MS))
 
+    def test_missing_balance_rejects_preview_without_hiding_a_saved_loss(self):
+        for venue in ("MEXC", "NonKYC"):
+            for asset in ("total_firo", "total_usdt"):
+                with self.subTest(venue=venue, asset=asset), TemporaryDirectory() as tmp:
+                    profile = Path(tmp)
+                    plan = replace(MANUAL, venue=venue)
+                    assess(profile, LIMITS, BOOK, (), BOOK.fee, venue=venue, commit=True)
+                    missing = replace(BOOK, **{asset: None})
+                    with self.assertRaisesRegex(TradingError, "Need total"):
+                        preview(plan, missing, profile)
+                    preview(plan, BOOK, profile)
+                    low = replace(missing, bid=D(".4"), ask=D(".41"))
+                    with self.assertRaisesRegex(TradingError, "Daily loss"):
+                        preview(plan, low, profile)
+                    with self.assertRaisesRegex(TradingError, "Daily loss"):
+                        preview(plan, BOOK, profile)
+                    preview(plan, replace(BOOK, server_ms=EPOCH + DAY_MS), profile)
+
     def test_both_sides_reserve_independent_inventory_and_daily_limit(self):
         pair = replace(RANGE, venue="MEXC")
         tickets = pair.quotes(BOOK, {"buy": D(0), "sell": D(0)}, 0)
