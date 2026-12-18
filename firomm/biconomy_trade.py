@@ -421,10 +421,10 @@ class Client:
             or (expected is None and _when(row["createTime"]) < self._server)
         ):
             raise BiconomyError("Biconomy order does not match the recorded ticket.")
-        filled = quote = fee = None
+        filled = quote = None
+        fee = _observed_total(row.get("fee"))
         try:
             filled = _amount(row["filledAmount"])
-            fee = _observed_total(row.get("fee"))
             quote = _observed_total(row.get("filledTotal"))
             value = ticket.price * filled
             if (
@@ -456,6 +456,12 @@ class Client:
                 )
             elif expected is None:
                 record_identity(self._profile, ticket, order_id)
+            elif fee:
+                # An exact-ID reply can omit quantity. Never invent a fill,
+                # but keep a higher fee against a previously known execution.
+                prior = self._known(ticket)
+                if prior.filled and (prior.fee is None or fee > prior.fee):
+                    reconcile(self._profile, ticket, replace(prior, fee=fee))
             raise _InvalidTotals("Inconsistent Biconomy order. Verify its status.") from None
 
     def _remember(self, ticket, report):
@@ -638,46 +644,56 @@ class Client:
             fills = {}
             created = _when(detail["createTime"])
             last = _when(detail["finishTime" if prior.terminal else "updateTime"])
-            for page in range(1, 11):
-                rows = self._request("trades", order_id=prior.order_id, page=page)
-                if not isinstance(rows, list) or len(rows) > 100:
-                    raise ValueError
-                for row in rows:
-                    trade_id = self._id(row["id"])
-                    at = _when(row["time"])
-                    price, qty, quote = (_amount(row[k]) for k in ("price", "amount", "total"))
-                    if (
-                        self._id(row["orderId"]) != prior.order_id
-                        or trade_id in fills
-                        or not created <= at <= last
-                        or row["role"] not in ("MAKER", "TAKER")
-                        or row.get("symbol", _PAIR) != _PAIR
-                        or row.get("side", ticket.side.upper()) != ticket.side.upper()
-                        or not 0 < qty <= ticket.qty
-                        or not price
-                        or price * qty != quote
-                        or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
-                    ):
-                        raise BiconomyError("Inconsistent Biconomy trade history.")
-                    # V3 publishes the fee amount but not its currency. A
-                    # positive fee requires explicit reconciliation in recovery.
-                    fee = _amount(row["fee"])
-                    fills[trade_id] = Fill(
-                        trade_id,
-                        at,
-                        price,
-                        qty,
-                        quote,
-                        fee,
-                        "UNKNOWN" if fee else "NONE",
-                        row["role"] == "MAKER",
-                    )
-                # Save stronger evidence before a later page can fail.
+            try:
+                advanced = self._read_trades(ticket, prior, created, last, fills)
+            finally:
+                # Keep the valid prefix if a page is duplicated or a later read fails.
                 matched = check_trade_totals(self._profile, ticket, confirmed, fills.values())
-                if len(rows) < 100:
-                    break
-            # A full tenth page may contain exactly 1,000 trades. A missing
-            # subsequent fill must fail the signed quantity and gross checks.
-            if not matched:
+            if advanced or not matched:
                 raise BiconomyError("Biconomy fills do not match the order totals and fees.")
             return tuple(fills.values())
+
+    def _read_trades(self, ticket, prior, created, last, fills):
+        # An open order can execute again after updateTime. Keep the new
+        # evidence but require another status check before settlement.
+        advanced = False
+        for page in range(1, 11):
+            rows = self._request("trades", order_id=prior.order_id, page=page)
+            if not isinstance(rows, list) or len(rows) > 100:
+                raise ValueError
+            for row in rows:
+                trade_id = self._id(row["id"])
+                at = _when(row["time"])
+                price, qty, quote = (_amount(row[k]) for k in ("price", "amount", "total"))
+                if (
+                    self._id(row["orderId"]) != prior.order_id
+                    or trade_id in fills
+                    or at < created
+                    or (prior.terminal and at > last)
+                    or row["role"] not in ("MAKER", "TAKER")
+                    or row.get("symbol", _PAIR) != _PAIR
+                    or row.get("side", ticket.side.upper()) != ticket.side.upper()
+                    or not 0 < qty <= ticket.qty
+                    or not price
+                    or price * qty != quote
+                    or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
+                ):
+                    raise BiconomyError("Inconsistent Biconomy trade history.")
+                # V3 publishes the fee amount but not its currency. A
+                # positive fee requires explicit reconciliation in recovery.
+                fee = _amount(row["fee"])
+                advanced |= at > last
+                fills[trade_id] = Fill(
+                    trade_id,
+                    at,
+                    price,
+                    qty,
+                    quote,
+                    fee,
+                    "UNKNOWN" if fee else "NONE",
+                    row["role"] == "MAKER",
+                )
+            if len(rows) < 100:
+                break
+        # A full tenth page is acceptable only when the signed totals match.
+        return advanced

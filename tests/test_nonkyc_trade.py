@@ -672,6 +672,22 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(json.loads(request.kwargs["body"])["id"], ORDER["id"])
         self.assertEqual(last_report(profile, BUY).filled, 2)
 
+    def test_changed_order_summary_cannot_hide_even_larger_trade_list(self):
+        profile = self.reserve_bid()
+        first = dict(ORDER, status="Cancelled", isActive=False)
+        second = dict(first, executedQuantity="2", remainQuantity="1")
+        trades = [dict(TRADE, id=f"trade-{n}", orderid=ORDER["id"]) for n in range(3)]
+        self.replies(TIME, first, TIME, dict(second, trades=trades))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 3)
+        self.replies(TIME, dict(second, trades=trades[:2]))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.replies(TIME, dict(FILLED, trades=trades))
+        trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertFalse(outstanding(profile))
+
     def test_extra_trade_keeps_higher_quantity_despite_stale_order_total(self):
         profile = self.reserve_bid()
         closed = dict(ORDER, status="Cancelled", isActive=False)

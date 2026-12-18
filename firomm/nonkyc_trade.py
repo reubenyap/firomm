@@ -424,53 +424,59 @@ class Client:
             observed = self._verified(ticket, row)
             if observed.order_id != report.order_id:
                 raise NonKycError("NonKYC trade history belongs to another order.")
-            if observed.filled != report.filled or observed.terminal != report.terminal:
-                if self._profile is not None:
-                    # A final report can be contradicted by a higher fill or a
-                    # still-live order. Keep that evidence before refusing settlement.
-                    if not report.terminal:
-                        observed = replace(observed, terminal=False, status="Check status")
-                    reconcile(self._profile, ticket, observed)
-                raise NonKycError("NonKYC order changed while reading trades. Check status.")
-            trades = row["trades"]
-            if not isinstance(trades, list) or not 0 < len(trades) <= 1000:
-                raise NonKycError("Missing or excessive NonKYC fills. Check the exchange.")
+            changed = observed.filled != report.filled or observed.terminal != report.terminal
+            if changed and not report.terminal:
+                observed = replace(observed, terminal=False, status="Check status")
             fills = {}
-            for trade in trades:
-                trade_id = self._identifier(trade["id"])
-                taker = trade["triggeredBy"]
-                price = api._positive(trade["price"])
-                qty = api._positive(trade["quantity"])
-                fee = _amount(trade["fee"])
-                gross = price * qty
-                buy = ticket.side == "buy"
-                # NonKYC reports alternate fee currencies by opaque asset ID.
-                # A self-trade or alternate payment cannot prove both asset deltas.
-                if (
-                    trade_id in fills
-                    or trade["side"] != ticket.side
-                    or trade.get("orderid", report.order_id) != report.order_id
-                    or taker not in ("buy", "sell")
-                    or (price > ticket.price if buy else price < ticket.price)
-                    or qty > ticket.qty
-                    or trade["alternateFeeAsset"] is not None
-                    or trade["alternateFee"] is not None
-                    or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
-                ):
-                    raise NonKycError("Inconsistent NonKYC execution or unsupported fee currency.")
-                fills[trade_id] = Fill(
-                    trade_id,
-                    _when(trade["createdAt"]),
-                    price,
-                    qty,
-                    gross,
-                    fee,
-                    "USDT",
-                    taker != ticket.side,
+            try:
+                if changed and not row.get("trades"):
+                    raise NonKycError("NonKYC order changed while reading trades. Check status.")
+                self._read_trades(ticket, observed, row["trades"], fills)
+            finally:
+                # The order summary and trade list can advance independently.
+                # Preserve the stronger bound even when the list is incomplete.
+                matched = check_trade_totals(
+                    self._profile, ticket, observed, fills.values(), changed=changed
                 )
-            if not check_trade_totals(self._profile, ticket, observed, fills.values()):
-                raise NonKycError("NonKYC trades do not match filled quantity. Retry Check status.")
+            if changed or not matched:
+                raise NonKycError("NonKYC order changed or trades do not match. Retry Check status.")
             return tuple(fills.values())
+
+    def _read_trades(self, ticket, report, trades, fills):
+        if not isinstance(trades, list) or not 0 < len(trades) <= 1000:
+            raise NonKycError("Missing or excessive NonKYC fills. Check the exchange.")
+        for trade in trades:
+            trade_id = self._identifier(trade["id"])
+            taker = trade["triggeredBy"]
+            price = api._positive(trade["price"])
+            qty = api._positive(trade["quantity"])
+            fee = _amount(trade["fee"])
+            gross = price * qty
+            buy = ticket.side == "buy"
+            # NonKYC reports alternate fee currencies by opaque asset ID.
+            # A self-trade or alternate payment cannot prove both asset deltas.
+            if (
+                trade_id in fills
+                or trade["side"] != ticket.side
+                or trade.get("orderid", report.order_id) != report.order_id
+                or taker not in ("buy", "sell")
+                or (price > ticket.price if buy else price < ticket.price)
+                or qty > ticket.qty
+                or trade["alternateFeeAsset"] is not None
+                or trade["alternateFee"] is not None
+                or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
+            ):
+                raise NonKycError("Inconsistent NonKYC execution or unsupported fee currency.")
+            fills[trade_id] = Fill(
+                trade_id,
+                _when(trade["createdAt"]),
+                price,
+                qty,
+                gross,
+                fee,
+                "USDT",
+                taker != ticket.side,
+            )
 
     def cancel(self, ticket):
         self._check(ticket)

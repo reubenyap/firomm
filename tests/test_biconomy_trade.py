@@ -333,6 +333,37 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assertEqual(last_report(self.profile, BUY).fee, D(".000486"))
         self.assertIsNone(pending_fee(self.profile, BUY))
 
+    def test_new_trade_between_open_detail_and_trade_page_requires_fresh_lookup(self):
+        partial = replace(FILLED_ONE, fee=D(0))
+        self.prior(partial)
+        trade_row = dict(TRADE, fee="0")
+        later = dict(trade_row, id=25504, time=EPOCH + 2)
+        self.replies(CLOCK, dict(PARTIAL, fee="0"), [trade_row, later])
+        with self.assertRaises(BiconomyError):
+            self.client.fills(BUY, partial)
+        self.assertEqual(last_report(self.profile, BUY).filled, 2)
+        self.replies(CLOCK, 400103, dict(HISTORY, fee="0"))
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
+        self.assertEqual(last_report(self.profile, BUY).filled, 2)
+
+    def test_duplicate_trade_or_missing_quantity_cannot_erase_observed_fee(self):
+        missing = dict(HISTORY)
+        del missing["filledAmount"]
+        unpaid = dict(HISTORY, fee="0")
+        for reply in ((CLOCK, unpaid, [TRADE, TRADE]), (CLOCK, missing)):
+            with self.subTest(reply=reply):
+                self.profile = Path(self.enterContext(TemporaryDirectory()))
+                self.prior(replace(CLOSED, fee=D(0)))
+                self.replies(*reply)
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(last_report(self.profile, BUY).fee, D(TRADE["fee"]))
+                self.replies(CLOCK, unpaid, [dict(TRADE, fee="0")])
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(outstanding(self.profile), (BUY,))
+
     def test_positive_trade_fee_survives_a_later_zero_fee_retry(self):
         self.prior(replace(CLOSED, fee=D(0)))
         unpaid = dict(HISTORY, fee="0")

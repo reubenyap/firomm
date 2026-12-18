@@ -608,13 +608,13 @@ def _merge_fee(row, filled, fee, *, settling):
     return fee, fee_filled, changed_fee
 
 
-def check_trade_totals(profile, ticket, report, trades):
+def check_trade_totals(profile, ticket, report, trades, *, changed=False):
     """Keep stronger evidence from distinct, validated trades before refusing a mismatch."""
     qty = sum((f.qty for f in trades), D(0))
     gross = sum((f.quote for f in trades), D(0))
     paid = sum((f.fee for f in trades), D(0)) if ticket.venue == "Biconomy" else None
     more = report.filled < qty <= ticket.qty
-    if profile is not None and (more or (paid is not None and paid > report.fee)):
+    if profile is not None and (changed or more or (paid is not None and paid > report.fee)):
         # Record a bound, never settle from a contradictory list. The next
         # lookup and trade list must independently agree before release.
         evidence = replace(
