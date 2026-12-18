@@ -614,6 +614,39 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertFalse(self.writes() or outstanding(profile))
         self.assertIn("1.62 USDT gross, fees 0.00324 USDT", history(profile))
 
+    def test_smaller_active_order_restores_cancel_without_losing_previous_fill(self):
+        profile = self.reserve_bid()
+        closed = dict(
+            ORDER, executedQuantity="2", remainQuantity="1", status="Cancelled", isActive=False
+        )
+        self.replies(TIME, closed, TIME, ORDER)
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        saved = last_report(profile, BUY)
+        self.assertFalse(saved.terminal)
+        self.assertEqual(saved.filled, 2)
+        self.replies(TIME, ORDER, ACK)
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        (request,) = self.writes()
+        self.assertEqual(json.loads(request.kwargs["body"])["id"], ORDER["id"])
+        self.assertEqual(last_report(profile, BUY).filled, 2)
+
+    def test_extra_trade_keeps_higher_quantity_despite_stale_order_total(self):
+        profile = self.reserve_bid()
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        both = [TRADE, dict(TRADE, id="trade-02", quantity="2", fee="0.00216", totalWithFee="1.08216")]
+        self.replies(TIME, closed, TIME, dict(closed, trades=both))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 3)
+        self.replies(TIME, dict(closed, trades=[TRADE]))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.replies(TIME, dict(FILLED, trades=both))
+        trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertFalse(outstanding(profile))
+
     def test_active_execution_after_final_report_requires_order_lookup_and_allows_cancel(self):
         for qty in (1, 2):
             with self.subTest(qty=qty):

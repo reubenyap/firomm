@@ -17,6 +17,7 @@ from .execution import (
     Report,
     Ticket,
     TradingError,
+    check_trade_totals,
     last_report,
     outside_book,
     pending,
@@ -424,7 +425,7 @@ class Client:
             if observed.order_id != report.order_id:
                 raise NonKycError("NonKYC trade history belongs to another order.")
             if observed.filled != report.filled or observed.terminal != report.terminal:
-                if self._profile is not None and observed.filled >= report.filled:
+                if self._profile is not None:
                     # A final report can be contradicted by a higher fill or a
                     # still-live order. Keep that evidence before refusing settlement.
                     if not report.terminal:
@@ -451,7 +452,7 @@ class Client:
                     or trade.get("orderid", report.order_id) != report.order_id
                     or taker not in ("buy", "sell")
                     or (price > ticket.price if buy else price < ticket.price)
-                    or qty > report.filled
+                    or qty > ticket.qty
                     or trade["alternateFeeAsset"] is not None
                     or trade["alternateFee"] is not None
                     or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
@@ -467,7 +468,7 @@ class Client:
                     "USDT",
                     taker != ticket.side,
                 )
-            if sum(fill.qty for fill in fills.values()) != report.filled:
+            if not check_trade_totals(self._profile, ticket, observed, fills.values()):
                 raise NonKycError("NonKYC trades do not match filled quantity. Retry Check status.")
             return tuple(fills.values())
 

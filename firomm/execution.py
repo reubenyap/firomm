@@ -608,6 +608,29 @@ def _merge_fee(row, filled, fee, *, settling):
     return fee, fee_filled, changed_fee
 
 
+def check_trade_totals(profile, ticket, report, trades):
+    """Keep stronger evidence from distinct, validated trades before refusing a mismatch."""
+    qty = sum((f.qty for f in trades), D(0))
+    gross = sum((f.quote for f in trades), D(0))
+    paid = sum((f.fee for f in trades), D(0)) if ticket.venue == "Biconomy" else None
+    more = report.filled < qty <= ticket.qty
+    if profile is not None and (more or (paid is not None and paid > report.fee)):
+        # Record a bound, never settle from a contradictory list. The next
+        # lookup and trade list must independently agree before release.
+        evidence = replace(
+            report,
+            filled=qty if more else report.filled,
+            quote=gross if more else report.quote,
+            fee=paid,
+        )
+        reconcile(profile, ticket, evidence)
+    return (
+        qty == report.filled
+        and (report.quote is None or gross == report.quote)
+        and (paid is None or paid == report.fee)
+    )
+
+
 @accounting_precision
 def reconcile(profile, ticket, report, *, fills=None):
     _validate_report(ticket, report)
@@ -621,28 +644,32 @@ def reconcile(profile, ticket, report, *, fills=None):
             and _ticket(row) == ticket
             and row["terminal"] == 0
             and row["order_id"] in ("", report.order_id)
-            and 0 <= D(row["filled"]) <= report.filled
+            and 0 <= D(row["filled"]) <= ticket.qty
         ):
             raise TradingError("Inconsistent order response. Check the exchange.")
         _check_identity(db, ticket, report.order_id)
-        awaiting = "Awaiting fills" if report.filled > 0 and fills is None else None
         if row["status"] == "Awaiting fee":
             raise TradingError("Confirm the outstanding fee currency on Biconomy.")
-        changed_final = row["status"] == "Awaiting fills" and (
-            not report.terminal or report.filled != D(row["filled"])
-        )
-        # A second signed lookup can contradict the original terminal snapshot.
-        # Save the higher quantity first. Settlement needs another matching read.
-        if changed_final and not (
-            fills is None
-            and ticket.venue in ("Biconomy", "NonKYC")
-            and (
-                report.filled > D(row["filled"])
-                or (ticket.venue == "NonKYC" and report.status == "Partly Filled")
-                or (ticket.venue == "Biconomy" and report.fee)
-            )
-        ):
-            raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
+        previous_qty = D(row["filled"])
+        was_closed = row["status"] == "Awaiting fills"
+        regressed = report.filled < previous_qty
+        changed_final = was_closed and (not report.terminal or report.filled != previous_qty)
+        fee_basis = report.filled
+        if changed_final or regressed:
+            if fills is not None or ticket.venue not in ("Biconomy", "NonKYC"):
+                raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
+            # Closure is uncertain as soon as the same order reappears open,
+            # even when its quantity lags. Preserve the higher quantity and
+            # its gross. A smaller report can still raise the fee floor.
+            if regressed:
+                report = replace(
+                    report,
+                    filled=previous_qty,
+                    quote=None,
+                    terminal=was_closed and report.terminal,
+                    status="Check status",
+                )
+        awaiting = "Awaiting fills" if report.filled > 0 and fills is None else None
         quote = report.quote
         fee = report.fee
         if fills is not None:
@@ -667,7 +694,7 @@ def reconcile(profile, ticket, report, *, fills=None):
         if "fee" not in columns:
             db.execute("ALTER TABLE orders ADD COLUMN fee TEXT")
             db.execute("ALTER TABLE orders ADD COLUMN fee_filled TEXT")
-        fee, fee_filled, changed_fee = _merge_fee(row, report.filled, fee, settling=fills is not None)
+        fee, fee_filled, changed_fee = _merge_fee(row, fee_basis, fee, settling=fills is not None)
         quote_filled = report.filled if quote is not None else None
         previous, previous_filled = _known_quote(row)
         stale_quote = False
@@ -677,13 +704,19 @@ def reconcile(profile, ticket, report, *, fills=None):
                 quote, quote_filled = previous, previous_filled
             elif report.filled == previous_filled:
                 if quote != previous:
-                    if fills is not None or ticket.venue != "Biconomy" or not report.fee:
+                    if (
+                        fills is not None
+                        or ticket.venue != "Biconomy"
+                        or not (report.fee or changed_final)
+                    ):
                         raise TradingError(f"{ticket.venue} changed order quote totals.")
-                    # Don't lose fee evidence just because the gross also changed.
+                    # Preserve a new fee or a disputed closure even if the gross changed.
                     changed_quote = True
                     quote = previous
             elif quote <= previous:
-                if fills is not None or report.filled <= D(row["filled"]):
+                if fills is not None or (
+                    report.filled <= previous_qty and not (report.fee or changed_final)
+                ):
                     raise TradingError(f"{ticket.venue} quote total did not increase with fills.")
                 # Keep the larger verified quantity and the old gross basis.
                 # Commit this evidence before refusing the inconsistent report.
@@ -705,6 +738,8 @@ def reconcile(profile, ticket, report, *, fills=None):
                 ticket.client_id,
             ),
         )
+    if regressed:
+        raise TradingError("Inconsistent order response. Check the exchange.")
     if changed_final:
         raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
     if changed_fee:

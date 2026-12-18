@@ -322,6 +322,80 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assert_signatures()
         self.assertFalse(self.writes())
 
+    def test_fee_from_valid_page_is_retained_if_later_page_is_unavailable(self):
+        self.prior(replace(CLOSED, fee=D(0)))
+        first = [
+            dict(TRADE, id=1000 + i, amount=".009", total=".00486", fee=".00000486") for i in range(100)
+        ]
+        self.replies(CLOCK, dict(HISTORY, fee="0"), first, TimeoutError())
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(last_report(self.profile, BUY).fee, D(".000486"))
+        self.assertIsNone(pending_fee(self.profile, BUY))
+
+    def test_positive_trade_fee_survives_a_later_zero_fee_retry(self):
+        self.prior(replace(CLOSED, fee=D(0)))
+        unpaid = dict(HISTORY, fee="0")
+        self.replies(CLOCK, unpaid, [TRADE])
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(last_report(self.profile, BUY).fee, D(TRADE["fee"]))
+        self.replies(CLOCK, unpaid, [dict(TRADE, fee="0")])
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(outstanding(self.profile), (BUY,))
+        self.replies(CLOCK, HISTORY, [TRADE])
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(pending_fee(self.profile, BUY), D(TRADE["fee"]))
+
+    def test_smaller_history_can_raise_fee_floor_without_lowering_quantity(self):
+        self.prior(replace(CLOSED, filled=D(3), quote=D("1.62"), fee=D(0)))
+        full = dict(HISTORY, status="FILLED", filledAmount="3", filledTotal="1.62", fee="0")
+        trade_row = dict(TRADE, amount="3", total="1.62", fee="0")
+        for replies in ((CLOCK, HISTORY), (CLOCK, full, [trade_row])):
+            self.replies(*replies)
+            with self.assertRaisesRegex(TradingError, "Unresolved"):
+                trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+            saved = last_report(self.profile, BUY)
+            self.assertEqual((saved.filled, saved.quote), (3, D("1.62")))
+        self.replies(CLOCK, dict(full, fee="0.00162"), [dict(trade_row, fee="0.00162")])
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(pending_fee(self.profile, BUY), D("0.00162"))
+
+    def test_open_history_with_no_fee_restores_cancel_without_reducing_fill(self):
+        self.prior()
+        final = dict(HISTORY, fee="0")
+        reopened = dict(final, status="PARTIALLY_FILLED", filledTotal="0.53")
+        self.replies(CLOCK, 400103, final, CLOCK, reopened)
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertFalse(last_report(self.profile, BUY).terminal)
+        self.replies(
+            CLOCK,
+            dict(PARTIAL, fee="0"),
+            dict(CANCELED, fee="0"),
+            final,
+            CLOCK,
+            final,
+            [dict(TRADE, fee="0")],
+        )
+        trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
+        (cancel,) = self.writes()
+        self.assertIn("cancelOrder", cancel.args[1])
+        self.assertFalse(outstanding(self.profile))
+
+    def test_trades_above_order_total_block_a_later_smaller_snapshot(self):
+        self.prior(replace(CLOSED, fee=D(0)))
+        small = dict(HISTORY, fee="0")
+        single = dict(TRADE, fee="0")
+        for trades in ([single, dict(single, id=25504, amount="2", total="1.08")], [single]):
+            self.replies(CLOCK, small, trades)
+            with self.assertRaisesRegex(TradingError, "Unresolved"):
+                trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+            self.assertEqual(last_report(self.profile, BUY).filled, 3)
+
     def test_positive_fee_on_open_ack_goes_directly_to_cleanup(self):
         self.ready(PARTIAL)
         self.client.preflight()

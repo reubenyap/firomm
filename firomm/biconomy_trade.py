@@ -22,6 +22,7 @@ from .execution import (
     Report,
     Ticket,
     TradingError,
+    check_trade_totals,
     last_report,
     outside_book,
     outstanding,
@@ -551,6 +552,8 @@ class Client:
 
     def _verified(self, ticket, previous, current):
         if current.filled < previous.filled:
+            if current.fee:
+                reconcile(self._profile, ticket, current)
             raise BiconomyError("Biconomy order lost a recorded execution.")
         if previous.filled == current.filled and (
             (previous.quote is not None and previous.quote != current.quote)
@@ -650,7 +653,7 @@ class Client:
                         or row["role"] not in ("MAKER", "TAKER")
                         or row.get("symbol", _PAIR) != _PAIR
                         or row.get("side", ticket.side.upper()) != ticket.side.upper()
-                        or not 0 < qty <= report.filled
+                        or not 0 < qty <= ticket.qty
                         or not price
                         or price * qty != quote
                         or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
@@ -669,15 +672,12 @@ class Client:
                         "UNKNOWN" if fee else "NONE",
                         row["role"] == "MAKER",
                     )
+                # Save stronger evidence before a later page can fail.
+                matched = check_trade_totals(self._profile, ticket, confirmed, fills.values())
                 if len(rows) < 100:
                     break
             # A full tenth page may contain exactly 1,000 trades. A missing
             # subsequent fill must fail the signed quantity and gross checks.
-            result = tuple(fills.values())
-            if (
-                sum(f.qty for f in result) != confirmed.filled
-                or sum(f.quote for f in result) != confirmed.quote
-                or sum(f.fee for f in result) != confirmed.fee
-            ):
+            if not matched:
                 raise BiconomyError("Biconomy fills do not match the order totals and fees.")
-            return result
+            return tuple(fills.values())
