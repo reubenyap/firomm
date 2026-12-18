@@ -8,6 +8,7 @@ from pathlib import Path
 
 VENUES = ("MEXC", "Biconomy", "NonKYC")
 LIVE_VENUES = ("MEXC", "NonKYC")
+TRADING_VENUES = (*LIVE_VENUES, "Biconomy")
 TEMPLATES = (
     "Observe",
     "Protected range",

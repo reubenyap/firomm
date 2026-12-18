@@ -46,7 +46,7 @@ def disallowed_reference(node, filename=None):
 class BoundaryTests(unittest.TestCase):
     def test_transport_denied(self):
         code = """
-from firomm.offline import enforce, mexc_network, mexc_socket, nonkyc_network, nonkyc_socket
+from firomm.offline import biconomy_network, biconomy_socket, enforce, mexc_network, mexc_socket, nonkyc_network, nonkyc_socket
 import socket
 from unittest.mock import patch
 from firomm.offline import client_tls
@@ -59,6 +59,7 @@ for attempt in (socket.socket, lambda: socket.getaddrinfo('localhost', 443)):
     raise AssertionError('socket operation escaped the policy')
 for network, dial, host, other_dial, other_host in (
     (mexc_network, mexc_socket, "api.mexc.com", nonkyc_socket, "api.nonkyc.io"),
+    (biconomy_network, biconomy_socket, "api.biconomy.com", nonkyc_socket, "api.nonkyc.io"),
     (nonkyc_network, nonkyc_socket, "api.nonkyc.io", mexc_socket, "api.mexc.com"),
 ):
   with network():
@@ -148,6 +149,7 @@ for network, dial, host, other_dial, other_host in (
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
         stream_imports = {
+            ("trading.py", "nonkyc_http"): {"read_delay"},
             ("trading.py", "mexc_http"): {"can_poll_orders", "depth_delay"},
             ("mexc_private.py", "mexc_trade"): {"Client"},
             ("mexc_private.py", "mexc_http"): {"defer_reads", "MexcError"},
@@ -161,6 +163,7 @@ for network, dial, host, other_dial, other_host in (
                 "key_dialog.py": {"unicodedata"},
                 "offline.py": {"ipaddress", "socket", "ssl"},
                 "mexc_http.py": {"http.client", "hmac", "urllib.parse"},
+                "biconomy_trade.py": {"hmac", "http.client"},
                 "mexc_trade.py": {"hmac", "urllib.parse"},
                 "reads.py": {"ssl", "http.client", "email.utils"},
                 "nonkyc_http.py": {"http.client", "hmac"},
@@ -211,14 +214,16 @@ for network, dial, host, other_dial, other_host in (
                     if "mexc_private" in modules:
                         self.assertEqual(path.name, "trading.py")
                     if {"order_json", "_request"} & modules:
-                        self.assertIn(path.name, ("mexc_trade.py", "nonkyc_trade.py"))
+                        self.assertIn(
+                            path.name, ("mexc_trade.py", "nonkyc_trade.py", "biconomy_trade.py")
+                        )
                     if isinstance(node, ast.ImportFrom) and (
                         allowed := stream_imports.get((path.name, node.module))
                     ):
                         self.assertEqual(node.level, 1)
                         self.assertLessEqual({item.name for item in node.names}, allowed)
                         continue
-                    for prefix in ("mexc", "nonkyc"):
+                    for prefix in ("mexc", "nonkyc", "biconomy"):
                         trade = f"{prefix}_trade.py"
                         if f"{prefix}_trade" in modules:
                             self.assertEqual(path.name, "trading.py")

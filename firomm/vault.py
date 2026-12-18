@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
-from .model import LIVE_VENUES, VENUES
+from .model import TRADING_VENUES, VENUES
 from .venues import local_path
 
 # Both authenticated formats fix the same algorithms and KDF parameters.
@@ -33,13 +33,13 @@ class VaultError(Exception):
 
 
 def trading_slot(venue: str) -> str:
-    if venue not in LIVE_VENUES:
-        raise VaultError("Choose MEXC or NonKYC for real trading.")
+    if venue not in TRADING_VENUES:
+        raise VaultError("Choose a supported venue for real trading.")
     return f"{venue} trading"
 
 
 # Existing vault names remain reserved for the original, non-trading entries.
-TRADING_SLOTS = tuple(trading_slot(venue) for venue in LIVE_VENUES)
+TRADING_SLOTS = tuple(trading_slot(venue) for venue in TRADING_VENUES)
 SLOTS = VENUES + TRADING_SLOTS
 
 
@@ -59,7 +59,7 @@ class Entry:
 
 
 def _check_trading_keys(entries):
-    for venue in LIVE_VENUES:
+    for venue in TRADING_VENUES:
         trading = entries.get(trading_slot(venue))
         if trading is None:
             continue

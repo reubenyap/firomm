@@ -45,7 +45,7 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(bad=bad, key=key), self.assertRaises(TradingError):
                     replace(RANGE, **{key: D(bad)})
         for invalid in (
-            {"venue": "Biconomy"},
+            {"venue": "Unknown"},
             {"mode": "Observe"},
             {"minutes": 0},
             {"minutes": 1441},
@@ -87,7 +87,7 @@ class PolicyTests(unittest.TestCase):
         schedule = replace(RANGE, mode="Buyback", limit=D(".5300"))
         self.assertIn("Waiting", preview(schedule, BOOK))
         for mode, price, side in (("Buyback", ".53", "buy"), ("Liquidation", ".59", "sell")):
-            for venue in ("MEXC", "NonKYC"):
+            for venue in ("MEXC", "NonKYC", "Biconomy"):
                 plan = replace(schedule, mode=mode, limit=D(price), venue=venue)
                 book = replace(BOOK, bid_qty=D("29.17"), ask_qty=D("29.17"))
                 (t,) = plan.quotes(book, self.filled, 90)

@@ -265,6 +265,31 @@ class ReadTests(unittest.TestCase):
             api._budget()
         self.client.request.assert_not_called()
 
+    def test_read_delay_is_only_for_ordinary_capacity_and_never_spends_a_slot(self):
+        with patch.object(api.time, "monotonic", return_value=10) as clock:
+            for count in (0, -1, True, 18):
+                with self.assertRaises(api.NonKycError):
+                    api.read_delay(count)
+            for _ in range(7):  # A preview followed by a range cycle.
+                api._budget()
+            clock.return_value = 12
+            self.assertEqual(api.read_delay(16), 8)
+            self.assertEqual(api.read_delay(8), 0)
+            for _ in range(10):
+                api._budget()
+            for _ in range(8):
+                api._budget(cancellation=True)
+            self.assertEqual(api.read_delay(2), 10)
+            self.assertEqual(len(api._recent), 25)
+            clock.return_value = 20
+            self.assertEqual(api.read_delay(1), 2)
+            clock.return_value = 22
+            self.assertEqual(api.read_delay(17), 0)
+            api.defer_reads(60)
+            with self.assertRaises(api.NonKycError) as caught:
+                api.read_delay(1)
+            self.assertEqual(caught.exception.retry_after, 60)
+
     def test_regressing_server_clock_does_not_send_a_stale_signature(self):
         api._last_nonce = EPOCH + 6000
         with self.assertRaisesRegex(api.NonKycError, "backwards"):

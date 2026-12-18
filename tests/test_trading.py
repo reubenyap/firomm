@@ -41,6 +41,7 @@ RANGE = Plan(
     lower=D("0.50"),
     upper=D("0.60"),
     width=D(100),
+    limits=LIMITS,
 )
 
 
@@ -119,6 +120,14 @@ class SessionTests(unittest.TestCase):
         client = factory.return_value
         client.query.side_effect = lambda t: report(t, 1)
         client.cancel.side_effect = lambda t: report(t, 2, terminal=True)
+
+        def executions(ticket, response):
+            (first,) = fills(ticket, report(ticket, 1))
+            if response.filled == 1:
+                return (first,)
+            return first, replace(first, trade_id="second")
+
+        client.fills.side_effect = executions
         session = self.session(replace(MANUAL, venue="NonKYC", mode="Limit sell"))
         session.run()
         self.assertEqual(self.now, 60)
@@ -229,10 +238,23 @@ class SessionTests(unittest.TestCase):
 
     def test_liquidation_waits_for_a_valid_slice_and_leaves_subminimum_dust(self):
         plan = Plan(
-            "NonKYC", "Liquidation", D(3), 2, D("0.2"), limit=D("0.55"), clip=D(3), participation=D(10)
+            "NonKYC",
+            "Liquidation",
+            D(3),
+            2,
+            D("0.2"),
+            limit=D("0.55"),
+            clip=D(3),
+            participation=D(10),
+            limits=LIMITS,
         )
         client = self.clients[plan.venue].return_value
         client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        client.preflight.side_effect = lambda: (
+            replace(BOOK, total_firo=D("97.9"), firo=D("97.9"), total_usdt=D("101.15521"))
+            if client.submit.called
+            else BOOK
+        )
         session = self.session(plan)
         session.run()
         client.submit.assert_called_once()
@@ -244,8 +266,13 @@ class SessionTests(unittest.TestCase):
 
     def test_range_requotes_against_independent_fill_caps_then_stops(self):
         client = self.clients[RANGE.venue].return_value
-        client.submit.side_effect = lambda t: report(t, t.qty, terminal=True) if self.now else report(t)
-        client.cancel.side_effect = lambda t: report(t, 3 if t.side == "buy" else 1, terminal=True)
+        client.submit.side_effect = report
+        client.query.side_effect = lambda t: report(t, 1)
+        client.cancel.side_effect = lambda t: report(
+            t, (3 if t.side == "buy" else 1) if self.now == 12 else t.qty, terminal=True
+        )
+        after = replace(BOOK, firo=D(102), total_firo=D(102), usdt=D("98.922"), total_usdt=D("98.922"))
+        client.preflight.side_effect = [BOOK, BOOK, after, after]
         session = self.session(RANGE)
         session.run()
         bid, ask, next_bid, next_ask = tickets = [c.args[0] for c in client.submit.call_args_list]
@@ -260,7 +287,7 @@ class SessionTests(unittest.TestCase):
                 call(),
                 call(allow=bid, bounds=(RANGE.lower, RANGE.upper)),
                 call(),
-                call(allow=None, bounds=(RANGE.lower, RANGE.upper)),
+                call(allow=next_bid, bounds=(RANGE.lower, RANGE.upper)),
             ],
         )
         self.assertEqual(session.filled, {"buy": 6, "sell": 5})
@@ -269,8 +296,10 @@ class SessionTests(unittest.TestCase):
     def test_second_leg_rechecks_changed_depth_and_cleans_up_the_first(self):
         client = self.clients[RANGE.venue].return_value
         client.preflight.side_effect = [BOOK, replace(BOOK, ask_qty=D(1))]
-        with self.assertRaisesRegex(TradingError, "depth"):
-            self.session(RANGE).run()
+        client.cancel.side_effect = lambda t: self.stop.set() or report(t, terminal=True)
+        session = self.session(RANGE)
+        session.run()
+        session.notify.assert_any_call("The book changed before the ask. Canceling the bid.")
         client.submit.assert_called_once()
         client.cancel.assert_called_once_with(client.submit.call_args.args[0])
         self.assertFalse(outstanding(self.profile))
@@ -308,9 +337,8 @@ class SessionTests(unittest.TestCase):
 
     def test_range_stops_if_remaining_cover_disappears_between_cycles(self):
         client = self.clients[RANGE.venue].return_value
-        client.preflight.side_effect = lambda allow=None, bounds=None: (
-            BOOK if not self.now else replace(BOOK, firo=D(4))
-        )
+        client.query.side_effect = lambda t: report(t, 1)
+        client.preflight.side_effect = [BOOK, BOOK, replace(BOOK, firo=D(4), total_usdt=D("100.011"))]
         client.cancel.side_effect = lambda t: report(t, 1, terminal=True)
         session = self.session(RANGE)
         with self.assertRaisesRegex(TradingError, "Insufficient"):
@@ -321,12 +349,16 @@ class SessionTests(unittest.TestCase):
 
     def test_midpoint_leaves_bracket_and_both_orders_are_cancelled(self):
         client = self.clients[RANGE.venue].return_value
-        client.prices.return_value = D("0.61"), D("0.62")
-        with self.assertRaisesRegex(TradingError, "Range"):
+        client.preflight.side_effect = [BOOK, BOOK, replace(BOOK, bid=D(".61"), ask=D(".62"))]
+        with self.assertRaisesRegex(TradingError, "range"):
             self.session(RANGE).run()
         self.assertEqual(client.submit.call_count, 2)
-        client.prices.assert_called_once_with(
-            tuple(c.args[0] for c in client.submit.call_args_list), (RANGE.lower, RANGE.upper)
+        self.assertEqual(
+            client.preflight.call_args,
+            call(
+                resting=tuple(c.args[0] for c in client.submit.call_args_list),
+                bounds=(RANGE.lower, RANGE.upper),
+            ),
         )
         self.assertEqual(client.cancel.call_args_list, client.submit.call_args_list)
         self.assertFalse(outstanding(self.profile))

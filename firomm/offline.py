@@ -11,6 +11,7 @@ from threading import BoundedSemaphore, Thread, local
 
 _access = local()
 _MEXC = ("api.mexc.com", "wbs-api.mexc.com")
+_BICONOMY = ("api.biconomy.com",)
 _NONKYC = ("api.nonkyc.io", "ws.nonkyc.io")
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 _LOCAL_TRANSLATION = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -32,6 +33,10 @@ def _network(hosts):
 
 def mexc_network():
     return _network(_MEXC)
+
+
+def biconomy_network():
+    return _network(_BICONOMY)
 
 
 def nonkyc_network():
@@ -62,6 +67,10 @@ def _resolve(host, result):
 
 def mexc_socket(host: str, timeout: float, *, remaining=None):
     return _socket(_MEXC, host, timeout, remaining)
+
+
+def biconomy_socket(host: str, timeout: float, *, remaining=None):
+    return _socket(_BICONOMY, host, timeout, remaining)
 
 
 def nonkyc_socket(host: str, timeout: float, *, remaining=None):

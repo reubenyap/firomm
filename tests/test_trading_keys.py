@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 from firomm.execution import Report, Ticket, TradingError, new_id, reconcile, reserve
 from firomm.key_dialog import KeyDialog
 from firomm.mexc_dialog import AccountDialog
+from firomm.model import TRADING_VENUES
 from firomm.vault import Entry, Vault, VaultError, trading_slot
 from tests.test_vault import sample
 
@@ -35,11 +36,11 @@ class TradingKeyTests(unittest.TestCase):
                 self.vault.save(trading_slot("MEXC"), key)
             self.assertEqual(self.vault.path.read_bytes(), original)
         with self.assertRaises(VaultError):
-            trading_slot("Biconomy")
+            trading_slot("Unsupported")
         with self.assertRaises(VaultError):
-            self.vault.save("Biconomy trading", read)
+            self.vault.save("Unsupported trading", read)
 
-        trading = {venue: Entry(sample(), sample()) for venue in ("MEXC", "NonKYC")}
+        trading = {venue: Entry(sample(), sample()) for venue in TRADING_VENUES}
         for venue, entry in trading.items():
             self.vault.save(trading_slot(venue), entry)
             with self.assertRaises(VaultError):
@@ -47,6 +48,7 @@ class TradingKeyTests(unittest.TestCase):
         self.vault.unlock(self.phrase)
         self.assertEqual(self.vault.get("MEXC"), read)
         self.assertIsNone(self.vault.get("NonKYC"))
+        self.assertIsNone(self.vault.get("Biconomy"))
         for venue, entry in trading.items():
             self.assertEqual(self.vault.get(trading_slot(venue)), entry)
             for value in (entry.key, entry.secret, trading_slot(venue)):
@@ -85,7 +87,14 @@ class TradingKeyTests(unittest.TestCase):
         dialog.phrase.setText(self.phrase)
         dialog.unlock.click()
         self.assertTrue(dialog.key.text())
+        dialog.venue.setCurrentText("Biconomy trading")
+        self.assertTrue(dialog.scope.isVisible())
+        for hint in ("approved Biconomy V3", "asset.read", "spot.read", "spot.write"):
+            self.assertIn(hint, dialog.scope.text())
+        self.assertIn("required", dialog.secret.accessibleName())
+        self.assertFalse(dialog.key.text() or dialog.secret.text())
         dialog.venue.setCurrentText("NonKYC trading")
+        self.assertFalse(dialog.scope.isVisible())
         self.assertFalse(dialog.key.text() or dialog.secret.text())
         self.assertIn("required", dialog.secret.accessibleName())
         key = sample()

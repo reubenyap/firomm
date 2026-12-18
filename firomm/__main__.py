@@ -16,7 +16,7 @@ def main():
     from firomm.worker import Worker
 
     parser = argparse.ArgumentParser(
-        prog="FiroMM", description=f"{APP_NAME} for FIRO/USDT spot trading on MEXC and NonKYC"
+        prog="FiroMM", description=f"{APP_NAME} for FIRO/USDT spot trading on MEXC, NonKYC and Biconomy"
     )
     parser.add_argument("--profile", help="Local profile directory")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)

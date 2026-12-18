@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
 from .execution import TradingError, outstanding, pending
 from .vault import MIN_PHRASE, SLOTS, TRADING_SLOTS, Entry, Vault, VaultError, trading_slot
 
+BICONOMY_ACCESS = "Use an approved Biconomy V3 account with only asset.read, spot.read and spot.write."
+
 
 def _field(name):
     field = QLineEdit()
@@ -46,9 +48,9 @@ class KeyDialog(QDialog):
         heading.setObjectName("title")
         layout.addWidget(heading)
         info = QLabel(
-            "Choose MEXC or NonKYC for a read-only key. For Real trading, choose MEXC trading "
-            "or NonKYC trading and use a separate spot key with transfers and withdrawals "
-            "disabled. Saving stays local and never enables trading."
+            "Choose MEXC or NonKYC for account reads. For real orders, choose your exchange's "
+            "trading entry and use a separate spot key. Disable transfers and withdrawals. "
+            "Saving stays local and never enables trading."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -82,6 +84,9 @@ class KeyDialog(QDialog):
         self.venue.setCurrentText(venue)
         self.venue.currentIndexChanged.connect(self.load)
         fields.addRow("Exchange", self.venue)
+        self.scope = QLabel(BICONOMY_ACCESS)
+        self.scope.setWordWrap(True)
+        fields.addRow(self.scope)
         self.key = _field("API key")
         self.secret = _field("API secret")
         self.secret_label = QLabel()
@@ -194,6 +199,7 @@ class KeyDialog(QDialog):
             return
         self.mask()
         slot = self.venue.currentText()
+        self.scope.setVisible(slot == trading_slot("Biconomy"))
         title = "API secret (required)" if slot in TRADING_SLOTS else "API secret (optional)"
         self.secret_label.setText(title)
         self.secret.setAccessibleName(title)

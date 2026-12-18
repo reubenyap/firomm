@@ -24,10 +24,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import TradingError, can_verify, history, last_report, pending, verify_closed
-from .key_dialog import KeyDialog, _field
+from .execution import (
+    TradingError,
+    can_verify,
+    confirm_fee,
+    history,
+    last_report,
+    outstanding,
+    pending,
+    pending_fee,
+    verify_closed,
+)
+from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field
 from .live_limits import BalanceMismatch, Limits, confirm_balances, saved
-from .model import LIVE_VENUES
+from .model import TRADING_VENUES
 from .reads import ReadError
 from .trading import CLIENTS, INTERVAL, MODES, OPEN_WARNING, Plan, Session, diagnose, preview, resolve
 from .vault import Vault, VaultError, trading_slot
@@ -78,14 +88,21 @@ class _Control:
 def _run(profile, entry, venue, plan, action, control, verification=None):
     result = "Stopped. Check the exchange for any outstanding orders."
     try:
-        if action == "verify" and venue == "MEXC":
+        if action == "fee" and venue == "Biconomy":
+            if not control.is_set():
+                confirm_fee(profile, entry.key, *verification)
+                result = "Recorded the verified Biconomy fee currency."
+            return
+        if action == "verify":
             sampled_at = time.monotonic()
             server_ms = CLIENTS[venue](None, control).server_ms()
             if not control.is_set():
                 verify_closed(
                     profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at
                 )
-                result = "Recorded external verification. MEXC orders are blocked until midnight UTC."
+                result = (
+                    f"Recorded external verification. {venue} orders are blocked until midnight UTC."
+                )
             return
         if action in ("query", "cancel"):
             resolve(profile, entry, venue, cancel=action == "cancel")
@@ -103,8 +120,6 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
             detail = preview(plan, market, profile)
             stage = "preview"
         except BalanceMismatch as exc:
-            if venue != "MEXC":
-                raise
             detail = str(exc)
             stage = "balances"
         ready = time.monotonic()
@@ -117,7 +132,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
                 if time.monotonic() - ready >= 60 or control.is_set():
                     return
                 control.notify(
-                    "Checking MEXC balances again. No orders will be placed."
+                    f"Checking {venue} balances again. No orders will be placed."
                     if stage == "balances"
                     else "Armed. Waiting for the request budget, then rechecking balances and prices."
                 )
@@ -126,8 +141,8 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
                 if stage == "balances":
                     fresh = CLIENTS[venue](entry, control).preflight()
                     if not control.is_set():
-                        confirm_balances(profile, market, fresh)
-                        result = "MEXC balances confirmed. Unlock and preview again to trade."
+                        confirm_balances(profile, market, fresh, venue=venue)
+                        result = f"{venue} balances confirmed. Unlock and preview again to trade."
                     return
                 result = Session(
                     profile, entry, plan, control, control.notify, preview_ms=market.server_ms
@@ -189,7 +204,7 @@ class TradeDialog(QDialog):
         header.addStretch()
         self.exchange = QComboBox()
         self.exchange.setAccessibleName("Trading exchange")
-        self.exchange.addItems(LIVE_VENUES)
+        self.exchange.addItems(TRADING_VENUES)
         self.exchange.setCurrentText(venue)
         header.addWidget(self.exchange)
         self.keys = QPushButton("API keys")
@@ -237,7 +252,7 @@ class TradeDialog(QDialog):
         limits = QGridLayout(self.limit_box)
         limits.setContentsMargins(0, 0, 0, 0)
         caption = QLabel(
-            "The first eligible order sets these limits. You can only tighten them until midnight UTC."
+            "The first eligible order sets limits for this exchange. You can only tighten them until midnight UTC."
         )
         caption.setWordWrap(True)
         caption.setObjectName("muted")
@@ -300,7 +315,7 @@ class TradeDialog(QDialog):
         self.start.setObjectName("danger")
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))
-        self.external = button("Verify manually", self.manual_close)
+        self.external = button("Verify manually", self.manual_verify)
         self._idle_actions = (
             self.preview,
             self.test_mexc,
@@ -327,11 +342,12 @@ class TradeDialog(QDialog):
             return
         self.venue = venue
         self.setWindowTitle(f"FiroMM   /   Real trading   /   {venue}   /   FIRO/USDT")
-        permission = (
-            "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE."
-            if venue == "MEXC"
-            else "NonKYC key permissions cannot be checked automatically. Verify them on NonKYC."
-        )
+        permission = {
+            "MEXC": "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE.",
+            "NonKYC": "NonKYC key permissions cannot be checked automatically. Verify them on NonKYC.",
+            "Biconomy": BICONOMY_ACCESS
+            + " Check fees on Biconomy. If a submission times out, verify the order there.",
+        }[venue]
         self.details.setText(
             f"Unlock {trading_slot(venue)}. {permission} Disable transfers and withdrawals. "
             "Confirm authorization for this account, location and strategy. "
@@ -339,13 +355,12 @@ class TradeDialog(QDialog):
         )
         for field in self.fields.values():
             field.clear()
-        self.limit_box.setVisible(venue == "MEXC")
         self.private_updates.setVisible(venue == "MEXC")
         self._select()
         self.reset()
-        if venue == "MEXC" and not self.preview.isHidden():
+        if not self.preview.isHidden():
             try:
-                limits = saved(self.profile)
+                limits = saved(self.profile, venue=venue)
                 if limits:
                     for name in _LIMITS:
                         self.fields[name].setText(format(getattr(limits, name), "f"))
@@ -382,7 +397,7 @@ class TradeDialog(QDialog):
                 name in ("total", "minutes", "fee_pct")
                 or (name == "limit" and not paired)
                 or (name in ("lower", "upper", "width") and paired)
-                or (name in _QUOTE_OPTIONS and paired and self.venue == "MEXC")
+                or (name in _QUOTE_OPTIONS and paired)
                 or (name in ("clip", "participation") and not mode.startswith("Limit"))
             )
             form.setRowVisible(self.fields[name], visible)
@@ -403,7 +418,7 @@ class TradeDialog(QDialog):
             hint += (
                 " MEXC uses maker-only orders."
                 if self.venue == "MEXC"
-                else " NonKYC limits can take liquidity if the market moves."
+                else f" {self.venue} limits can take liquidity if the market moves."
             )
         self.hint.setText(hint)
 
@@ -427,15 +442,30 @@ class TradeDialog(QDialog):
         self.stop.hide()
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
+        self.fee_detail = ""
         try:
             self.order = pending(self.profile)
-            report = (
-                last_report(self.profile, self.order)
-                if self.order and self.order.venue == "MEXC"
-                else None
-            )
+            if self.order and self.order.venue != self.venue:
+                raise TradingError(f"Reopen Real trading to resolve the {self.order.venue} order.")
+            report = last_report(self.profile, self.order) if self.order else None
             awaiting = bool(report and report.terminal)
+            if awaiting and self.venue == "Biconomy":
+                fee = pending_fee(self.profile, self.order)
+                if fee is not None:
+                    self.fee_detail = (
+                        f"Biconomy order {report.order_id}, local ticket {self.order.client_id}, "
+                        f"fee {fee:f}"
+                    )
             manual = bool(self.order and not awaiting and can_verify(self.profile, self.order))
+            lost_ack = self.venue == "Biconomy" and self.order and report is None
+            lookup = bool(self.order and not self.fee_detail)
+            if lost_ack:
+                # Biconomy cannot find a local ticket, but its other side may still be cancellable.
+                lookup = any(
+                    (other := last_report(self.profile, ticket)) and not other.terminal
+                    for ticket in outstanding(self.profile)
+                    if ticket != self.order
+                )
             log = history(self.profile)
         except TradingError as exc:
             self.status.setText(str(exc))
@@ -453,27 +483,46 @@ class TradeDialog(QDialog):
         self.preview.setVisible(ready)
         for b in (self.test_mexc, self.test_order):
             b.setVisible(ready and self.venue == "MEXC")
-        self.external.setVisible(manual)
-        self.query.setVisible(bool(self.order))
-        self.cancel.setVisible(bool(self.order) and not awaiting)
+        self.external.setText("Confirm fee currency" if self.fee_detail else "Verify manually")
+        self.external.setVisible(manual or bool(self.fee_detail))
+        self.query.setVisible(lookup)
+        self.cancel.setVisible(lookup and not awaiting)
         self.permission.setEnabled(True)
         self.phrase.setEnabled(True)
         if self.order:
-            if awaiting:
-                message = "Use Check status to reconcile the closed MEXC order's fills.\n" + message
-            else:
+            if self.fee_detail:
                 message = (
-                    f"Unresolved {self.order.side} on {self.order.venue} may still be live. "
-                    "Use Cancel pending or check the exchange directly.\n"
+                    f"{self.fee_detail}. The API omits the fee currency. Check every fill on Biconomy. "
+                    "Leave this unresolved if currencies differ or you are unsure.\n" + message
+                )
+                self.confirm.setAccessibleName("Confirm Biconomy fee currency")
+                self.confirm.setPlaceholderText("After verification, type FEE FIRO or FEE USDT")
+                self.confirm.show()
+            elif awaiting:
+                message = (
+                    f"Use Check status to reconcile the closed {self.venue} order's fills.\n" + message
+                )
+            else:
+                action = "Use Cancel pending or check the exchange directly."
+                if lost_ack:
+                    action = (
+                        f"Biconomy cannot look up local ticket {self.order.client_id}. "
+                        "Check open orders and trade history directly on Biconomy."
+                    )
+                    if lookup:
+                        action += " Use Cancel pending for the other side."
+                message = (
+                    f"Unresolved {self.order.side} on {self.venue} may still be live. {action}\n"
                     + message.removeprefix(OPEN_WARNING).strip()
                 )
                 if manual:
+                    self.confirm.setAccessibleName("Confirm external closure")
                     self.confirm.setPlaceholderText(
                         f"Manual closure only: CLOSED {self.order.client_id}"
                     )
                     self.confirm.show()
                 else:
-                    message += "\nUse Check status to reconcile MEXC fills after cancellation."
+                    message += f"\nUse Check status to reconcile {self.venue} fills after cancellation."
         self.status.setText(message.strip())
         if recovery and not self.order:
             self.phrase.hide()
@@ -499,8 +548,8 @@ class TradeDialog(QDialog):
         }
         if self.venue == "MEXC":
             values["private_updates"] = not test_order and self.private_updates.isChecked()
-            if not test_order or "target_firo" in values:
-                values["limits"] = Limits(**{name: read(name) for name in _LIMITS})
+        if not test_order or self.venue != "MEXC" or "target_firo" in values:
+            values["limits"] = Limits(**{name: read(name) for name in _LIMITS})
         return Plan(self.venue, self.mode.currentText(), **values)
 
     def unlock(self):
@@ -521,44 +570,44 @@ class TradeDialog(QDialog):
             self.phrase.clear()
             vault.lock()
 
-    def manual_close(self):
+    def manual_verify(self):
         if self.invalidated or self.control or not self.order or self.external.isHidden():
             return
-        try:
-            if self.confirm.text() != "CLOSED " + self.order.client_id:
-                raise TradingError(
+        value = self.confirm.text()
+        if self.fee_detail:
+            if value not in ("FEE FIRO", "FEE USDT"):
+                self.status.setText(
+                    f"{self.fee_detail}. Verify the currency on Biconomy, then type FEE FIRO or FEE USDT."
+                )
+                return
+            action = "fee"
+            value = value.removeprefix("FEE ")
+            warning = (
+                f"{self.fee_detail} {value}. I verified this total on Biconomy and confirmed that "
+                f"all fees for this order were paid in {value}."
+            )
+        else:
+            if value != "CLOSED " + self.order.client_id:
+                self.status.setText(
                     "First verify final status and fills at the exchange. Then type CLOSED "
-                    "and the client ID shown below, separated by a space."
+                    "and the local ticket ID shown below, separated by a space."
                 )
-            if (
-                QMessageBox.warning(
-                    self,
-                    "External verification",
-                    "This only clears the local hold. It sends no cancellation. I verified directly on "
-                    "the exchange that this order cannot fill again and accounted for any fills."
-                    + (
-                        " FiroMM will read MEXC's public clock and block further MEXC orders until midnight UTC."
-                        if self.venue == "MEXC"
-                        else ""
-                    ),
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                != QMessageBox.Yes
-            ):
                 return
-            if self.invalidated:
-                return
-            if self.venue == "MEXC":
-                self.begin("verify", verification=(self.order, self.confirm.text()))
-                return
-            verify_closed(self.profile, self.unlock().key, self.order, self.confirm.text())
-            self.reset("Recorded external verification. Check actual fills on the exchange.")
-        except (TradingError, VaultError) as exc:
-            self.status.setText(str(exc))
+            action = "verify"
+            warning = (
+                "This sends no cancellation. I verified directly on the exchange that this order "
+                "cannot fill again and accounted for any fills. "
+                f"FiroMM will read {self.venue}'s public clock and block further {self.venue} orders "
+                "until midnight UTC."
+            )
+        answer = QMessageBox.warning(
+            self, "External verification", warning, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if answer == QMessageBox.Yes:
+            self.begin(action, verification=(self.order, value))
 
     def begin(self, action, *, verification=None):
-        recovery = action in ("query", "cancel", "verify")
+        recovery = action in ("query", "cancel", "verify", "fee")
         if self.invalidated or self.control or bool(self.order) != recovery:
             return
         testing = action in ("test", "test_order")
@@ -622,7 +671,7 @@ class TradeDialog(QDialog):
                 elif stage in ("preview", "balances") and not self.control.is_set():
                     self.status.setText(message)
                     if stage == "balances":
-                        self.control.confirm_phrase = "BALANCES MEXC"
+                        self.control.confirm_phrase = f"BALANCES {self.venue}"
                         self.confirm.setAccessibleName("Confirm balances")
                         self.start.setText("Confirm balances")
                         self.stop.setText("Stop balance check")

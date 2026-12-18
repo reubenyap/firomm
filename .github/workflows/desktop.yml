@@ -203,5 +203,5 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Firo Market Maker $GITHUB_REF_NAME" \
-            --notes "Real trading opens by default. Funded orders on MEXC or NonKYC require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
+            --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
             FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt SHA256SUMS

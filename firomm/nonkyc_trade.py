@@ -4,18 +4,24 @@ import json
 import re
 from contextlib import contextmanager
 from contextvars import Context
+from dataclasses import replace
 from decimal import Decimal as D
 
 from . import nonkyc_http as api
 from . import venues
 from .execution import (
+    DAY_MS,
+    BookRejected,
+    Fill,
     Market,
     Report,
     Ticket,
     TradingError,
     last_report,
     outside_book,
+    pending,
     reconcile,
+    record_identity,
     validate_ticket,
 )
 from .model import MAX_FEED_AGE
@@ -24,28 +30,22 @@ from .nonkyc_http import NonKycError
 from .offline import nonkyc_network
 from .reads import _amount, _when, order_json, read_json
 from .refresh import clock_sample
+from .risk import accounting_precision
 
 
-def _report(ticket, row, market_id=None):
-    # Create returns a bare market ID, lookup returns the populated market.
-    market = row["market"]
-    if market_id is not None:
-        if market != market_id:
-            raise ValueError
-    elif market["symbol"] != api._PAIR:
-        raise ValueError
-    filled, left = _amount(row["executedQuantity"]), _amount(row["remainQuantity"])
+class PartialFill(NonKycError):
+    """An expected resting order filled during the account check."""
+
+
+class OperationCanceled(NonKycError):
+    """An explicit stop, including expiry of a resting quote."""
+
+
+def _report(ticket, row, filled):
+    left = _amount(row["remainQuantity"])
     active, status = row["isActive"], row["status"]
     if (
-        not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", row["id"])
-        or row["id"] == "0"
-        or row["userProvidedId"] != ticket.client_id
-        or row["type"] != "limit"
-        or row["side"] != ticket.side
-        or _amount(row["price"]) != ticket.price
-        or _amount(row["quantity"]) != ticket.qty
-        or filled > ticket.qty
-        or status not in ("New", "Active", "Partly Filled", "Filled", "Cancelled")
+        status not in ("New", "Active", "Partly Filled", "Filled", "Cancelled")
         or active is not (status in ("New", "Active", "Partly Filled"))
         or (status == "Filled") != (filled == ticket.qty)
         or (status == "Partly Filled") != (active and filled > 0)
@@ -59,7 +59,9 @@ class Client:
     """One trading worker. Each fresh preflight can authorize one submission."""
 
     def __init__(self, entry, cancelled, profile=None):
-        if not re.fullmatch(r"[A-Za-z0-9_+./=-]{1,256}", entry.key) or not entry.secret:
+        if entry is not None and (
+            not re.fullmatch(r"[A-Za-z0-9_+./=-]{1,256}", entry.key) or not entry.secret
+        ):
             raise NonKycError("Use a dedicated NonKYC trading key and its paired secret.")
         self._entry, self._cancelled = entry, cancelled
         self._profile = profile
@@ -68,15 +70,32 @@ class Client:
 
     def _remaining(self):
         left = self._deadline - _ms()
-        if self._cancelled.is_set() or not 0 < left <= 25_000:
-            raise NonKycError("NonKYC request stopped or timed out.")
+        if self._cancelled.is_set():
+            raise OperationCanceled("NonKYC request stopped.")
+        if not 0 < left <= 25_000:
+            raise NonKycError("NonKYC request timed out.")
+        return left / 1000
+
+    def _day_left(self):
+        # Include the full round trip of the clock request and millisecond rounding.
+        left = DAY_MS - self._clock["serverTime"] % DAY_MS - (_ms() - self._start) - 1
+        if left <= 0:
+            raise NonKycError("NonKYC UTC day may have changed. Preview again.")
         return left / 1000
 
     def send_time(self):
         left = self._depth_deadline - _ms()
         if not 0 < left <= MAX_FEED_AGE:
             raise NonKycError("NonKYC order book expired.")
-        return min(self._remaining(), left / 1000)
+        api.check_cooldown()
+        return min(self._remaining(), self._day_left(), left / 1000)
+
+    def server_ms(self):
+        """Check the exchange day for manual recovery without sending credentials."""
+        with self._session():
+            clock_sample(self._clock, self._start, _ms())
+            self._day_left()
+            return self._clock["serverTime"]
 
     @contextmanager
     def _session(self, *, new=True, cancellation=False):
@@ -100,11 +119,15 @@ class Client:
 
     def _signed(self, action, ticket=None, order_id=None, *, cancellation=False):
         self._remaining()
+        if self._entry is None:
+            raise NonKycError("Use a dedicated NonKYC trading key.")
         data = None
         if action == "triggers":
             path = "/api/v2/account/orders?market=FIRO%2FUSDT&status=active&type=trigger&limit=1"
         elif action == "lookup":
             path = "/api/v2/getorder/" + ticket.client_id
+        elif action == "fills":
+            path = "/api/v2/getorderwithtrades/" + ticket.client_id
         elif action == "create":
             path = "/api/v2/createorder"
             data = {
@@ -166,57 +189,104 @@ class Client:
             raise ValueError
         return clock, info, rules
 
-    def prices(self, active=(), bounds=None):
+    def prices(self, active=(), bounds=None, *, rules=None):
         """Public REST only, including a fresh clock sample and symbol rules."""
         with self._session():
-            book = outside_book(self._book(*self._market_rules()), active, bounds)
+            clock, info, current = self._market_rules()
+            if rules is not None and rules != current:
+                raise NonKycError("NonKYC market rules changed. Preview again.")
+            book = outside_book(self._book(clock, info, current), active, bounds)
             return book.bids[0][0], book.asks[0][0]
 
-    def _resting_bid(self, rows, allow):
-        if allow is None and rows == []:
-            return ()
-        if allow is None or not isinstance(rows, list):
-            raise NonKycError("Clear existing NonKYC FIRO/USDT orders first.")
-        prior = last_report(self._profile, allow) if self._profile is not None else None
-        if self._profile is not None and not prior:
-            raise TradingError("Cannot verify the resting NonKYC bid.")
-        matched = False
-        for row in rows:
-            if not isinstance(row, dict) or row.get("userProvidedId") != allow.client_id:
-                continue
-            filled = _amount(row["executedQuantity"])
-            if not (
-                row["symbol"] == api._PAIR
-                and row["side"] == "BUY"
-                and row["isActive"] is True
-                and row["status"] in ("New", "Active", "Partly Filled")
-                and (row["status"] == "Partly Filled") == bool(filled)
-                and row.get("triggerPrice") is None
-                and _amount(row["price"]) == allow.price
-                and _amount(row["quantity"]) == allow.qty
-                and filled < allow.qty
-            ):
-                continue
-            if prior:
-                # Preserve a verified partial even if another order blocks the ask.
-                if row.get("id", prior.order_id) != prior.order_id:
-                    raise TradingError("NonKYC open order conflicts with the recorded bid.")
-                reconcile(self._profile, allow, Report(prior.order_id, filled, False, row["status"]))
-            matched = True
-        if len(rows) != 1 or not matched:
-            raise NonKycError("Expected only the current NonKYC bid.")
-        # Public depth can predate the fill. Strip the entire submitted bid
-        # so our own size can never establish the external midpoint.
-        return (allow,)
+    def _identifier(self, value):
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value)
+            or value == "0"
+            or any(part in value for part in (self._entry.key, self._entry.secret))
+        ):
+            raise NonKycError("Unexpected NonKYC order or trade ID.")
+        return value
 
-    def preflight(self, allow=None, bounds=None):
+    def _check_open(self, rows, active):
+        if not isinstance(rows, list) or len(rows) > api._MAX_ORDERS:
+            raise NonKycError("Missing NonKYC open orders.")
+        expected = {t.client_id: t for t in active}
+        matched = {}
+        partial = False
+        conflict = None
+        for row in rows:
+            try:
+                ticket = expected.get(row.get("userProvidedId"))
+                if ticket is None:
+                    continue
+                filled = _amount(row["executedQuantity"])
+                if not (
+                    row["symbol"] == api._PAIR
+                    and row["side"] == ticket.side.upper()
+                    and row.get("triggerPrice") is None
+                    and row.get("triggerType") is None
+                    and _amount(row["price"]) == ticket.price
+                    and _amount(row["quantity"]) == ticket.qty
+                    and filled <= ticket.qty
+                ):
+                    continue
+                order_id = self._identifier(row["id"])
+                if self._profile is not None:
+                    prior = last_report(self._profile, ticket)
+                    if not prior or prior.order_id != order_id:
+                        raise TradingError("NonKYC open order conflicts with the recorded order.")
+                    # Keep a partial even if another row or a trigger blocks the next quote.
+                    if filled:
+                        reconcile(
+                            self._profile, ticket, Report(order_id, filled, False, "Check status")
+                        )
+                    elif prior.filled:
+                        raise TradingError("NonKYC open order lost a recorded fill.")
+                if not (
+                    row["isActive"] is True
+                    and row["status"] in ("New", "Active", "Partly Filled")
+                    and (row["status"] == "Partly Filled") == bool(filled)
+                    and filled < ticket.qty
+                ):
+                    continue
+                matched[ticket.client_id] = order_id
+                partial |= bool(filled)
+            except TradingError as exc:
+                conflict = exc
+            except (AttributeError, KeyError, TypeError, ArithmeticError, ValueError):
+                continue
+        if conflict:
+            raise conflict
+        if (
+            len(rows) != len(active)
+            or matched.keys() != expected.keys()
+            or len(set(matched.values())) != len(active)
+        ):
+            raise NonKycError("Resolve all other NonKYC FIRO/USDT orders first.")
+        if partial:
+            raise PartialFill("NonKYC range order partly filled. Check fills.")
+
+    @accounting_precision
+    def preflight(self, allow=None, bounds=None, *, resting=()):
         self._market = None
         if allow is not None:
             self._check(allow)
             if allow.side != "buy":
                 raise NonKycError("Only the current range bid can remain open.")
+        if resting:
+            for ticket in resting:
+                self._check(ticket)
+            if (
+                allow is not None
+                or len(resting) != 2
+                or {t.side for t in resting} != {"buy", "sell"}
+                or resting[0].client_id == resting[1].client_id
+            ):
+                raise NonKycError("Expected both resting NonKYC range orders.")
+        active = (allow,) if allow is not None else resting
         with self._session():
             clock, info, rules = self._market_rules()
+            self._day_left()
 
             def signed(name):
                 return api._get(
@@ -228,31 +298,54 @@ class Client:
 
             # NonKYC does not advertise an API-key scope lookup. Reject even
             # conditional orders because the venue can allow self-trades.
-            resting = self._resting_bid(signed("orders"), allow)
+            self._check_open(signed("orders"), active)
             if self._signed("triggers") != []:
                 raise NonKycError("Clear existing NonKYC FIRO/USDT orders and triggers first.")
             account = api._parse(signed("balances"), signed("fees"), [], [], self._clock["serverTime"])
             firo, usdt = (balance[1] or D(0) for balance in account.balances)
-            book = outside_book(self._book(clock, info, rules), resting, bounds)
+            # Held funds remain ours. Pending deposits are unconfirmed and cannot fund a quote.
+            totals = tuple(
+                free + held if free is not None else None for _, free, held, _ in account.balances
+            )
+            try:
+                book = outside_book(self._book(clock, info, rules), active, bounds)
+            except BookRejected as exc:
+                exc.totals = totals
+                raise
             bid, bid_qty = book.bids[0]
             ask, ask_qty = book.asks[0]
-            self._allow = allow
-            self._market_id = info["id"]
-            self._market = Market(
-                rules, bid, ask, bid_qty, ask_qty, firo, usdt, max(account.maker, account.taker)
+            market = Market(
+                rules,
+                bid,
+                ask,
+                bid_qty,
+                ask_qty,
+                firo,
+                usdt,
+                max(account.maker, account.taker),
+                total_firo=totals[0],
+                total_usdt=totals[1],
+                server_ms=_ms() + self._offset,
             )
-            return self._market
+            self._day_left()
+            if not resting:
+                self._allow = allow
+                self._market_id = info["id"]
+                self._market = market
+            return market
 
     @staticmethod
     def _check(ticket):
         if type(ticket) is not Ticket or ticket.venue != "NonKYC" or ticket.maker:
             raise NonKycError("Expected a NonKYC limit order.")
 
-    def submit(self, ticket):
-        market, self._market = self._market, None
+    def validate(self, ticket):
+        market = self._market
         self._check(ticket)
         if market is None:
             raise NonKycError("A fresh NonKYC preflight is required before submission.")
+        if None in (market.total_firo, market.total_usdt):
+            raise NonKycError("Missing NonKYC FIRO or USDT balance.")
         if self._allow and (
             ticket.side != "sell"
             or ticket.price <= self._allow.price
@@ -260,13 +353,48 @@ class Client:
         ):
             raise NonKycError("Expected a new sell order above the current range bid.")
         validate_ticket(ticket, market)
+        self.send_time()
+
+    def submit(self, ticket):
+        try:
+            self.validate(ticket)
+        finally:
+            self._market = None
         with self._session(new=False):
             return self._verified(ticket, self._signed("create", ticket), self._market_id)
 
     def _verified(self, ticket, row, market_id=None):
-        report = _report(ticket, row, market_id)
-        if any(value in report.order_id for value in (self._entry.key, self._entry.secret)):
-            raise NonKycError("Unexpected NonKYC order ID.")
+        # Create returns a bare market ID, lookup returns the populated market.
+        market = row["market"]
+        if (
+            (market != market_id if market_id is not None else market["symbol"] != api._PAIR)
+            or row["userProvidedId"] != ticket.client_id
+            or row["type"] != "limit"
+            or row["side"] != ticket.side
+            or _amount(row["price"]) != ticket.price
+            or _amount(row["quantity"]) != ticket.qty
+        ):
+            raise NonKycError("NonKYC order does not match the ticket.")
+        order_id = self._identifier(row["id"])
+        filled = None
+        try:
+            filled = _amount(row["executedQuantity"])
+            if filled > ticket.qty:
+                raise ValueError
+            report = _report(ticket, row, filled)
+        except (KeyError, TypeError, ArithmeticError, ValueError):
+            # A bad status cannot establish closure or erase a verified fill.
+            if self._profile is not None:
+                if filled and filled <= ticket.qty:
+                    reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
+                elif market_id is not None:
+                    record_identity(self._profile, ticket, order_id)
+            raise
+        if market_id is not None and self._profile is not None:
+            reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
+        if market_id is not None and report.terminal and not filled:
+            # A create response cannot prove an unfilled order was canceled.
+            raise NonKycError("Unexpected NonKYC order closure. Check the exchange.")
         return report
 
     def _lookup(self, ticket, *, cancellation=False):
@@ -276,6 +404,74 @@ class Client:
         self._check(ticket)
         with self._session():
             return self._lookup(ticket)
+
+    @accounting_precision
+    def fills(self, ticket, report):
+        """Verify one order's full execution list, including net USDT paid or received."""
+        self._check(ticket)
+        if not isinstance(report, Report) or not 0 < report.filled <= ticket.qty:
+            raise NonKycError("Verify the NonKYC order before reading fills.")
+        if report.terminal and self._profile is not None and (delay := api.read_delay(2)):
+            # Two cancellations can consume the remaining ordinary budget.
+            # Never make an unresolved live order wait for settlement capacity.
+            first = pending(self._profile)
+            prior = first and last_report(self._profile, first)
+            if prior and prior.terminal and self._cancelled.wait(delay):
+                raise OperationCanceled("NonKYC settlement interrupted.")
+        with self._session():
+            row = self._signed("fills", ticket)
+            observed = self._verified(ticket, row)
+            if observed.order_id != report.order_id:
+                raise NonKycError("NonKYC trade history belongs to another order.")
+            if observed.filled != report.filled or observed.terminal != report.terminal:
+                if (
+                    self._profile is not None
+                    and observed.filled > report.filled
+                    and not report.terminal
+                ):
+                    reconcile(
+                        self._profile, ticket, replace(observed, terminal=False, status="Check status")
+                    )
+                raise NonKycError("NonKYC order changed while reading trades. Check status.")
+            trades = row["trades"]
+            if not isinstance(trades, list) or not 0 < len(trades) <= 1000:
+                raise NonKycError("Missing or excessive NonKYC fills. Check the exchange.")
+            fills = {}
+            for trade in trades:
+                trade_id = self._identifier(trade["id"])
+                taker = trade["triggeredBy"]
+                price = api._positive(trade["price"])
+                qty = api._positive(trade["quantity"])
+                fee = _amount(trade["fee"])
+                gross = price * qty
+                buy = ticket.side == "buy"
+                # NonKYC reports alternate fee currencies by opaque asset ID.
+                # A self-trade or alternate payment cannot prove both asset deltas.
+                if (
+                    trade_id in fills
+                    or trade["side"] != ticket.side
+                    or trade.get("orderid", report.order_id) != report.order_id
+                    or taker not in ("buy", "sell")
+                    or (price > ticket.price if buy else price < ticket.price)
+                    or qty > report.filled
+                    or trade["alternateFeeAsset"] is not None
+                    or trade["alternateFee"] is not None
+                    or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
+                ):
+                    raise NonKycError("Inconsistent NonKYC execution or unsupported fee currency.")
+                fills[trade_id] = Fill(
+                    trade_id,
+                    _when(trade["createdAt"]),
+                    price,
+                    qty,
+                    gross,
+                    fee,
+                    "USDT",
+                    taker != ticket.side,
+                )
+            if sum(fill.qty for fill in fills.values()) != report.filled:
+                raise NonKycError("NonKYC trades do not match filled quantity. Retry Check status.")
+            return tuple(fills.values())
 
     def cancel(self, ticket):
         self._check(ticket)
@@ -293,7 +489,8 @@ class Client:
                 except TradingError:
                     # Matching identity permits cleanup even on a regressing fill.
                     # Keep the hold until the exchange supplies a consistent report.
-                    self._signed("cancel", order_id=before.order_id, cancellation=True)
+                    if prior and not prior.terminal and before.filled < prior.filled:
+                        self._signed("cancel", order_id=before.order_id, cancellation=True)
                     raise
             try:
                 self._signed("cancel", order_id=before.order_id, cancellation=True)

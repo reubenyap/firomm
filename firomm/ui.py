@@ -823,7 +823,9 @@ class Window(QMainWindow):
         self.feed_source = QComboBox()
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
+        self.last_trading_venue = None
         self.feed_source.currentIndexChanged.connect(self.enable_trading)
+        self.feed_source.currentIndexChanged.connect(self.clear_trading_venue)
         self.feed_source.setToolTip(
             "Choose a venue for paper trading or Compare to monitor MEXC and NonKYC together."
         )
@@ -942,9 +944,12 @@ class Window(QMainWindow):
         if self.view.status == "Error":
             message += " Check the exchange directly for any open real orders."
         elif not self.journal_ok:
-            message += " Cannot check open orders. Verify both exchanges directly."
+            message += " Cannot check open orders. Verify your exchanges directly."
         self.notice.setText(message.strip())
         self.notice.setVisible(bool(message))
+
+    def clear_trading_venue(self):
+        self.last_trading_venue = None
 
     def enable_trading(self):
         self.real.setEnabled(
@@ -970,7 +975,11 @@ class Window(QMainWindow):
             self.check_real_orders()
             if not self.journal_ok or not self.unresolved:
                 return
-        venue = self.unresolved.venue if self.unresolved else self.feed_source.currentText()
+        venue = (
+            self.unresolved.venue
+            if self.unresolved
+            else self.last_trading_venue or self.feed_source.currentText()
+        )
         dialog = self.real_dialog = TradeDialog(
             self.real_page, self.worker.profile, venue, self.worker.failed
         )
@@ -987,7 +996,9 @@ class Window(QMainWindow):
             dialog, self.real_dialog = self.real_dialog, None
             self.real_layout.removeWidget(dialog)
             if not self.unresolved and not self.view.live_status:
-                self.feed_source.setCurrentText(dialog.venue)
+                if dialog.venue in LIVE_VENUES:
+                    self.feed_source.setCurrentText(dialog.venue)
+                self.last_trading_venue = dialog.venue
             dialog.deleteLater()
             if self.view.status != "Error":
                 self.check_real_orders()

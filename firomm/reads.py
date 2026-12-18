@@ -130,11 +130,28 @@ def order_json(
     if (error.venue, method, route) not in {
         ("MEXC", "POST", "/api/v3/order"),
         ("MEXC", "DELETE", "/api/v3/order"),
+        ("Biconomy", "POST", "/api/v3/trade/order"),
+        ("Biconomy", "POST", "/api/v3/trade/cancelOrder"),
         ("NonKYC", "POST", "/api/v2/createorder"),
         ("NonKYC", "POST", "/api/v2/cancelorder"),
     }:
         raise error("Unsupported order operation.")
-    creating = method == "POST" and route != "/api/v2/cancelorder"
+    if route == "/api/v3/trade/cancelOrder":
+        # Biconomy interprets a missing orderId as cancel-all on the symbol.
+        try:
+            data = json.loads(body, object_pairs_hook=_unique)
+            if (
+                path != route
+                or not isinstance(data, dict)
+                or set(data) != {"symbol", "orderId"}
+                or data["symbol"] != "FIRO_USDT"
+                or type(data["orderId"]) is not int
+                or not 0 < data["orderId"] < 2**63
+            ):
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            raise error("A single Biconomy order ID is required.") from None
+    creating = method == "POST" and route not in ("/api/v2/cancelorder", "/api/v3/trade/cancelOrder")
     if creating != (submission is not None):
         raise error("Invalid order submission guard.")
     return _request(

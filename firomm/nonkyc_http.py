@@ -17,6 +17,7 @@ _PAIR = "FIRO/USDT"
 _MAX_ORDERS = 3000
 _MAX_FILLS = 50
 _CAPACITY = 25
+_WINDOW = 10
 # Each side may need a clock sample, lookup, cancellation and final lookup.
 _CANCEL_RESERVE = 2 * 4
 _PUBLIC = {
@@ -46,14 +47,41 @@ def defer_reads(seconds):
         _retry_at = max(_retry_at, time.monotonic() + seconds)
 
 
+def _check_cooldown(now):
+    if now < _retry_at:
+        raise NonKycError(
+            "NonKYC requests paused. Wait before retrying.",
+            status=429,
+            retry_after=ceil(_retry_at - now),
+        )
+
+
+def check_cooldown():
+    """A concurrent reader can receive a cooldown during order TLS setup."""
+    with _lock:
+        _check_cooldown(time.monotonic())
+
+
+def read_delay(count):
+    """Wait for ordinary request capacity only. A service cooldown must stop the session."""
+    capacity = _CAPACITY - _CANCEL_RESERVE
+    if type(count) is not int or not 1 <= count <= capacity:
+        raise NonKycError("Invalid NonKYC request count.")
+    with _lock:
+        now = time.monotonic()
+        _check_cooldown(now)
+        slot = capacity - count + 1
+        return max(0, _recent[-slot] + _WINDOW - now) if len(_recent) >= slot else 0
+
+
 def _budget(*, cancellation=False):
     # Local ceiling shared by account reads, public snapshots and reconnects.
     limit = _CAPACITY if cancellation else _CAPACITY - _CANCEL_RESERVE
     with _lock:
         now = time.monotonic()
-        while _recent and _recent[0] <= now - 10:
+        while _recent and _recent[0] <= now - _WINDOW:
             _recent.popleft()
-        earliest = max(_retry_at, _recent[-limit] + 10) if len(_recent) >= limit else _retry_at
+        earliest = max(_retry_at, _recent[-limit] + _WINDOW) if len(_recent) >= limit else _retry_at
         if now < earliest:
             raise NonKycError(
                 "NonKYC requests paused. Wait before retrying.",

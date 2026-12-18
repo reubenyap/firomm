@@ -70,7 +70,8 @@ class QuoteTests(unittest.TestCase):
         self.assertGreater(ask.price * (1 - book.fee), mid)
         with self.assertRaisesRegex(TradingError, "range"):
             replace(plan, upper=D(".55")).quotes(book, EMPTY, 0)
-        self.assertEqual(replace(RANGE, width=plan.width).quotes(book, EMPTY, 0)[1].price, D(".55"))
+        for venue in ("NonKYC", "Biconomy"):
+            self.assertEqual(replace(plan, venue=venue).quotes(book, EMPTY, 0)[1].price, ask.price)
 
     def test_both_retention_and_second_leg_need_a_strict_fee_margin(self):
         def book(mid):
@@ -110,9 +111,12 @@ class QuoteTests(unittest.TestCase):
         ):
             with self.subTest(change=change), self.assertRaises(TradingError):
                 replace(PAIR, **change)
-        for plan in (MANUAL, RANGE):
-            with self.assertRaises(TradingError):
-                replace(plan, target_firo=D(80), limits=LIMITS)
+        with self.assertRaises(TradingError):
+            replace(MANUAL, target_firo=D(80), limits=LIMITS)
+        for venue in ("NonKYC", "Biconomy"):
+            self.assertIn(
+                "target 80 FIRO", preview(replace(RANGE, venue=venue, target_firo=D(80)), BOOK)
+            )
         with self.assertRaises(TradingError):
             replace(RANGE, private_updates=True)
         plan = replace(PAIR, private_updates=True, target_firo=D(80), max_age=60, tolerance_bp=D(0))
@@ -135,6 +139,22 @@ class QuoteTests(unittest.TestCase):
         self.assertFalse(broad.retain(replace(BOOK, bid=D(".545"), ask=D(".5452")), EMPTY, pair))
         with self.assertRaisesRegex(TradingError, "fee"):
             PAIR.retain(replace(BOOK, fee=D(".003")), EMPTY, pair)
+
+    def test_nonkyc_can_hold_the_fee_with_the_bid_principal(self):
+        pair = RANGE.quotes(BOOK, EMPTY, 0)
+        bid, _ = pair
+        budget = RANGE.buy_cost(RANGE.total)
+        held = bid.price * bid.qty * (1 + BOOK.fee)
+        tight = replace(BOOK, total_usdt=budget, usdt=budget - held)
+        for bid_only in (True, False):
+            with self.subTest(bid_only=bid_only):
+                self.assertTrue(RANGE.retain(tight, EMPTY, pair, bid_only=bid_only))
+                with self.assertRaisesRegex(TradingError, "USDT"):
+                    RANGE.retain(
+                        replace(tight, usdt=tight.usdt - D(".0001")), EMPTY, pair, bid_only=bid_only
+                    )
+        with self.assertRaisesRegex(TradingError, "USDT"):
+            RANGE.quotes(tight, EMPTY, 0)  # A new order still needs free funds.
 
     def test_only_our_reservations_are_available_for_comparison(self):
         pair = PAIR.quotes(BOOK, EMPTY, 0)

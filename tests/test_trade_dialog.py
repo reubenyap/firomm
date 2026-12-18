@@ -29,7 +29,7 @@ from firomm.execution import (
     reserve,
 )
 from firomm.live_limits import DAY_MS, Limits, assess, saved
-from firomm.model import EPOCH, Command, Config, Rules, View
+from firomm.model import EPOCH, TRADING_VENUES, Command, Config, Rules, View
 from firomm.store import Store
 from firomm.trade_dialog import TradeDialog
 from firomm.ui import STYLE, Window
@@ -55,7 +55,7 @@ class TradeDialogTests(unittest.TestCase):
         self.app = QApplication.instance() or QApplication([])
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         self.phrase = sample()
-        self.entries = {venue: Entry(sample(), sample()) for venue in ("MEXC", "NonKYC")}
+        self.entries = {venue: Entry(sample(), sample()) for venue in TRADING_VENUES}
         vault = Vault(self.profile)
         vault.unlock(self.phrase, create=True)
         for venue, entry in self.entries.items():
@@ -254,7 +254,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(d.phrase.text() or d.confirm.text() or d.permission.isChecked())
         self.clients["MEXC"].assert_not_called()
 
-    def test_mexc_limits_persist_only_after_start_and_never_apply_to_nonkyc(self):
+    def test_limits_are_required_and_restore_separately_for_each_exchange(self):
         d = self.dialog()
         self.preview(d)
         self.assertIsNone(saved(self.profile))
@@ -272,16 +272,27 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(restored.limit_box.isVisible())
         for name in trade_dialog._LIMITS:
             self.assertEqual(D(restored.fields[name].text()), getattr(limits, name))
-        restored.exchange.setCurrentText("NonKYC")
-        self.assertFalse(restored.test_mexc.isVisible() or restored.test_order.isVisible())
-        self.assertFalse(restored.limit_box.isVisible())
-        self.configure(restored)
-        self.assertIsNone(restored.read_plan().limits)
-        restored.exchange.setCurrentText("MEXC")
-        self.assertEqual(restored.fields["daily_usdt"].text(), "75")
-        self.clients["NonKYC"].assert_not_called()
+        for venue, daily in (("NonKYC", "60"), ("Biconomy", "50")):
+            restored.exchange.setCurrentText(venue)
+            self.assertFalse(restored.test_mexc.isVisible() or restored.test_order.isVisible())
+            self.assertTrue(restored.limit_box.isVisible())
+            self.assertFalse(any(restored.fields[name].text() for name in trade_dialog._LIMITS))
+            self.configure(restored)
+            restored.fields["daily_usdt"].clear()
+            self.unlock(restored, restored.preview)
+            self.assertIn("Daily order value", restored.status.text())
+            self.assertIsNone(restored.control)
+            self.clients[venue].assert_not_called()
+            restored.fields["daily_usdt"].setText(daily)
+            policy = restored.read_plan().limits
+            self.assertEqual(policy, replace(limits, daily_usdt=D(daily)))
+            market = self.clients[venue].return_value.preflight.return_value
+            assess(self.profile, policy, market, (), market.fee, commit=True, venue=venue)
+        for venue, daily in (("MEXC", "75"), ("NonKYC", "60"), ("Biconomy", "50")):
+            restored.exchange.setCurrentText(venue)
+            self.assertEqual(restored.fields["daily_usdt"].text(), daily)
 
-    def test_mexc_quote_options_are_optional_and_range_only(self):
+    def test_quote_options_are_range_only_and_private_stream_is_mexc_only(self):
         d = self.dialog()
         fields = [d.fields[name] for name in trade_dialog._QUOTE_OPTIONS]
         self.assertTrue(d.private_updates.isVisible())
@@ -304,10 +315,31 @@ class TradeDialogTests(unittest.TestCase):
         )
         self.assertIsNone(d.read_plan().target_firo)
         d.private_updates.setChecked(True)
-        d.exchange.setCurrentText("NonKYC")
-        self.configure(d, "Two-sided range")
-        self.assertFalse(d.private_updates.isChecked() or d.private_updates.isVisible())
-        self.assertFalse(d.read_plan().private_updates or any(f.isVisible() for f in fields))
+        for venue in ("NonKYC", "Biconomy"):
+            d.exchange.setCurrentText(venue)
+            self.configure(d, "Two-sided range")
+            self.assertFalse(d.private_updates.isChecked() or d.private_updates.isVisible())
+            self.assertTrue(all(f.isVisible() and not f.text() for f in fields))
+            d.fields["tolerance_bp"].setText("7")
+            d.fields["max_age"].setText("120")
+            d.fields["target_firo"].setText("42.5")
+            plan = d.read_plan()
+            self.assertEqual(
+                (plan.tolerance_bp, plan.max_age, plan.target_firo), (D(7), 120, D("42.5"))
+            )
+            self.assertFalse(plan.private_updates)
+            self.assertIn(f"{venue} limits can take liquidity", d.hint.text())
+            d.begin("test")
+            d.begin("test_order")
+            self.assertIsNone(d.control)
+        for hint in (
+            "approved Biconomy V3",
+            "asset.read",
+            "spot.read",
+            "spot.write",
+            "Disable transfers",
+        ):
+            self.assertIn(hint, d.details.text())
         for client in self.clients.values():
             client.assert_not_called()
 
@@ -382,14 +414,37 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIsNone(pending(self.profile))
         self.assertIsNone(saved(self.profile))
 
-    def balance_transfer(self):
-        d = self.dialog()
+    def balance_transfer(self, venue="MEXC"):
+        d = self.dialog(venue)
         self.configure(d)
-        client = self.clients["MEXC"].return_value
+        client = self.clients[venue].return_value
         market = client.preflight.return_value
-        assess(self.profile, d.read_plan().limits, market, (), market.fee, commit=True)
+        assess(self.profile, d.read_plan().limits, market, (), market.fee, commit=True, venue=venue)
         transfer = replace(market, firo=D(52), total_firo=D(52), server_ms=EPOCH + DAY_MS)
         return d, client, transfer
+
+    def test_transfer_confirmation_requires_the_right_exchange(self):
+        for venue in ("NonKYC", "Biconomy"):
+            with self.subTest(venue=venue):
+                d, client, transfer = self.balance_transfer(venue)
+                fresh = replace(transfer, server_ms=transfer.server_ms + 12_000)
+                client.preflight.side_effect = [transfer, fresh, fresh]
+                self.unlock(d, d.preview)
+                self.wait(d.start.isVisible)
+                self.assertIn(f"BALANCES {venue}", d.confirm.placeholderText())
+                d.confirm.setText("BALANCES MEXC")
+                d.start.click()
+                self.assertFalse(d.control.confirm.is_set())
+                d.confirm.setText(f"BALANCES {venue}")
+                d.start.click()
+                self.wait(lambda d=d: d.control is None)
+                self.assertIn(f"{venue} balances confirmed", d.status.text())
+                self.preview(d)
+                self.assertIn(f"TRADE {venue}", d.confirm.placeholderText())
+                d.stop.click()
+                self.wait(lambda d=d: d.control is None)
+                client.submit.assert_not_called()
+                d.close()
 
     def test_balance_confirmation_cannot_arm_or_carry_consent_to_a_new_preview(self):
         d, client, transfer = self.balance_transfer()
@@ -522,6 +577,111 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(d.preview.isVisible() or d.test_mexc.isVisible() or d.test_order.isVisible())
         client.submit.assert_not_called()
 
+    def test_biconomy_fee_waits_for_live_side_then_requires_explicit_exchange_verification(self):
+        key = self.entries["Biconomy"].key
+        for asset in ("FIRO", "USDT"):
+            with self.subTest(asset=asset):
+                bid = Ticket("Biconomy", "buy", D(1), D(10), new_id())
+                ask = Ticket("Biconomy", "sell", D(2), D(10), new_id())
+                order_id = "buy" + asset
+                reserve(self.profile, bid, key)
+                reconcile(self.profile, bid, Report(order_id, D(0), False, "NEW"))
+                reserve(self.profile, ask, key, bid)
+                reconcile(self.profile, ask, Report("sell" + asset, D(0), False, "NEW"))
+                fill = Fill("trade" + asset, EPOCH, D(1), D(1), D(1), D("0.001"), "UNKNOWN", True)
+                reconcile(
+                    self.profile, bid, Report(order_id, D(1), True, "CANCELED", D(1)), fills=(fill,)
+                )
+                d = self.dialog("Biconomy")
+                self.assertEqual(d.order, ask)
+                self.assertTrue(d.query.isVisible() and d.cancel.isVisible())
+                self.assertFalse(d.external.isVisible() or d.confirm.isVisible())
+                self.assertIn("Cancel pending", d.status.text())
+                factory = self.clients["Biconomy"]
+                client = factory.return_value
+                client.cancel.return_value = Report("sell" + asset, D(0), True, "CANCELED")
+                client.fills.return_value = (fill,)
+                self.unlock(d, d.cancel)
+                self.wait(lambda d=d: d.control is None)
+                client.cancel.assert_called_once_with(ask)
+                factory.reset_mock()
+                self.assertEqual(d.order, bid)
+                self.assertFalse(d.cancel.isVisible() or d.query.isVisible() or d.preview.isVisible())
+                self.assertTrue(d.external.isVisible() and d.confirm.isVisible())
+                for detail in (order_id, bid.client_id, "0.001"):
+                    self.assertIn(detail, d.status.text())
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.No) as warning:
+                    for invalid in ("CLOSED " + bid.client_id, "FEE BTC", "FEE FIRO ", "fee usdt"):
+                        d.confirm.setText(invalid)
+                        d.external.click()
+                    warning.assert_not_called()
+                    d.confirm.setText(f"FEE {asset}")
+                    d.external.click()
+                    self.assertIn(f"0.001 {asset}", warning.call_args.args[2])
+                    self.assertIn(order_id, warning.call_args.args[2])
+                    warning.return_value = QMessageBox.Yes
+                    d.external.click()
+                    self.assertIsNone(d.control)
+                    self.assertEqual(pending(self.profile), bid)
+                    self.unlock(d, d.external)
+                    self.wait(lambda d=d: d.control is None)
+                self.assertIsNone(pending(self.profile))
+                self.assertIn(f"fees 0.001 {asset}", d.log.toPlainText())
+                self.assertFalse(
+                    d.external.isVisible() or d.confirm.isVisible() or d.preview.isVisible()
+                )
+                factory.assert_not_called()
+                d.close()
+
+    def test_biconomy_missing_sell_ack_does_not_hide_cancel_for_the_known_buy(self):
+        key = self.entries["Biconomy"].key
+        bid = Ticket("Biconomy", "buy", D(1), D(10), new_id())
+        ask = Ticket("Biconomy", "sell", D(2), D(10), new_id())
+        reserve(self.profile, bid, key)
+        reconcile(self.profile, bid, Report("123", D(0), False, "NEW"))
+        reserve(self.profile, ask, key, bid)
+        d = self.dialog("Biconomy")
+        self.assertTrue(d.cancel.isVisible() and d.query.isVisible())
+        self.assertFalse(d.external.isVisible())
+        client = self.clients["Biconomy"].return_value
+        client.cancel.side_effect = [Report("123", D(0), True, "CANCELED"), TradingError("No ID")]
+        self.unlock(d, d.cancel)
+        self.wait(lambda: d.control is None)
+        client.cancel.assert_any_call(bid)
+        self.assertEqual(d.order, ask)
+        self.assertTrue(d.external.isVisible())
+        self.assertIn(ask.client_id, d.status.text())
+        self.assertFalse(d.query.isVisible() or d.cancel.isVisible())
+
+    def test_lost_ack_requires_public_clock_and_stops_the_verified_exchange(self):
+        for venue in ("NonKYC", "Biconomy"):
+            with self.subTest(venue=venue):
+                order = Ticket(venue, "buy", D(1), D(10), new_id())
+                reserve(self.profile, order, self.entries[venue].key)
+                d = self.dialog(venue)
+                self.assertTrue(d.confirm.isVisible() and d.external.isVisible())
+                if venue == "Biconomy":
+                    self.assertIn(f"cannot look up local ticket {order.client_id}", d.status.text())
+                    self.assertFalse(d.query.isVisible() or d.cancel.isVisible())
+                factory = self.clients[venue]
+                factory.return_value.server_ms.return_value = EPOCH
+                with patch.object(QMessageBox, "warning", return_value=QMessageBox.Yes):
+                    d.confirm.setText("CLOSED " + order.client_id)
+                    self.unlock(d, d.external)
+                    self.wait(lambda d=d: d.control is None)
+                self.assertIsNone(factory.call_args.args[0])
+                factory.return_value.server_ms.assert_called_once()
+                self.assertIsNone(pending(self.profile))
+                self.assertIn(f"{venue} orders are blocked until midnight UTC", d.status.text())
+                d.close()
+                fresh = self.dialog(venue)
+                self.configure(fresh)
+                self.unlock(fresh, fresh.preview)
+                self.wait(lambda fresh=fresh: fresh.control is None)
+                self.assertIn("Manual closure", fresh.status.text())
+                factory.return_value.submit.assert_not_called()
+                fresh.close()
+
     def test_no_consent_or_missing_trading_key_cannot_use_read_only_key(self):
         d = self.dialog()
         self.configure(d)
@@ -539,7 +699,11 @@ class TradeDialogTests(unittest.TestCase):
             factory.assert_not_called()
 
     def test_arm_requires_exact_venue_and_executes_only_the_previewed_plan(self):
-        for venue, other, side in (("MEXC", "NonKYC", "buy"), ("NonKYC", "MEXC", "sell")):
+        for venue, other, side in (
+            ("MEXC", "NonKYC", "buy"),
+            ("NonKYC", "MEXC", "sell"),
+            ("Biconomy", "MEXC", "buy"),
+        ):
             with self.subTest(venue=venue):
                 d = self.dialog(venue)
                 self.preview(d, "Limit " + side)
@@ -713,7 +877,7 @@ class TradeDialogTests(unittest.TestCase):
         ):
             w.poll()
         warning.assert_not_called()
-        self.assertIn("Verify both exchanges", w.notice.text())
+        self.assertIn("Verify your exchanges", w.notice.text())
         self.assertTrue(w.real.isEnabled())
         self.assertEqual(w.real.text(), "Check real orders")
         ticket = Ticket("NonKYC", "buy", D(1), D(3), new_id())

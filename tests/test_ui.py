@@ -51,6 +51,19 @@ class DesktopTests(unittest.TestCase):
             self.window.real_dialog.close_button.click()
         self.assertTrue(self.window.paper_page.isVisible())
 
+    def test_biconomy_selection_survives_paper_without_connecting(self):
+        w = self.window
+        w.real.click()
+        w.real_dialog.exchange.setCurrentText("Biconomy")
+        w.real_dialog.close_button.click()
+        self.assertEqual(w.feed_source.findText("Biconomy"), -1)
+        w.real.click()
+        self.assertEqual(w.real_dialog.venue, "Biconomy")
+        w.real_dialog.close_button.click()
+        w.feed_source.setCurrentText("NonKYC")
+        w.real.click()
+        self.assertEqual(w.real_dialog.venue, "NonKYC")
+
     def close_window(self):
         self.window.close()
         self.worker.close()

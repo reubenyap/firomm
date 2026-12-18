@@ -14,11 +14,11 @@ from itertools import count
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
-from .model import EPOCH, LIVE_VENUES, VENUES, Book, Rules, Trade
+from .model import EPOCH, TRADING_VENUES, VENUES, Book, Rules, Trade
 
 CAPABILITIES = {
     "MEXC": "Optional prices, account snapshot and separate real spot trading for authorized accounts.",
-    "Biconomy": "Offline only. V3 requires approval. Regular users are excluded.",
+    "Biconomy": "Spot trading requires Biconomy V3 approval. Public paper data uses offline fixtures.",
     "NonKYC": "Optional prices, account snapshot and separate real spot trading. Verify key permissions.",
 }
 _FIXTURE = Path(__file__).with_name("fixtures") / "spot.v1.json"
@@ -84,7 +84,7 @@ def use_live_rules(by_venue: Mapping[str, Rules]) -> None:
     """Replace this reader or worker's complete set of live symbol rules."""
     for venue, rules in by_venue.items():
         if (
-            venue not in LIVE_VENUES
+            venue not in TRADING_VENUES
             or not isinstance(rules, Rules)
             or any(not isinstance(n, D) or not n.is_finite() or n < 0 for n in vars(rules).values())
             or not rules.tick

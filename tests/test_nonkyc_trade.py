@@ -15,7 +15,19 @@ from unittest.mock import patch
 from firomm import nonkyc_http as api
 from firomm import nonkyc_trade as trade
 from firomm import trading
-from firomm.execution import Report, Ticket, TradingError, last_report, outstanding, reconcile, reserve
+from firomm.execution import (
+    DAY_MS,
+    BookRejected,
+    Fill,
+    Report,
+    Ticket,
+    TradingError,
+    history,
+    last_report,
+    outstanding,
+    reconcile,
+    reserve,
+)
 from firomm.model import EPOCH
 from firomm.vault import Entry
 from tests.test_nonkyc_feed import MARKET, RULES, depth
@@ -32,6 +44,7 @@ FEES = {"makerFee": "0.15", "takerFee": "0.2"}
 BUY = Ticket("NonKYC", "buy", D("0.55"), D(3), "FD" + "a" * 24)
 SELL = Ticket("NonKYC", "sell", D("0.56"), D(3), "FD" + "b" * 24)
 OPEN = {
+    "id": "exchange-id",
     "userProvidedId": BUY.client_id,
     "side": "BUY",
     "symbol": "FIRO/USDT",
@@ -41,6 +54,7 @@ OPEN = {
     "status": "Partly Filled",
     "isActive": True,
 }
+RESTING = dict(OPEN, executedQuantity="0", status="Active")
 ORDER = {
     "id": "exchange-id",
     "userProvidedId": BUY.client_id,
@@ -57,6 +71,18 @@ ORDER = {
 NEW = dict(ORDER, market=INFO["id"], executedQuantity="0", remainQuantity="3", status="New")
 ACK = {"success": True, "id": ORDER["id"]}
 FILLED = dict(ORDER, executedQuantity="3", remainQuantity="0", status="Filled", isActive=False)
+TRADE = {
+    "id": "trade-01",
+    "side": "buy",
+    "triggeredBy": "sell",
+    "price": "0.54",
+    "quantity": "1",
+    "fee": "0.00108",
+    "totalWithFee": "0.54108",
+    "alternateFeeAsset": None,
+    "alternateFee": None,
+    "createdAt": EPOCH,
+}
 
 
 class NonKycTradeTests(unittest.TestCase):
@@ -91,6 +117,7 @@ class NonKycTradeTests(unittest.TestCase):
         market = self.client.preflight()
         self.assertEqual(market.rules, RULES)
         self.assertEqual((market.firo, market.usdt, market.fee), (D(30), D(50), D("0.002")))
+        self.assertEqual((market.total_firo, market.total_usdt, market.server_ms), (32, 51, EPOCH))
         self.assertEqual((market.bid_qty, market.ask_qty), (D(100), D(10)))
         padded = replace(BUY, price=D("0.5500000000"), qty=D("3.00000000"))
         self.assertEqual(self.client.submit(padded), Report(ORDER["id"], D(0), False, "New"))
@@ -148,6 +175,49 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "Range crossed"):
             self.client.prices((BUY,), (D(".56"), D(".60")))
 
+    def test_public_clock_for_recovery_requires_fresh_time_and_no_key(self):
+        client = trade.Client(None, self.stop)
+        self.replies(TIME)
+        self.assertEqual(client.server_ms(), EPOCH)
+        self.assertEqual(self.conn.request.call_args.args, ("GET", "/api/v2/time"))
+        self.assertNotIn("X-API-KEY", self.conn.request.call_args.kwargs["headers"])
+        self.replies(TIME)
+        with self.assertRaises(api.NonKycError):
+            client.query(BUY)
+        self.assertEqual(self.conn.request.call_count, 1)
+        self.replies(TIME)
+        self.conn.request.side_effect = lambda *a, **kw: setattr(self.clock, "return_value", 21_001)
+        with self.assertRaises(api.NonKycError):
+            client.server_ms()
+
+    def test_clock_round_trip_and_tls_must_leave_time_in_the_utc_day(self):
+        stamp = (EPOCH // DAY_MS + 1) * DAY_MS - 500
+        self.replies({"serverTime": stamp}, INFO, [], [], BALANCES, FEES, dict(BOOK, timestamp=stamp))
+        self.assertEqual(self.client.preflight().server_ms, stamp)
+        self.conn.connect.side_effect = lambda: setattr(self.clock, "return_value", 20_499)
+        with self.assertRaisesRegex(api.NonKycError, "UTC day"):
+            self.client.submit(BUY)
+        self.assertFalse(self.client.post_attempted or self.writes())
+        # The day guard must not prevent cancellation around midnight.
+        self.replies({"serverTime": stamp + 499}, ORDER, ACK, FILLED)
+        self.assertTrue(self.client.cancel(BUY).terminal)
+
+    def test_cooldown_started_during_order_tls_blocks_the_first_write(self):
+        self.ready()
+        self.client.preflight()
+        self.conn.connect.side_effect = lambda: api.defer_reads(60)
+        with self.assertRaises(api.NonKycError) as caught:
+            self.client.submit(BUY)
+        self.assertEqual(caught.exception.status, 429)
+        self.assertFalse(self.client.post_attempted or self.writes())
+
+    def test_missing_balance_cannot_authorize_even_a_funded_order(self):
+        self.replies(TIME, INFO, [], [], BALANCES[1:], FEES, BOOK)
+        self.assertIsNone(self.client.preflight().total_firo)
+        with self.assertRaises(api.NonKycError):
+            self.client.submit(BUY)
+        self.assertFalse(self.writes())
+
     def test_invalid_account_market_or_depth_blocks_submission(self):
         for change in (
             {"orders": [OPEN]},
@@ -178,13 +248,14 @@ class NonKycTradeTests(unittest.TestCase):
     def test_only_one_matching_bid_can_accompany_a_sell(self):
         for orders in (
             [],
-            [OPEN, OPEN],
-            [dict(OPEN, symbol="BTC/USDT")],
-            [dict(OPEN, side="SELL")],
-            [dict(OPEN, userProvidedId="other")],
-            [dict(OPEN, price="1")],
-            [dict(OPEN, quantity="2")],
-            [dict(OPEN, triggerPrice="0.56")],
+            [RESTING, RESTING],
+            [dict(RESTING, symbol="BTC/USDT")],
+            [dict(RESTING, side="SELL")],
+            [dict(RESTING, userProvidedId="other")],
+            [dict(RESTING, price="1")],
+            [dict(RESTING, quantity="2")],
+            [dict(RESTING, triggerPrice="0.56")],
+            [dict(RESTING, id=None)],
         ):
             with self.subTest(orders=orders):
                 self.ready(orders=orders)
@@ -195,12 +266,12 @@ class NonKycTradeTests(unittest.TestCase):
             replace(SELL, price=BUY.price),
             replace(SELL, client_id=BUY.client_id),
         ):
-            self.ready(orders=[OPEN])
+            self.ready(orders=[RESTING])
             self.client.preflight(allow=BUY)
             with self.assertRaises(api.NonKycError):
                 self.client.submit(conflicting)
             self.assertFalse(self.writes())
-        self.ready(orders=[OPEN])
+        self.ready(orders=[RESTING])
         self.client.preflight(allow=BUY)
         self.replies(dict(NEW, side="sell", price="0.56", userProvidedId=SELL.client_id))
         self.assertFalse(self.client.submit(SELL).terminal)
@@ -236,12 +307,13 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaises(api.NonKycError):
             client.preflight(allow=BUY)
         self.assertEqual(last_report(profile, BUY).filled, 1)
-        self.ready(orders=[dict(OPEN, status="Active", executedQuantity="0")])
-        with self.assertRaises(TradingError):
+        book = dict(BOOK, bids=[{"price": "0.55", "quantity": "7"}])
+        self.ready(orders=[RESTING], book=book)
+        with self.assertRaisesRegex(TradingError, "lost"):
             client.preflight(allow=BUY)
         self.assertFalse(self.writes())
-        book = dict(BOOK, bids=[{"price": "0.55", "quantity": "7"}])
-        self.ready(orders=[OPEN], book=book)
+        client = trade.Client(self.entry, self.stop, self.reserve_bid())
+        self.ready(orders=[RESTING], book=book)
         self.assertEqual(client.preflight(allow=BUY).bid_qty, 4)
 
     def test_public_depth_can_predate_an_open_order_partial(self):
@@ -253,28 +325,84 @@ class NonKycTradeTests(unittest.TestCase):
             bids=[{"price": "0.55", "quantity": "3"}, {"price": "0.40", "quantity": "100"}],
         )
         self.replies({"serverTime": EPOCH + 300}, INFO, [OPEN], [], BALANCES, FEES, book)
-        with self.assertRaisesRegex(TradingError, "Range crossed"):
+        with self.assertRaises(trade.PartialFill):
             client.preflight(allow=BUY, bounds=(D(".50"), D(".60")))
         self.assertEqual(last_report(profile, BUY).filled, 1)
         self.assertFalse(self.writes())
+        client = trade.Client(self.entry, self.stop, self.reserve_bid())
+        self.replies({"serverTime": EPOCH + 300}, INFO, [RESTING], [], BALANCES, FEES, book)
+        with self.assertRaisesRegex(BookRejected, "Range crossed") as caught:
+            client.preflight(allow=BUY, bounds=(D(".50"), D(".60")))
+        self.assertEqual(caught.exception.totals, (D(32), D(51)))
+
+    def test_pair_maintenance_verifies_each_order_and_cannot_authorize_a_post(self):
+        profile = self.reserve_bid()
+        reserve(profile, SELL, self.entry.key, BUY)
+        reconcile(profile, SELL, Report("ask", D(0), False, "New"))
+        client = trade.Client(self.entry, self.stop, profile)
+        ask = dict(RESTING, id="ask", userProvidedId=SELL.client_id, price="0.56", side="SELL")
+        self.ready(orders=[ask, RESTING])
+        self.assertEqual(client.preflight(resting=(BUY, SELL)).ask_qty, 7)
+        with self.assertRaises(api.NonKycError):
+            client.submit(BUY)
+        self.ready(orders=[RESTING, dict(ask, id="wrong")])
+        with self.assertRaises(TradingError):
+            client.preflight(resting=(BUY, SELL))
+        self.ready(
+            orders=[dict(RESTING, id="wrong"), dict(ask, executedQuantity="1", status="Partly Filled")]
+        )
+        with self.assertRaises(TradingError):
+            client.preflight(resting=(BUY, SELL))
+        self.assertEqual(last_report(profile, SELL).filled, 1)
+        self.assertFalse(self.writes())
+
+    def test_post_pins_the_verified_identity_and_quantity_before_returning(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        client = trade.Client(self.entry, self.stop, profile)
+        self.ready()
+        client.preflight()
+        self.replies(dict(ORDER, market=INFO["id"]))
+        report = client.submit(BUY)
+        saved = last_report(profile, BUY)
+        self.assertEqual((saved.order_id, saved.filled), (report.order_id, D(1)))
+        self.replies(TIME, dict(ORDER, id="wrong-id"))
+        with self.assertRaises(api.NonKycError):
+            client.cancel(BUY)
+        self.assertFalse(self.writes())
+
+    def test_malformed_post_preserves_identity_and_verified_quantity_for_recovery(self):
+        for row, known in (
+            (dict(NEW, executedQuantity="NaN"), 0),
+            (dict(NEW, status="Cancelled", isActive=False), 0),
+            (dict(NEW, status="unknown", executedQuantity="1"), 1),
+        ):
+            with self.subTest(status=row["status"]):
+                profile = Path(self.enterContext(TemporaryDirectory()))
+                reserve(profile, BUY, self.entry.key)
+                client = trade.Client(self.entry, self.stop, profile)
+                self.ready()
+                client.preflight()
+                self.replies(row)
+                with self.assertRaises(api.NonKycError):
+                    client.submit(BUY)
+                saved = last_report(profile, BUY)
+                self.assertEqual((saved.order_id, saved.filled), (NEW["id"], known))
+                self.assertEqual(outstanding(profile), (BUY,))
 
     def test_range_does_not_rebid_after_open_order_partial_and_stale_zero_fill(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         plan = replace(RANGE, total=D(3), clip=D(3))
         book = dict(BOOK, asks=[{"price": "0.55001", "quantity": "100"}])
         bid = dict(NEW, price="0.54450")
-        ask = dict(NEW, id="ask", side="sell", userProvidedId=SELL.client_id, price="0.55550")
         partial = dict(OPEN, id=bid["id"], price=bid["price"])
         stale = dict(bid, market=ORDER["market"])
-        sell = dict(ask, market=ORDER["market"])
         # The second preflight observes 1 of the 3 FIRO bought. Subsequent
         # lookups regress to zero, including the one before cancellation.
         self.replies(
             *(TIME, INFO, [], [], BALANCES, FEES, book, bid),
-            *(TIME, INFO, [partial], [], BALANCES, FEES, book, ask),
-            *(TIME, INFO, book, TIME, stale),
+            *(TIME, INFO, [partial]),
             *(TIME, stale, ACK),
-            *(TIME, sell, dict(ACK, id="ask"), dict(sell, status="Cancelled", isActive=False)),
         )
         session = trading.Session(profile, self.entry, plan, self.stop, lambda _: None)
         with (
@@ -287,12 +415,22 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(last_report(profile, ticket).filled, 1)
         self.assertEqual(
             [c.args[1].split("/")[-1] for c in self.writes()],
-            ["createorder", "createorder", "cancelorder", "cancelorder"],
+            ["createorder", "cancelorder"],
         )
         self.replies(TIME, dict(stale, status="Cancelled", isActive=False))
         with self.assertRaisesRegex(TradingError, "Unresolved"):
             trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertEqual(last_report(profile, ticket).filled, 1)
+
+    def test_missing_ask_ack_cannot_cancel_the_bid_by_reusing_its_exchange_id(self):
+        profile = self.reserve_bid()
+        reserve(profile, SELL, self.entry.key, BUY)
+        self.replies(TIME, dict(ORDER, userProvidedId=SELL.client_id, side="sell", price="0.56"))
+        with self.assertRaisesRegex(TradingError, "different ticket"):
+            trade.Client(self.entry, self.stop, profile).cancel(SELL)
+        self.assertFalse(self.writes())
+        self.assertIsNone(last_report(profile, SELL))
+        self.assertEqual(outstanding(profile), (BUY, SELL))
 
     def test_cancel_checks_persisted_id_and_preserves_new_fill_across_timeout(self):
         profile = self.reserve_bid()
@@ -311,9 +449,26 @@ class NonKycTradeTests(unittest.TestCase):
         self.replies(TIME, stale)
         with self.assertRaisesRegex(TradingError, "Unresolved"):
             trading.resolve(profile, self.entry, "NonKYC", cancel=False)
-        self.replies(TIME, dict(ORDER, status="Cancelled", isActive=False))
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        self.replies(TIME, closed, TIME, dict(closed, trades=[TRADE]))
         trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertFalse(outstanding(profile))
+        self.assertIn("0.00108 USDT", history(profile))
+
+    def test_invalid_lookup_status_does_not_discard_matched_executions(self):
+        profile = self.reserve_bid()
+        self.replies(TIME, dict(ORDER, status="Active"))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 1)
+        self.replies(
+            TIME,
+            dict(ORDER, executedQuantity="0", remainQuantity="0", status="Cancelled", isActive=False),
+        )
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 1)
+        self.assertFalse(self.writes())
 
     def test_repeated_status_checks_leave_capacity_to_cancel_both_sides(self):
         bid = dict(NEW, market=ORDER["market"])
@@ -351,6 +506,122 @@ class NonKycTradeTests(unittest.TestCase):
                 trading.resolve(profile, self.entry, "NonKYC", cancel=True)
                 self.assertEqual(cancelled, [ORDER["id"], "ask"])
                 self.assertFalse(outstanding(profile))
+
+    def test_order_history_proves_gross_fee_and_maker_status(self):
+        report = Report(ORDER["id"], D(3), True, "Filled")
+        second = dict(
+            TRADE,
+            id="trade-02",
+            price="0.55",
+            quantity="2",
+            triggeredBy="buy",
+            fee="0.0022",
+            totalWithFee="1.1022",
+        )
+        self.replies(TIME, dict(FILLED, trades=[TRADE, second]))
+        self.assertEqual(
+            self.client.fills(BUY, report),
+            (
+                Fill(TRADE["id"], EPOCH, D(".54"), D(1), D(".54"), D(".00108"), "USDT", True),
+                Fill(second["id"], EPOCH, D(".55"), D(2), D("1.1"), D(".0022"), "USDT", False),
+            ),
+        )
+        self.assertEqual(
+            self.conn.request.call_args.args, ("GET", "/api/v2/getorderwithtrades/" + BUY.client_id)
+        )
+        self.check_signatures()
+        sale = dict(
+            TRADE, side="sell", price="0.56", quantity="3", fee="0.00336", totalWithFee="1.67664"
+        )
+        self.replies(
+            TIME, dict(FILLED, side="sell", userProvidedId=SELL.client_id, price="0.56", trades=[sale])
+        )
+        (fill,) = self.client.fills(SELL, report)
+        self.assertEqual((fill.quote, fill.fee, fill.maker), (D("1.68"), D("0.00336"), False))
+
+    def test_reject_unrelated_incomplete_duplicate_or_unsupported_execution_history(self):
+        report = Report(ORDER["id"], D(1), False, "Partly Filled")
+        invalid = [
+            dict(ORDER, id="unrelated", trades=[TRADE]),
+            dict(ORDER, userProvidedId="other", trades=[TRADE]),
+            dict(ORDER, market={"symbol": "BTC/USDT"}, trades=[TRADE]),
+            dict(ORDER, trades=[]),
+            dict(ORDER, trades=[TRADE, TRADE]),
+            dict(ORDER, trades=[TRADE] * 1001),
+            dict(ORDER, trades=[dict(TRADE, quantity=".5", totalWithFee=".27108")]),
+        ]
+        for change in (
+            {"id": "0"},
+            {"id": self.entry.key},
+            {"side": "sell"},
+            {"side": "buy+sell"},
+            {"orderid": "unrelated"},
+            {"triggeredBy": "unknown"},
+            {"price": "0.56", "totalWithFee": "0.56108"},
+            {"quantity": "0"},
+            {"fee": "-1"},
+            {"fee": "NaN"},
+            {"totalWithFee": "0.54"},
+            {"alternateFeeAsset": "opaque-id"},
+            {"alternateFee": "0.1"},
+            {"createdAt": True},
+        ):
+            invalid.append(dict(ORDER, trades=[dict(TRADE, **change)]))
+        for index, row in enumerate(invalid):
+            self.replies(TIME, row)
+            with self.subTest(index=index), self.assertRaises(api.NonKycError) as caught:
+                self.client.fills(BUY, report)
+            self.assertNotIn(self.entry.key, str(caught.exception))
+            self.assertFalse(self.writes())
+
+    def test_further_execution_during_partial_settlement_must_not_be_lost(self):
+        profile = self.reserve_bid()
+        client = trade.Client(self.entry, self.stop, profile)
+        report = Report(ORDER["id"], D(1), False, "Partly Filled")
+        reconcile(profile, BUY, report)
+        self.replies(TIME, dict(FILLED, trades=[]))
+        with self.assertRaisesRegex(api.NonKycError, "changed"):
+            client.fills(BUY, report)
+        self.assertEqual(last_report(profile, BUY).filled, D(3))
+        self.assertEqual(outstanding(profile), (BUY,))
+
+    def test_terminal_fill_recovery_waits_only_after_all_orders_closed(self):
+        profile = self.reserve_bid()
+        client = trade.Client(self.entry, self.stop, profile)
+        report = Report(ORDER["id"], D(1), True, "Cancelled")
+        closed = dict(ORDER, status="Cancelled", isActive=False, trades=[TRADE])
+        reserve(profile, SELL, self.entry.key, BUY)
+        reconcile(profile, BUY, report)
+        with patch.object(self.stop, "wait") as wait:
+            for _ in range(17):
+                api._budget()
+            with self.assertRaises(api.NonKycError):
+                client.fills(BUY, report)
+            wait.assert_not_called()
+        reconcile(profile, SELL, Report("ask", D(0), True, "Cancelled"))
+        self.replies(TIME, closed)
+        with (
+            patch.object(api, "read_delay", return_value=4),
+            patch.object(self.stop, "wait", return_value=False) as wait,
+        ):
+            fills = client.fills(BUY, report)
+            wait.assert_called_once_with(4)
+            reconcile(profile, BUY, report, fills=fills)
+        self.assertFalse(outstanding(profile))
+
+    def test_retry_after_restart_never_reissues_or_recancels_a_closed_order(self):
+        profile = self.reserve_bid()
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        self.replies(TIME, closed, TIME, dict(closed, trades=[]))
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        self.assertTrue(last_report(profile, BUY).terminal)
+        self.assertFalse(self.writes())
+        self.replies(TIME, dict(closed, trades=[TRADE]))
+        trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        self.assertFalse(self.writes() or outstanding(profile))
+        self.assertEqual(self.conn.request.call_count, 2)
+        self.assertIn("0.00108 USDT", history(profile))
 
     def test_amount_checks_block_before_any_write(self):
         for invalid in (

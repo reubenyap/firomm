@@ -1,0 +1,512 @@
+"""Use a fake Biconomy V3 server. Never make requests to an exchange."""
+
+import hmac
+import json
+import os
+import unittest
+from dataclasses import replace
+from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import patch
+
+from firomm import biconomy_trade as trade
+from firomm import live_limits, trading
+from firomm.biconomy_trade import BiconomyError
+from firomm.execution import (
+    DAY_MS,
+    BookRejected,
+    Fill,
+    Report,
+    Ticket,
+    TradingError,
+    confirm_fee,
+    last_report,
+    mark_unsent,
+    outstanding,
+    pending_fee,
+    reconcile,
+    reserve,
+)
+from firomm.model import EPOCH, Rules
+from firomm.vault import Entry
+from firomm.venues import FIXTURES
+
+BUY = Ticket("Biconomy", "buy", D("0.55"), D(3), "FD" + "a" * 24)
+SELL = Ticket("Biconomy", "sell", D("0.56"), D(3), "FD" + "b" * 24)
+CLOCK = {"serverTime": EPOCH}
+SYMBOL = dict(
+    FIXTURES["Biconomy"]["symbols"]["data"][0],
+    baseAsset="FIRO",
+    quoteAsset="USDT",
+    pricePrecision=4,
+    limitTakerFee="0.003",
+)
+DEPTH = FIXTURES["Biconomy"]["depth"]["data"]
+BALANCES = [
+    {"coin": "USDT", "available": "15", "freeze": "1"},
+    {"coin": "FIRO", "available": "9", "freeze": "0.05"},
+]
+NEW = {
+    "symbol": "FIRO_USDT",
+    "side": "BUY",
+    "type": "LIMIT",
+    "id": 32730,
+    "price": "0.5500",
+    "amount": "3",
+    "left": "3",
+    "filledAmount": "0",
+    "filledTotal": "0",
+    "fee": "0",
+    "status": "NEW",
+    "createTime": EPOCH,
+    "updateTime": EPOCH,
+}
+PARTIAL = dict(
+    NEW,
+    status="PARTIALLY_FILLED",
+    left="2",
+    filledAmount="1",
+    filledTotal="0.54",
+    fee="0.00054",
+    updateTime=EPOCH + 1,
+)
+CANCELED = dict(PARTIAL, status="CANCELLED")
+HISTORY = {k: v for k, v in CANCELED.items() if k not in ("left", "updateTime")}
+HISTORY["finishTime"] = EPOCH + 2
+TRADE = {
+    "id": 25503,
+    "role": "TAKER",
+    "price": "0.54",
+    "amount": "1",
+    "total": "0.54",
+    "fee": "0.00054",
+    "orderId": 32730,
+    "time": EPOCH + 1,
+}
+OPEN = Report("32730", D(0), False, "NEW", D(0))
+FILLED_ONE = Report("32730", D(1), False, "PARTIALLY_FILLED", D("0.54"))
+CLOSED = replace(FILLED_ONE, terminal=True, status="CANCELLED")
+
+
+class BiconomyTradeTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = Path(self.enterContext(TemporaryDirectory()))
+        self.entry = Entry(os.urandom(24).hex(), os.urandom(32).hex())
+        self.stop = Event()
+        self.client = trade.Client(self.entry, self.stop, self.profile)
+        self.enterContext(patch.object(trade, "_recent", {}))
+        self.enterContext(patch.object(trade, "_retry_at", 0))
+        self.clock = self.enterContext(patch.object(trade.time, "monotonic", return_value=100.0))
+        self.conn = self.enterContext(patch.object(trade, "_open")).return_value
+        self.response = self.conn.getresponse.return_value.__enter__.return_value
+        self.response.status = 200
+        self.response.length = 0
+
+    def replies(self, *rows):
+        self.clock.return_value += 2
+        self.conn.request.reset_mock()
+        self.response.read.side_effect = [
+            row
+            if isinstance(row, Exception)
+            else json.dumps(
+                {
+                    "code": row if type(row) is int else 0,
+                    "message": self.entry.secret if type(row) is int else "Success",
+                    "data": None if type(row) is int else row,
+                }
+            ).encode()
+            for row in rows
+        ]
+
+    def writes(self):
+        return [call for call in self.conn.request.call_args_list if call.args[0] != "GET"]
+
+    def assert_signatures(self):
+        for call in self.conn.request.call_args_list:
+            headers = call.kwargs["headers"]
+            self.assertNotIn(self.entry.secret, str(call))
+            route, _, query = call.args[1].partition("?")
+            if route in ("/api/v3/time", "/api/v3/symbols", "/api/v3/depth"):
+                self.assertNotIn("X-API-KEY", headers)
+                self.assertNotIn("X-API-SIGN", headers)
+                continue
+            self.assertEqual(headers["X-API-KEY"], self.entry.key)
+            self.assertEqual(headers["X-API-TIMESTAMP"], str(CLOCK["serverTime"]))
+            body = call.kwargs.get("body") or "&".join(sorted(query.split("&"))).encode()
+            payload = (body + b"&" if body else b"") + f"timestamp={CLOCK['serverTime']}".encode()
+            self.assertEqual(
+                headers["X-API-SIGN"], hmac.digest(self.entry.secret.encode(), payload, "sha256").hex()
+            )
+
+    def ready(self, *extra, orders=None, clock=CLOCK, symbols=None, depth=DEPTH, balances=BALANCES):
+        self.replies(clock, symbols or [SYMBOL], balances, orders or [], depth, *extra)
+
+    def prior(self, report=OPEN):
+        reserve(self.profile, BUY, self.entry.key)
+        reconcile(self.profile, BUY, report)
+
+    def test_clock_and_prices_are_public_and_cannot_authorize_orders(self):
+        self.replies(CLOCK, [SYMBOL], DEPTH)
+        public = trade.Client(None, self.stop)
+        self.assertEqual(public.server_ms(), CLOCK["serverTime"])
+        self.assertEqual(public.prices(), (D("0.5499"), D("0.5501")))
+        self.assertNotIn("X-API", str(self.conn.request.call_args_list))
+        with self.assertRaises(BiconomyError):
+            public.submit(BUY)
+        self.assertFalse(self.writes())
+
+    def test_single_use_limit_preflight_locks_and_signature(self):
+        self.ready(NEW, NEW)
+        market = self.client.preflight()
+        self.assertEqual(market.rules, Rules(D("0.0001"), D("0.0001"), D(1), D(1)))
+        self.assertEqual((market.firo, market.usdt, market.fee), (D(9), D(15), D("0.003")))
+        self.assertEqual((market.total_firo, market.total_usdt), (D("9.05"), D(16)))
+        self.assertEqual(market.server_ms, CLOCK["serverTime"])
+        self.assertEqual((market.bid_qty, market.ask_qty), (D(120), D(120)))
+        self.assertFalse(self.writes())
+        reserve(self.profile, BUY, self.entry.key)
+        self.assertEqual(self.client.submit(BUY), OPEN)
+        self.assertTrue(self.client.post_attempted)
+        self.assertEqual(last_report(self.profile, BUY), OPEN)
+        with self.assertRaises(BiconomyError):
+            self.client.submit(BUY)
+        (call,) = self.writes()
+        self.assertEqual(call.args, ("POST", "/api/v3/trade/order"))
+        self.assertEqual(
+            json.loads(call.kwargs["body"]),
+            {"symbol": "FIRO_USDT", "side": "BUY", "type": "LIMIT", "amount": "3", "price": "0.55"},
+        )
+        self.assertEqual(
+            self.conn.request.call_args.args,
+            ("GET", "/api/v3/trade/openOrder/detail?orderId=32730&symbol=FIRO_USDT"),
+        )
+        self.assert_signatures()
+
+    def test_reject_inconsistent_metadata_balances_and_depth(self):
+        for change in (
+            {"symbols": [SYMBOL, SYMBOL]},
+            {"symbols": [dict(SYMBOL, status=True)]},
+            {"symbols": [dict(SYMBOL, tickSize="0.00001")]},
+            {"symbols": [dict(SYMBOL, quantityPrecision=-1)]},
+            {"symbols": [dict(SYMBOL, minQuantityBase="-1")]},
+            {"symbols": [dict(SYMBOL, limitMakerFee="-1")]},
+            {"symbols": [dict(SYMBOL, baseAsset="BTC")]},
+            {"orders": [NEW]},
+            {"depth": dict(DEPTH, asks=DEPTH["bids"])},
+            {"depth": dict(DEPTH, asks=[])},
+            {"depth": dict(DEPTH, symbol="BTC_USDT")},
+            {"balances": BALANCES[:1]},
+            {"balances": BALANCES * 2},
+            {"balances": [BALANCES[0], dict(BALANCES[1], freeze="-1")]},
+            {"clock": {"serverTime": True}},
+        ):
+            with self.subTest(change=change):
+                self.ready(**change)
+                with self.assertRaises(BiconomyError):
+                    self.client.preflight()
+                with self.assertRaises(BiconomyError):
+                    self.client.submit(BUY)
+                self.assertFalse(self.writes())
+
+    def test_send_guard_rechecks_stop_freshness_day_and_cooldown_after_tls(self):
+        for index, mode in enumerate(("stop", "age", "day", "cooldown")):
+            with self.subTest(mode=mode):
+
+                def after_tls(mode=mode):
+                    if mode == "stop":
+                        self.stop.set()
+                    elif mode == "cooldown":
+                        trade._defer(1)
+                    else:
+                        self.clock.return_value += 2 if mode == "age" else 0.2
+
+                self.ready(clock={"serverTime": EPOCH + DAY_MS - 100})
+                self.client.preflight()
+                ticket = replace(BUY, client_id=f"FD{index:024x}")
+                reserve(self.profile, ticket, self.entry.key)
+                self.conn.connect.side_effect = after_tls
+                with self.assertRaises(BiconomyError):
+                    self.client.submit(ticket)
+                self.assertFalse(self.client.post_attempted)
+                self.assertFalse(self.writes())
+                mark_unsent(self.profile, ticket)
+                self.stop.clear()
+
+    def test_stop_after_post_preserves_the_only_remote_identifier(self):
+        self.ready(NEW)
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        self.conn.request.side_effect = lambda *args, **kwargs: self.stop.set()
+        with self.assertRaisesRegex(BiconomyError, "stopped"):
+            self.client.submit(BUY)
+        self.assertTrue(self.client.post_attempted)
+        self.assertEqual(last_report(self.profile, BUY), OPEN)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_reject_unjournaled_orders_and_conflicting_range_ask(self):
+        self.ready()
+        self.client.preflight()
+        with self.assertRaises(TradingError):
+            self.client.submit(BUY)
+        self.assertFalse(self.writes())
+        self.prior()
+        self.ready(orders=[NEW])
+        self.client.preflight(allow=BUY)
+        for ticket in (BUY, replace(SELL, client_id=BUY.client_id), replace(SELL, price=BUY.price)):
+            with self.assertRaises(BiconomyError):
+                self.client.validate(ticket)
+        self.client.validate(SELL)
+        self.assertFalse(self.writes())
+
+    def test_range_checks_preserve_fills_and_account_totals(self):
+        self.prior()
+        self.ready(orders=[NEW])
+        with self.assertRaises(BookRejected) as error:
+            self.client.preflight(allow=BUY, bounds=(D("0.6"), D("0.7")))
+        self.assertEqual(error.exception.totals, (D("9.05"), D(16)))
+        self.ready(orders=[dict(NEW, id=9), PARTIAL])
+        with self.assertRaises(BiconomyError):
+            self.client.preflight(allow=BUY)
+        self.assertEqual(last_report(self.profile, BUY), FILLED_ONE)
+        self.assertFalse(self.writes())
+
+    def test_pair_maintenance_accepts_only_two_exact_unfilled_orders_and_never_rearms(self):
+        self.prior()
+        reserve(self.profile, SELL, self.entry.key, BUY)
+        reconcile(self.profile, SELL, replace(OPEN, order_id="32731"))
+        sell = dict(NEW, id=32731, side="SELL", price="0.56")
+        self.ready(orders=[sell, NEW])
+        self.client.preflight(resting=(BUY, SELL))
+        with self.assertRaises(BiconomyError):
+            self.client.submit(SELL)
+        for orders in ([NEW], [NEW, NEW], [NEW, dict(sell, id=7)]):
+            self.ready(orders=orders)
+            with self.subTest(orders=orders), self.assertRaises(BiconomyError):
+                self.client.preflight(resting=(BUY, SELL))
+            self.assertFalse(self.writes())
+        self.ready(orders=[PARTIAL, sell])
+        with self.assertRaises(trade.PartialFill):
+            self.client.preflight(resting=(BUY, SELL))
+        self.assertEqual(last_report(self.profile, BUY), FILLED_ONE)
+
+    def test_bad_totals_on_the_bid_do_not_hide_an_ask_execution(self):
+        self.prior()
+        reserve(self.profile, SELL, self.entry.key, BUY)
+        reconcile(self.profile, SELL, replace(OPEN, order_id="32731"))
+        sell = dict(PARTIAL, id=32731, side="SELL", price="0.56", filledTotal="0.56")
+        self.ready(orders=[dict(PARTIAL, filledTotal="0.90"), sell])
+        with self.assertRaisesRegex(BiconomyError, "open orders changed"):
+            self.client.preflight(resting=(BUY, SELL))
+        self.assertEqual(last_report(self.profile, BUY).filled, 1)
+        self.assertEqual(last_report(self.profile, SELL).filled, 1)
+        self.assertFalse(self.writes())
+
+    def test_acknowledged_order_can_be_recovered_when_status_read_fails(self):
+        self.ready(PARTIAL, TimeoutError())
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        with self.assertRaises(BiconomyError):
+            self.client.submit(BUY)
+        self.assertTrue(self.client.post_attempted)
+        self.assertEqual(last_report(self.profile, BUY), FILLED_ONE)
+        self.replies(CLOCK, 400103, HISTORY)
+        fresh = trade.Client(self.entry, self.stop, self.profile)
+        self.assertEqual(fresh.query(BUY), CLOSED)
+        self.assertEqual(
+            self.conn.request.call_args.args, ("GET", "/api/v3/trade/historyOrder/detail?orderId=32730")
+        )
+        self.assert_signatures()
+        self.assertFalse(self.writes())
+
+    def test_lost_ack_never_guesses_id_or_posts_symbol_cancel(self):
+        self.ready(TimeoutError())
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        with self.assertRaises(BiconomyError):
+            self.client.submit(BUY)
+        self.assertTrue(self.client.post_attempted)
+        self.assertIsNone(last_report(self.profile, BUY))
+        self.replies()
+        for operation in (self.client.query, self.client.cancel):
+            with self.assertRaisesRegex(TradingError, "No Biconomy order ID"):
+                operation(BUY)
+        self.conn.request.assert_not_called()
+        self.assertEqual(outstanding(self.profile), (BUY,))
+        self.ready()
+        with self.assertRaisesRegex(TradingError, "outstanding"):
+            self.client.preflight()
+        self.assertFalse(self.writes())
+
+    def test_stale_ack_with_identical_order_terms_is_not_assigned(self):
+        self.ready(dict(NEW, createTime=EPOCH - 10_000))
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        with self.assertRaises(BiconomyError):
+            self.client.submit(BUY)
+        self.assertIsNone(last_report(self.profile, BUY))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_exact_cancel_preserves_racing_fills_and_requires_history(self):
+        self.prior()
+        self.replies(CLOCK, NEW, CANCELED, TimeoutError())
+        with self.assertRaises(BiconomyError):
+            self.client.cancel(BUY)
+        self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+        (call,) = self.writes()
+        self.assertEqual(call.args, ("POST", "/api/v3/trade/cancelOrder"))
+        self.assertEqual(json.loads(call.kwargs["body"]), {"symbol": "FIRO_USDT", "orderId": 32730})
+        self.assert_signatures()
+        self.replies(CLOCK, PARTIAL, TimeoutError(), HISTORY)
+        self.assertEqual(self.client.cancel(BUY), CLOSED)
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_cannot_cancel_wrong_id_key_side_or_market(self):
+        self.prior()
+        for change in (
+            {"id": True},
+            {"id": 0},
+            {"id": "32730"},
+            {"id": 2**63},
+            {"id": 32731},
+            {"side": "SELL"},
+            {"symbol": "BTC_USDT"},
+            {"price": "0.5"},
+            {"type": "MARKET"},
+        ):
+            self.replies(CLOCK, dict(NEW, **change))
+            with self.subTest(change=change), self.assertRaises(BiconomyError):
+                self.client.cancel(BUY)
+            self.assertFalse(self.writes())
+        self.replies()
+        with self.assertRaises(TradingError):
+            trade.Client(Entry("different", self.entry.secret), self.stop, self.profile).cancel(BUY)
+        self.conn.request.assert_not_called()
+
+    def test_invalid_quote_does_not_discard_known_execution(self):
+        self.prior()
+        self.replies(CLOCK, dict(PARTIAL, filledTotal="0"))
+        with self.assertRaises(BiconomyError):
+            self.client.query(BUY)
+        self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+
+    def test_cancel_still_retires_exact_order_on_bad_totals_without_clearing_hold(self):
+        self.prior()
+        self.replies(CLOCK, dict(PARTIAL, filledTotal="0.90"), CANCELED)
+        with self.assertRaises(BiconomyError):
+            self.client.cancel(BUY)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+        self.replies(CLOCK, 400103, dict(HISTORY, filledAmount="0", filledTotal="0", fee="0"))
+        with self.assertRaises(BiconomyError):
+            self.client.query(BUY)
+        self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+
+    def test_per_order_totals_and_unknown_fees(self):
+        self.prior(CLOSED)
+        self.replies(CLOCK, HISTORY, [TRADE])
+        self.assertEqual(
+            self.client.fills(BUY, CLOSED),
+            (Fill("25503", EPOCH + 1, D("0.54"), D(1), D("0.54"), D("0.00054"), "UNKNOWN", False),),
+        )
+        self.assertEqual(
+            self.conn.request.call_args.args,
+            ("GET", "/api/v3/trade/orderTrades?orderId=32730&page=1&pageSize=100"),
+        )
+        self.assert_signatures()
+        self.assertFalse(self.writes())
+
+    def test_paginated_history_uses_the_same_order_id_and_rejects_duplicates_across_pages(self):
+        self.prior(CLOSED)
+        first = [dict(TRADE, id=1000 + i, amount="0.009", total="0.00486", fee="0") for i in range(100)]
+        last = dict(TRADE, amount="0.1", total="0.054")
+        self.replies(CLOCK, HISTORY, first, [last])
+        fills = self.client.fills(BUY, CLOSED)
+        self.assertEqual(len(fills), 101)
+        self.assertEqual(fills[0].fee_asset, "NONE")
+        self.assertEqual(
+            self.conn.request.call_args.args,
+            ("GET", "/api/v3/trade/orderTrades?orderId=32730&page=2&pageSize=100"),
+        )
+        self.replies(CLOCK, HISTORY, first, [dict(last, id=1000)])
+        with self.assertRaises(BiconomyError):
+            self.client.fills(BUY, CLOSED)
+
+    def test_exactly_one_thousand_trades_can_settle(self):
+        self.prior(CLOSED)
+        pages = [
+            [
+                dict(TRADE, id=1000 + page * 100 + i, amount="0.001", total="0.00054", fee="0.00000054")
+                for i in range(100)
+            ]
+            for page in range(10)
+        ]
+        self.replies(CLOCK, HISTORY, *pages)
+        self.assertEqual(len(self.client.fills(BUY, CLOSED)), 1000)
+
+    def test_session_holds_until_fee_verified_then_checks_actual_balances_and_turnover(self):
+        limits = live_limits.Limits(D(0), D(20), D(4), D(2))
+        plan = trading.Plan("Biconomy", "Limit buy", D(3), 1, D("0.4"), BUY.price, limits=limits)
+        filled = dict(
+            NEW, status="FILLED", filledAmount="3", filledTotal="1.62", left="0", fee="0.00162"
+        )
+        final = dict(filled, finishTime=EPOCH + 5)
+        row = dict(TRADE, amount="3", total="1.62", fee="0.00162")
+        self.ready(filled, final, CLOCK, final, [row])
+        session = trading.Session(self.profile, self.entry, plan, self.stop, lambda _: None)
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            session.run()
+        self.assertEqual(len(self.writes()), 1)
+        (ticket,) = outstanding(self.profile)
+        self.assertEqual(pending_fee(self.profile, ticket), D("0.00162"))
+        confirm_fee(self.profile, self.entry.key, ticket, "USDT")
+        self.assertFalse(outstanding(self.profile))
+        self.ready()
+        market = self.client.preflight()
+        with self.assertRaisesRegex(TradingError, "balances differ"):
+            live_limits.assess(self.profile, limits, market, (), market.fee, venue="Biconomy")
+        adjusted = replace(
+            market, firo=D(12), total_firo=D("12.05"), usdt=D("13.37838"), total_usdt=D("14.37838")
+        )
+        position = live_limits.assess(self.profile, limits, adjusted, (), market.fee, venue="Biconomy")
+        self.assertEqual(position.used, D("1.65"))  # limit value, not the more favorable execution
+
+    def test_fee_quantity_id_and_price_mismatches_block_settlement(self):
+        self.prior(FILLED_ONE)
+        for rows in (
+            [],
+            [TRADE, TRADE],
+            [dict(TRADE, id=0)],
+            [dict(TRADE, orderId=4)],
+            [dict(TRADE, price="0.59", total="0.59")],
+            [dict(TRADE, fee="0")],
+            [dict(TRADE, role="OTHER")],
+            [dict(TRADE, amount="0.5", total="0.27")],
+            [dict(TRADE, side="SELL")],
+            [dict(TRADE, time=EPOCH - 1)],
+        ):
+            self.replies(CLOCK, PARTIAL, rows)
+            with self.subTest(rows=rows), self.assertRaises(BiconomyError):
+                self.client.fills(BUY, FILLED_ONE)
+            self.assertFalse(self.writes())
+
+    def test_ordinary_polls_leave_clock_slots_for_both_cancellations(self):
+        for _ in range(3):
+            trade._budget("time", False)
+        with self.assertRaises(BiconomyError):
+            trade._budget("time", False)
+        for _ in range(2):
+            trade._budget("time", True)
+        with self.assertRaises(BiconomyError):
+            trade._budget("time", True)
+
+    def test_error_envelope_is_sanitized_and_429_blocks_next_request(self):
+        self.replies(429)
+        with self.assertRaises(BiconomyError) as err:
+            self.client.preflight()
+        self.assertNotIn(self.entry.secret, str(err.exception))
+        self.assertEqual(err.exception.retry_after, 1)
+        with self.assertRaises(BiconomyError):
+            self.client.server_ms()
+        self.conn.request.assert_called_once()
