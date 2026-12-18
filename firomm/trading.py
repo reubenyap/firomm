@@ -140,6 +140,26 @@ class Plan:
         if self.paired and not self.lower <= (market.bid + market.ask) / 2 <= self.upper:
             raise TradingError("Midpoint outside the confirmed range.")
 
+    def _slice_size(self, market, side, remaining):
+        step = market.rules.step
+        depth = market.bid_qty if side == "buy" else market.ask_qty
+        cap = min(self.clip, depth * self.participation / 100)
+        if self.target_firo is None:
+            return down(min(remaining, cap), step)
+        held = market.total_firo
+        if held is None:
+            raise TradingError("Need the total MEXC FIRO balance for inventory sizing.")
+        if side == "buy":
+            room = self.limits.max_firo - held
+            span = self.limits.max_firo - self.target_firo
+        else:
+            room = held - self.limits.min_firo
+            span = self.target_firo - self.limits.min_firo
+        # Clamp the scale to [0, 1]. Floor once in whole steps so a repeating
+        # room/span ratio cannot lose a step at an exact exchange boundary.
+        scaled = cap * max(ZERO, min(room, span))
+        return (min(remaining * span, scaled) // (step * span)) * step
+
     @accounting_precision
     def quotes(self, market, filled, elapsed):
         """Use a book excluding our quotes and balances before our own reservations."""
@@ -147,22 +167,13 @@ class Plan:
         self.cover(market, filled)
         rules = market.rules
         if self.paired:
-            skew = ZERO
-            if self.target_firo is not None:
-                held = market.total_firo
-                if held is None:
-                    raise TradingError("Need the total MEXC FIRO balance for inventory sizing.")
-                delta = held - self.target_firo
-                span = (
-                    self.limits.max_firo - self.target_firo
-                    if delta > 0
-                    else self.target_firo - self.limits.min_firo
-                )
-                skew = max(D(-1), min(D(1), delta / span))
-            bid, ask, buy_scale, sell_scale = prices(
-                (market.bid + market.ask) / 2, skew, ZERO, self.width, rules.tick
-            )
+            mid = (market.bid + market.ask) / 2
+            bid, ask, _, _ = prices(mid, ZERO, ZERO, self.width, rules.tick)
             bid, ask = min(bid, market.bid), max(ask, market.ask)
+            if self.venue == "MEXC":
+                # An ask paying fees in USDT must net strictly above the midpoint.
+                net_tick = rules.tick * (1 - self.fee_pct / 100)
+                ask = max(ask, (mid // net_tick + 1) * rules.tick)
             if not self.lower <= bid < ask <= self.upper:
                 raise TradingError("Both passive quotes must fit inside the confirmed range.")
         elif not self.manual:
@@ -174,14 +185,10 @@ class Plan:
             price = bid if side == "buy" else ask
             qty = self.total
             if not self.manual:
-                depth = market.bid_qty if side == "buy" else market.ask_qty
                 due = self.total
                 if not self.paired:
                     due *= min(D(1), D(int(elapsed) + CYCLE) / (60 * self.minutes))
-                cap = min(self.clip, depth * self.participation / 100)
-                if self.paired:
-                    cap *= buy_scale if side == "buy" else sell_scale
-                qty = down(min(due - filled[side], cap), rules.step)
+                qty = self._slice_size(market, side, due - filled[side])
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
                     return ()
             ticket = Ticket(
@@ -212,7 +219,7 @@ class Plan:
                 old.qty != new.qty
                 or old.side != new.side
                 or abs(new.price - old.price) * BP > old.price * self.tolerance_bp
-                or edge <= mid * self.fee_pct / 100
+                or edge <= max(mid, old.price) * self.fee_pct / 100
             ):
                 return False
             self.check_order(old, available)

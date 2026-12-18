@@ -66,7 +66,7 @@ The desk checks active orders about every 12 seconds and checks the range midpoi
 
 ### MEXC quote management
 
-For **Two-sided range**, each regular check compares the resting bid and ask with fresh quotes. FiroMM checks both IDs, subtracts its own size from depth, and rechecks fees, account totals and trading rules. It adds its own reserved funds back only for the comparison. Replacements require confirmed cancellation, settled fills and a fresh balance check.
+For **Two-sided range**, each regular check compares the resting bid and ask with fresh quotes. FiroMM checks both IDs, subtracts its own size from depth, and rechecks fees, account totals and trading rules. It adds its own reserved funds back only for the comparison. Replacements require confirmed cancellation, settled fills and a fresh balance check. The desk rounds a new ask up far enough to stay above the midpoint after deducting the fee ceiling from its proceeds. If that price exceeds the bracket, it cannot quote the pair.
 
 | Control | Effect |
 | --- | --- |

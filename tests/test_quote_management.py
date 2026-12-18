@@ -37,6 +37,63 @@ class QuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "balance"):
             plan.quotes(replace(BOOK, total_firo=None), EMPTY, 0)
 
+    def test_inventory_size_floors_only_after_scaling_in_whole_steps(self):
+        # At either boundary 22.08 * 2 / 24 is exactly 184 steps. Rounding
+        # the ratio first can lose a step and put the bid below 1 USDT.
+        size = D("22.08")
+        plan = replace(
+            PAIR,
+            limits=replace(LIMITS, min_firo=D(72)),
+            total=size,
+            clip=size,
+            target_firo=D(96),
+        )
+        for held, expected in (
+            ("118", (D("1.84"), size)),
+            ("118.000000000001", ()),
+            ("74", (size, D("1.84"))),
+            ("73.999999999999", (size, D("1.83"))),
+        ):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held), bid_qty=D(300), ask_qty=D(300))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual(tuple(t.qty for t in pair), expected)
+
+    def test_mexc_range_ask_covers_the_fee_on_proceeds_inside_the_bracket(self):
+        book = replace(BOOK, rules=replace(BOOK.rules, tick=D(".00001")), bid=D(".5488"), ask=D(".549"))
+        # The ordinary tick-rounded ask of .55 nets exactly the midpoint.
+        plan = replace(PAIR, width=D("20.01"))
+        mid = (book.bid + book.ask) / 2
+        self.assertEqual(D(".55") * (1 - book.fee), mid)
+        _, ask = plan.quotes(book, EMPTY, 0)
+        self.assertEqual(ask.price, D(".55001"))
+        self.assertGreater(ask.price * (1 - book.fee), mid)
+        with self.assertRaisesRegex(TradingError, "range"):
+            replace(plan, upper=D(".55")).quotes(book, EMPTY, 0)
+        self.assertEqual(replace(RANGE, width=plan.width).quotes(book, EMPTY, 0)[1].price, D(".55"))
+
+    def test_both_retention_and_second_leg_need_a_strict_fee_margin(self):
+        def book(mid):
+            return replace(
+                BOOK,
+                rules=replace(BOOK.rules, tick=D(".00001")),
+                bid=D(mid) - D(".0001"),
+                ask=D(mid) + D(".0001"),
+            )
+
+        plan = replace(PAIR, width=D(25))
+        for initial, moved, keep in (
+            (".54971", ".54999", False),  # .55109 ask nets .54998782 USDT
+            (".54862", ".54890", False),  # ask at break-even
+            (".54862", ".54889", True),
+            (".55028", ".55000", False),  # bid at break-even
+            (".55028", ".55001", True),
+        ):
+            with self.subTest(initial=initial, moved=moved):
+                pair = plan.quotes(book(initial), EMPTY, 0)
+                self.assertEqual(plan.retain(book(moved), EMPTY, pair), keep)
+                self.assertEqual(plan.retain(book(moved), EMPTY, pair, bid_only=True), keep)
+
     def test_options_are_bounded_and_previewed(self):
         for change in (
             {"max_age": 23},
