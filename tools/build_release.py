@@ -95,6 +95,26 @@ def smoke_test(executable, profile):
         raise RuntimeError("The packaged application failed to initialize its profile.")
 
 
+def check_windows_metadata(executable, version):
+    from PyInstaller.utils.win32 import versioninfo
+
+    resource = versioninfo.read_version_info_from_executable(str(executable))
+    expected = {
+        "ProductName": "Firo Market Maker",
+        "ProductVersion": version,
+        "FileVersion": version,
+        "OriginalFilename": "FiroMM.exe",
+    }
+    tables = [
+        table
+        for info in resource.kids
+        if isinstance(info, versioninfo.StringFileInfo)
+        for table in info.kids
+    ]
+    if len(tables) != 1 or not expected.items() <= {(s.name, s.val) for s in tables[0].kids}:
+        raise ValueError("The packaged executable does not match the Windows release metadata.")
+
+
 def main():
     version = release_version()
     target = {
@@ -144,6 +164,7 @@ def main():
             ):
                 raise RuntimeError("Unexpected Qt networking libraries in Windows archive.")
             executable = unpacked / "FiroMM/FiroMM.exe"
+            check_windows_metadata(executable, version)
         smoke_test(executable, work / "profile")
         output.parent.mkdir(exist_ok=True)
         archive.rename(output)

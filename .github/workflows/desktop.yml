@@ -47,6 +47,15 @@ jobs:
         run: uv run --locked --offline python -m unittest discover -v
       - name: Package, extract and launch
         run: uv run --locked --offline python tools/build_release.py
+      - name: Prepare third-party notices from the locked build
+        if: runner.os == 'Windows'
+        run: uv run --locked --offline python tools/release_notices.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          path: dist/THIRD-PARTY-NOTICES.txt
+          archive: false
+          if-no-files-found: error
       - name: Reserve the release filename for signed builds
         id: signing
         if: runner.os == 'Windows' && github.event_name == 'push' && github.ref_type == 'tag'
@@ -110,7 +119,7 @@ jobs:
           $archive = [IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
           $exe = Join-Path $env:RUNNER_TEMP 'FiroMM.exe'
           try {
-            $entries = @($archive.Entries | Where-Object FullName -EQ 'FiroMM/FiroMM.exe')
+            $entries = @($archive.Entries | Where-Object FullName -CEQ 'FiroMM/FiroMM.exe')
             if ($entries.Count -ne 1) { throw 'Expected exactly one FiroMM.exe.' }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe)
           } finally {
@@ -137,18 +146,27 @@ jobs:
     needs: [build, sign]
     if: >-
       !cancelled() && needs.build.result == 'success' &&
-      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+      (needs.sign.result == 'success' ||
+       (needs.sign.result == 'skipped' &&
+        (github.event_name != 'push' || github.ref_type != 'tag' || vars.SIGNPATH_ENABLED == 'false')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: FiroMM-*.zip
           merge-multiple: true
           skip-decompress: true
-      - name: Hash both tested archives
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.sign.result == 'success'
+        with:
+          path: source
+          persist-credentials: false
+      - name: Compare the signed ZIP with the tested build
+        if: needs.sign.result == 'success'
+        run: python3 source/tools/verify_windows.py Unsigned-FiroMM-Windows-x64.zip FiroMM-Windows-x64.zip
+      - name: Hash the tested archives and release notices
         run: |
-          sha256sum FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip > SHA256SUMS
+          sha256sum FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt > SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -186,4 +204,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Firo Market Maker $GITHUB_REF_NAME" \
             --notes "Real trading opens by default. Funded orders on MEXC or NonKYC require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
-            FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip SHA256SUMS
+            FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt SHA256SUMS

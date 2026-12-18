@@ -77,13 +77,13 @@ The Qt tests select the offscreen platform, run the actual single-writer worker 
 
 [GitHub Actions](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) runs the offline suite on Windows x64 and Apple silicon for pull requests to `main`, pushes to `main`, and version tags. For a one-off build, choose **Actions > Desktop builds > Run workflow** and select a branch. Each runner builds a native ZIP, extracts it and launches the packaged application offscreen with a disposable profile.
 
-Open a successful run and download `FiroMM-Windows-x64.zip`, `FiroMM-macOS-arm64.zip` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroMM-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroMM-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroMM.exe`. The Mac archive contains `FiroMM.app`.
+Open a successful run and download `FiroMM-Windows-x64.zip`, `FiroMM-macOS-arm64.zip`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroMM-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroMM-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroMM.exe`. The Mac archive contains `FiroMM.app`.
 
 To uninstall, quit the desk and delete the extracted Windows folder or Mac app. Your [local profile](docs/operator.md), encrypted vault, exports and recordings remain on disk. Back up anything you need before removing them separately. Deleting a local key does not revoke it on the exchange.
 
 ## Code signing policy
 
-**Current status.** Windows builds are unsigned while the project prepares its SignPath Foundation application. A checksum alone does not establish publisher identity. After approval, the credit for Windows releases signed through this program will be “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
+**Current status.** Windows builds are unsigned while our submitted SignPath Foundation application is under review. A checksum alone does not establish publisher identity. After approval, the credit for Windows releases signed through this program will be “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
 
 [@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroMM/FiroMM.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
 
@@ -91,9 +91,9 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.6.1` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+After the intended commit passes on `main`, push a version tag such as `v0.6.1` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
-With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. If any archive changes, regenerate `SHA256SUMS` and update the draft.
+With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. Only the maintainer can create version tags. They cannot be moved or deleted. Future releases are immutable after publication. Correct a published binary by releasing a new version.
 
 ### Build locally
 

@@ -1,8 +1,8 @@
 # Windows release signing
 
-The [code signing policy](../README.md#code-signing-policy) covers Firo Market Maker. The repository contains a Windows signing workflow. A SignPath Foundation application and approval are still required.
+The [code signing policy](../README.md#code-signing-policy) covers Firo Market Maker. The repository contains a Windows signing workflow. Our application has been submitted. Windows signing remains disabled pending Foundation approval.
 
-## Application preparation
+## Application record
 
 1. Review the [Foundation conditions](https://signpath.org/terms), including project reputation, licensing, source availability, manual approval and multi-factor authentication. Check redistribution terms and notices for the bundled Qt, Python and other dependencies. Confirm MFA on both accounts.
 2. Publish an initial release in the same portable Windows ZIP format that will be signed. With the repository variable `SIGNPATH_ENABLED` set to `false`, a version tag builds an explicitly unsigned draft. Review the exact archive, checksums, corresponding source and notices before publishing. Keep the **Code signing policy** link in the release notes. A CI artifact or unpublished draft does not establish a public release.
@@ -30,6 +30,10 @@ The [desktop workflow](https://github.com/reubenyap/firomm/actions/workflows/des
 4. Set [the repository variable](https://github.com/reubenyap/firomm/settings/variables/actions) `SIGNPATH_ENABLED` to `true` last. Keep it at repository level so the workflow can decide whether to start the signing job before accessing the protected environment.
 
 ## Release checks
+
+The Windows builder checks the product, version and original filename on the extracted executable before upload. It generates `THIRD-PARTY-NOTICES.txt` from the managed Windows Python distribution, locked wheels and project license. Review the list in `tools/release_notices.py` when dependencies change, including the notices for bundled native libraries. Check the draft before publication. Future releases lock assets and tags at publication.
+
+The read-only checksum job compares the original and returned ZIP contents when signing succeeds. Only the executable may change. A missing, duplicate, added or altered library blocks the draft. The signing and publication jobs do not run code from the checkout.
 
 Only version tag pushes request signing. Main, pull request and manual runs stay unsigned. The workflow keeps the signing input as `Unsigned-FiroMM-Windows-x64.zip`. Check the tag, commit, changes, artifact and workflow run in SignPath before approving. The action waits up to two hours for approval. A refusal, timeout, missing configuration or failed signature check blocks the draft. Investigate the failed step before retrying.
 
