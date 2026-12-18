@@ -284,6 +284,10 @@ class Client:
             payload = (raw + b"&" if raw else b"") + b"timestamp=" + stamp.encode()
             headers["X-API-KEY"] = self._entry.key
             headers["X-API-TIMESTAMP"] = stamp
+            if self._cancellation:
+                # Five seconds per request plus up to one second of clock lag.
+                # Placement keeps its tighter depth and UTC-day deadlines.
+                headers["X-API-RECV-WINDOW"] = "6000"
             headers["X-API-SIGN"] = hmac.digest(self._entry.secret.encode(), payload, "sha256").hex()
 
         options = {"error": BiconomyError, "defer_reads": _defer, "account_time": self._remaining}

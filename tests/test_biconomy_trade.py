@@ -509,6 +509,27 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assertIsNone(last_report(self.profile, BUY))
         self.assertEqual(len(self.writes()), 1)
 
+    def test_cancellation_window_covers_clock_sample_latency_only_during_cleanup(self):
+        self.prior()
+        self.replies(CLOCK, NEW)
+        self.client.query(BUY)
+        self.assertNotIn("X-API-RECV-WINDOW", self.conn.request.call_args.kwargs["headers"])
+        self.replies(CLOCK, NEW, CANCELED, HISTORY)
+        responses = self.response.read.side_effect
+
+        def delayed_read(*args):
+            if self.conn.request.call_count == 1:
+                self.advance(0.8)
+            return next(responses)
+
+        self.response.read.side_effect = delayed_read
+        self.client.cancel(BUY)
+        clock, detail, cancel, final = self.conn.request.call_args_list
+        self.assertNotIn("X-API-RECV-WINDOW", clock.kwargs["headers"])
+        for call in (detail, cancel, final):
+            self.assertEqual(call.kwargs["headers"]["X-API-RECV-WINDOW"], "6000")
+        self.assert_signatures()
+
     def test_exact_cancel_preserves_racing_fills_and_requires_history(self):
         self.prior()
         self.replies(CLOCK, NEW, CANCELED, TimeoutError())
