@@ -132,6 +132,16 @@ class Plan:
         elif not amount(self.limit):
             raise TradingError("Set a positive limit price.")
 
+    @accounting_precision
+    def check_fees(self, fills):
+        # A stale rate endpoint or rounding can make the actual fee higher.
+        # Keep the booked execution, but never authorize the next slice.
+        for fill in fills:
+            if fill.fee_asset in ("FIRO", "USDT"):
+                basis = fill.qty if fill.fee_asset == "FIRO" else fill.quote
+                if fill.fee > basis * self.fee_pct / 100:
+                    raise TradingError("The exchange charged more than the confirmed fee ceiling.")
+
     def check(self, market):
         if market.fee > self.fee_pct / 100:
             raise TradingError("The exchange fee exceeds the confirmed ceiling.")
@@ -374,13 +384,15 @@ def _settle(profile, entry, reports, *, possibly_live=False):
     if not reports:
         if possibly_live:
             raise TradingError(OPEN_WARNING)
-        return
+        return ()
+    settled = []
     venue = reports[0][0].venue
     failed = False
     for ticket, report in reports:
         try:
             fills = _client(ticket.venue, entry, Event(), profile).fills(ticket, report)
             reconcile(profile, ticket, report, fills=fills)
+            settled.extend(fills)
         except Exception:  # noqa: BLE001 - keep the reservation, try every order
             failed = True
     if possibly_live:
@@ -390,6 +402,7 @@ def _settle(profile, entry, reports, *, possibly_live=False):
         raise TradingError(f"Unresolved {venue} fills. Check trades and retry Check status.")
     if any(ticket.venue == "Biconomy" and pending_fee(profile, ticket) for ticket, _ in reports):
         raise TradingError("Verify the Biconomy fee currency before continuing.")
+    return settled
 
 
 def resolve(profile, entry, venue, *, cancel):
@@ -507,7 +520,8 @@ class Session:
 
     def _settle_reports(self, *, possibly_live=False):
         reports, self.reports = self.reports, []
-        _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
+        fills = _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
+        self.plan.check_fees(fills)
         return reports
 
     def _cleanup(self):
@@ -577,6 +591,7 @@ class Session:
                     continue
                 fills = client.fills(ticket, report)
                 reconcile(self.profile, ticket, report, fills=fills)
+                self.plan.check_fees(fills)
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
             if self.exposure and self.active and not self.is_set():

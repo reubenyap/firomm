@@ -614,6 +614,46 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertFalse(self.writes() or outstanding(profile))
         self.assertIn("1.62 USDT gross, fees 0.00324 USDT", history(profile))
 
+    def test_actual_fee_above_confirmed_ceiling_stops_buyback_before_next_slice(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        price = "0.54999"
+        plan = trading.Plan(
+            "NonKYC", "Buyback", D(6), 1, D(".2"), D(price), D(3), D(10), limits=RANGE.limits
+        )
+        closed = dict(FILLED, price=price)
+        gross = D(price) * 3
+        fee = gross * D(".006")  # The rate endpoint advertised only 0.2%.
+        trade_row = dict(
+            TRADE,
+            price=price,
+            quantity="3",
+            fee=str(fee),
+            totalWithFee=str(gross + fee),
+            triggeredBy="buy",
+        )
+        self.replies(
+            TIME,
+            INFO,
+            [],
+            [],
+            BALANCES,
+            FEES,
+            BOOK,
+            dict(closed, market=INFO["id"]),
+            TIME,
+            dict(closed, trades=[trade_row]),
+        )
+        with (
+            patch.object(trading, "new_id", return_value=BUY.client_id),
+            patch.object(self.stop, "wait", return_value=True) as wait,
+        ):
+            with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+                trading.Session(profile, self.entry, plan, self.stop, lambda _: None).run()
+            wait.assert_not_called()
+        self.assertEqual(len(self.writes()), 1)
+        self.assertFalse(outstanding(profile))
+        self.assertIn(f"fees {fee:f} USDT", history(profile))
+
     def test_smaller_active_order_restores_cancel_without_losing_previous_fill(self):
         profile = self.reserve_bid()
         closed = dict(

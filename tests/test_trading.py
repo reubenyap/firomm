@@ -92,6 +92,29 @@ class SessionTests(unittest.TestCase):
     def session(self, plan):
         return Session(self.profile, self.entry, plan, self.stop, Mock())
 
+    def test_partial_firo_fee_over_ceiling_starts_cleanup_at_first_poll(self):
+        client = self.clients["MEXC"].return_value
+        client.query.side_effect = lambda ticket: report(ticket, 1)
+        client.cancel.side_effect = lambda ticket: report(ticket, 1, terminal=True)
+
+        def charged(ticket, response):
+            (fill,) = fills(ticket, response)
+            return (replace(fill, fee=D(".0021"), fee_asset="FIRO"),)
+
+        client.fills.side_effect = charged
+        with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+            self.session(MANUAL).run()
+        self.assertEqual(self.now, trading.INTERVAL)
+        client.cancel.assert_called_once_with(client.submit.call_args.args[0])
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("fees 0.0021 FIRO", history(self.profile))
+
+    def test_actual_fee_ceiling_includes_exact_limit_in_each_asset(self):
+        fill = Fill("1", EPOCH, D(".50"), D(2), D(1), D(".002"), "USDT", True)
+        MANUAL.check_fees((fill, replace(fill, fee=D(".004"), fee_asset="FIRO")))
+        with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+            MANUAL.check_fees((replace(fill, fee=D(".00200001")),))
+
     def test_manual_limit_is_reserved_before_submission_and_runs_once(self):
         def submit(ticket):
             self.assertEqual(outstanding(self.profile, self.entry.key), (ticket,))
