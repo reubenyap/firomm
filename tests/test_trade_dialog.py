@@ -281,6 +281,93 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(restored.fields["daily_usdt"].text(), "75")
         self.clients["NonKYC"].assert_not_called()
 
+    def test_mexc_quote_options_are_optional_and_range_only(self):
+        d = self.dialog()
+        fields = [d.fields[name] for name in trade_dialog._QUOTE_OPTIONS]
+        self.assertTrue(d.private_updates.isVisible())
+        self.assertFalse(d.private_updates.isChecked() or any(f.isVisible() for f in fields))
+        self.configure(d, "Two-sided range")
+        self.assertTrue(all(f.isVisible() and not f.text() and f.placeholderText() for f in fields))
+        plan = d.read_plan()
+        self.assertEqual((plan.tolerance_bp, plan.max_age, plan.target_firo), (D(10), 180, None))
+        d.fields["tolerance_bp"].setText("0")
+        d.fields["max_age"].setText("24")
+        d.fields["target_firo"].setText("42.5")
+        d.private_updates.setChecked(True)
+        plan = d.read_plan()
+        self.assertEqual((plan.tolerance_bp, plan.max_age, plan.target_firo), (D(0), 24, D("42.5")))
+        self.assertTrue(plan.private_updates)
+        self.assertEqual(d.read_plan(test_order=True), replace(plan, private_updates=False))
+        self.configure(d, "Buyback")
+        self.assertFalse(
+            d.private_updates.isChecked() or any(f.isVisible() or f.text() for f in fields)
+        )
+        self.assertIsNone(d.read_plan().target_firo)
+        d.private_updates.setChecked(True)
+        d.exchange.setCurrentText("NonKYC")
+        self.configure(d, "Two-sided range")
+        self.assertFalse(d.private_updates.isChecked() or d.private_updates.isVisible())
+        self.assertFalse(d.read_plan().private_updates or any(f.isVisible() for f in fields))
+        for client in self.clients.values():
+            client.assert_not_called()
+
+    def test_invalid_quote_settings_fail_before_unlock(self):
+        d = self.dialog()
+        self.configure(d, "Two-sided range")
+        for field, value in (
+            ("max_age", "60.5"),
+            ("max_age", "23"),
+            ("max_age", "601"),
+            ("tolerance_bp", "NaN"),
+            ("tolerance_bp", "100.1"),
+            ("target_firo", "0"),
+            ("target_firo", "80"),
+        ):
+            with self.subTest(field=field, value=value):
+                d.fields[field].setText(value)
+                self.unlock(d, d.preview)
+                self.assertIsNone(d.control)
+                self.assertTrue(d.status.text())
+                d.fields[field].clear()
+        self.clients["MEXC"].assert_not_called()
+
+    def test_private_updates_are_per_session_and_require_trade_confirmation(self):
+        d = self.dialog()
+        self.configure(d, "Two-sided range")
+        with patch.object(trade_dialog, "Session") as session:
+            session.return_value.run.return_value = "Session ended."
+            d.private_updates.setChecked(True)
+            self.unlock(d, d.test_order)
+            self.wait(lambda: d.control is None)
+            self.assertFalse(d.private_updates.isChecked())
+            self.assertIn("Test accepted", d.status.text())
+            d.private_updates.click()
+            self.assertFalse(d.status.text())
+            d.fields["max_age"].setText("120")
+            d.fields["tolerance_bp"].setText("7.5")
+            d.fields["target_firo"].setText("40")
+            self.preview(d, "Two-sided range")
+            self.assertIn("7.5 bp", d.status.text())
+            self.assertIn("target 40 FIRO", d.status.text())
+            self.assertIn("REST checks continue", d.status.text())
+            self.assertFalse(d.private_updates.isEnabled())
+            self.assertEqual(d.findChild(QScrollArea).horizontalScrollBar().maximum(), 0)
+            self.assertGreater(d.private_updates.y(), d.limit_box.geometry().bottom())
+            minimum = d.fields["min_firo"]
+            self.assertGreaterEqual(minimum.height(), minimum.minimumSizeHint().height())
+            session.assert_not_called()
+            d.confirm.setText("TRADE NonKYC")
+            d.start.click()
+            self.assertFalse(d.control.confirm.is_set())
+            d.confirm.setText("TRADE MEXC")
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            session.assert_called_once()
+            plan = session.call_args.args[2]
+            self.assertTrue(plan.private_updates)
+            self.assertEqual(plan.max_age, 120)
+            self.assertFalse(d.private_updates.isChecked() or d.read_plan().private_updates)
+
     def test_mexc_confirmation_cannot_cross_into_another_utc_day(self):
         d = self.dialog()
         client = self.clients["MEXC"].return_value
@@ -689,8 +776,9 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(d.permission.isChecked() or d.phrase.text())
         d.permission.setChecked(True)
         d.phrase.setText(self.phrase)
+        d.private_updates.setChecked(True)
         QTest.keyClick(d.phrase, Qt.Key_F12)
-        self.assertFalse(d.phrase.text() or d.permission.isChecked())
+        self.assertFalse(d.phrase.text() or d.permission.isChecked() or d.private_updates.isChecked())
         self.configure(d, "Buyback")
         d.permission.setChecked(True)
         d.phrase.setText(self.phrase)

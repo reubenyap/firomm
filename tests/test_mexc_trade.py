@@ -643,6 +643,84 @@ class TradingTests(unittest.TestCase):
             limits=live_limits.Limits(D(50), D(150), D(100), D(5)),
         )
 
+    def test_range_check_strips_both_orders_and_cannot_arm_another_submission(self):
+        bid = replace(BUY, price=D(".5499"), maker=True)
+        ask = replace(SELL, price=D(".5501"))
+        pair = (bid, ask)
+        buy, sell = order(bid, orderId="bid"), order(ask, orderId="ask")
+        self.data["openOrders"] = [sell, buy]
+        before = self.data["depth"]
+        market = self.client.preflight(resting=pair)
+        self.assertEqual(market.bid_qty, D(before["bids"][0][1]) - bid.qty)
+        self.assertEqual(market.ask_qty, D(before["asks"][0][1]) - ask.qty)
+        with self.assertRaises(MexcError):
+            self.client.submit(ask)
+        for rows in (
+            [buy],
+            [sell, sell],
+            [buy, sell, sell],
+            [sell, dict(buy, orderId="bid", origQty="11")],
+        ):
+            api._recent.clear()
+            self.data["openOrders"] = rows
+            with self.assertRaises(MexcError):
+                self.client.preflight(resting=pair)
+        api._recent.clear()
+        self.data["openOrders"] = [sell, buy]
+        self.row["maxQuoteAmount"] = "1"
+        with self.assertRaisesRegex(MexcError, "price or value"):
+            self.client.preflight(resting=pair)
+        self.assertFalse(self.writes())
+
+    def test_resting_check_rejects_changed_ids_and_preserves_racing_fills(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        bid = replace(BUY, maker=True)
+        reserve(profile, bid, self.entry.key)
+        reconcile(profile, bid, Report("bid", D(0), False, "NEW"))
+        reserve(profile, SELL, self.entry.key, bid)
+        reconcile(profile, SELL, Report("ask", D(0), False, "NEW"))
+        self.data["openOrders"] = [order(bid, orderId="bid"), order(SELL, orderId="changed")]
+        with self.assertRaises(TradingError):
+            client.preflight(resting=(bid, SELL))
+        self.data["openOrders"][1] = order(
+            SELL, orderId="ask", status="PARTIALLY_FILLED", executedQty="1"
+        )
+        with self.assertRaisesRegex(MexcError, "partly filled"):
+            client.preflight(resting=(bid, SELL))
+        self.assertEqual(last_report(profile, SELL).filled, D(1))
+        self.assertFalse(can_verify(profile, SELL))
+        self.assertFalse(self.writes())
+
+    def test_inconsistent_pair_snapshot_keeps_each_identifiable_partial(self):
+        bid = replace(BUY, maker=True)
+        buy = order(bid, orderId="bid", status="PARTIALLY_FILLED", executedQty="1")
+        sell = order(SELL, orderId="ask", status="PARTIALLY_FILLED", executedQty="1")
+        for rows in (
+            [buy, sell],
+            [sell],
+            [None, sell],
+            [dict(buy, status="INVALID"), sell],
+            [dict(buy, orderId="changed"), sell],
+            [buy, sell, order()],
+            [sell, sell],
+        ):
+            with self.subTest(rows=rows), TemporaryDirectory() as td:
+                api._recent.clear()
+                profile = Path(td)
+                client = Client(self.entry, self.cancelled, profile)
+                reserve(profile, bid, self.entry.key)
+                reconcile(profile, bid, Report("bid", D(0), False, "NEW"))
+                reserve(profile, SELL, self.entry.key, bid)
+                reconcile(profile, SELL, Report("ask", D(0), False, "NEW"))
+                self.data["openOrders"] = rows
+                with self.assertRaises((MexcError, TradingError)):
+                    client.preflight(resting=(bid, SELL))
+                self.assertFalse(can_verify(profile, SELL))
+                self.assertEqual(last_report(profile, SELL).filled, 1)
+                self.assertEqual(last_report(profile, bid).filled, int(buy in rows))
+        self.assertFalse(self.writes())
+
     def test_newer_bid_fill_prevents_ask_even_when_account_totals_are_unchanged(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
 

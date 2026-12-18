@@ -453,12 +453,13 @@ class JournalTests(unittest.TestCase):
         for first, missing in ((True, False), (False, False), (False, True)):
             with self.subTest(second_preflight=first, missing_ask=missing), TemporaryDirectory() as td:
                 profile = Path(td)
-                self.client.preflight.side_effect = lambda allow=None, bounds=None, first=first: (
-                    cross((allow,), bounds) if allow and first else BOOK
-                )
-                self.client.prices.side_effect = lambda active, bounds, missing=missing: cross(
-                    active, bounds, own_ask_only=missing
-                )
+
+                def snapshot(allow=None, bounds=None, resting=(), first=first, missing=missing):
+                    if resting:
+                        return cross(resting, bounds, own_ask_only=missing)
+                    return cross((allow,), bounds) if allow and first else BOOK
+
+                self.client.preflight.side_effect = snapshot
                 with (
                     patch.object(Session, "_wait", return_value=True),
                     self.assertRaisesRegex(TradingError, "Daily loss"),

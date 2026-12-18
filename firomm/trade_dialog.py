@@ -148,6 +148,17 @@ _FIELDS = {
     "lower": "Range floor (USDT)",
     "upper": "Range ceiling (USDT)",
     "width": "Half-width (basis points)",
+    "tolerance_bp": "Refresh tolerance (bp)",
+    "max_age": "Maximum quote age (seconds)",
+    "target_firo": "Target FIRO held",
+}
+_QUOTE_OPTIONS = {
+    "tolerance_bp": ("10 (0 to 100)", "Allow this much price drift before replacing quotes."),
+    "max_age": ("180 (24 to 600)", "Refresh even unchanged quotes at this age."),
+    "target_firo": (
+        "Optional, between minimum and maximum FIRO",
+        "Reduce bid size above target or ask size below target. Leave blank for fixed sizing.",
+    ),
 }
 _LIMITS = {
     "min_firo": "Minimum FIRO held",
@@ -198,6 +209,7 @@ class TradeDialog(QDialog):
         inner = QVBoxLayout(pane)
         self.form = QWidget()
         form = QFormLayout(self.form)
+        form.setSizeConstraint(QFormLayout.SizeConstraint.SetMinimumSize)
         self.mode = QComboBox()
         self.mode.addItems(MODES)
         form.addRow("Strategy", self.mode)
@@ -210,6 +222,10 @@ class TradeDialog(QDialog):
             field.textChanged.connect(self._clear_test)
             if name in _FIELDS:
                 form.addRow(title, field)
+            if name in _QUOTE_OPTIONS:
+                placeholder, tip = _QUOTE_OPTIONS[name]
+                field.setPlaceholderText(placeholder)
+                field.setToolTip(tip)
         self.mode.currentIndexChanged.connect(self._select)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
@@ -218,8 +234,7 @@ class TradeDialog(QDialog):
         limits = QGridLayout(self.limit_box)
         limits.setContentsMargins(0, 0, 0, 0)
         caption = QLabel(
-            "MEXC limits are saved when the first order passes the checks. "
-            "You can only tighten them until the daily reset at midnight UTC."
+            "The first eligible order sets these limits. You can only tighten them until midnight UTC."
         )
         caption.setWordWrap(True)
         caption.setObjectName("muted")
@@ -230,6 +245,14 @@ class TradeDialog(QDialog):
             limits.addWidget(label, 1, column)
             limits.addWidget(self.fields[name], 2, column)
         form.addRow(self.limit_box)
+        self.private_updates = QCheckBox(
+            "Stream private orders and trades after TRADE MEXC\nREST checks continue."
+        )
+        self.private_updates.setToolTip(
+            "Use a private WebSocket for this session only. Tests, previews and recovery use REST."
+        )
+        self.private_updates.toggled.connect(self._clear_test)
+        form.addRow(self.private_updates)
         inner.addWidget(self.form)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
         self.details = QLabel()
@@ -314,6 +337,7 @@ class TradeDialog(QDialog):
         for field in self.fields.values():
             field.clear()
         self.limit_box.setVisible(venue == "MEXC")
+        self.private_updates.setVisible(venue == "MEXC")
         self._select()
         self.reset()
         if venue == "MEXC" and not self.preview.isHidden():
@@ -335,6 +359,7 @@ class TradeDialog(QDialog):
             return
         self.phrase.clear()
         self.permission.setChecked(False)
+        self.private_updates.setChecked(False)
         self.confirm.clear()
         self._clear_test()
         dialog = KeyDialog(self, self.profile, trading_slot(self.venue), "REAL")
@@ -345,6 +370,7 @@ class TradeDialog(QDialog):
 
     def _select(self):
         self._clear_test()
+        self.private_updates.setChecked(False)
         mode = self.mode.currentText()
         paired = mode == "Two-sided range"
         form = self.form.layout()
@@ -353,9 +379,12 @@ class TradeDialog(QDialog):
                 name in ("total", "minutes", "fee_pct")
                 or (name == "limit" and not paired)
                 or (name in ("lower", "upper", "width") and paired)
+                or (name in _QUOTE_OPTIONS and paired and self.venue == "MEXC")
                 or (name in ("clip", "participation") and not mode.startswith("Limit"))
             )
             form.setRowVisible(self.fields[name], visible)
+            if not visible and name in _QUOTE_OPTIONS:
+                self.fields[name].clear()
         total = self.fields["total"]
         title = "Total FIRO per side" if paired else _FIELDS["total"]
         form.labelForField(total).setText(title)
@@ -377,6 +406,7 @@ class TradeDialog(QDialog):
 
     def reset(self, message=""):
         recovery = self.order is not None
+        self.private_updates.setChecked(False)
         self.control = None
         self.timer.stop()
         self.close_button.setEnabled(True)
@@ -451,14 +481,23 @@ class TradeDialog(QDialog):
         def read(name):
             field = self.fields[name]
             value = field.text().strip()
-            pattern = r"[0-9]{1,4}" if name == "minutes" else r"[0-9]{1,12}(?:\.[0-9]{1,12})?"
+            integer = name in ("minutes", "max_age")
+            pattern = r"[0-9]{1,4}" if integer else r"[0-9]{1,12}(?:\.[0-9]{1,12})?"
             if not re.fullmatch(pattern, value):
-                raise TradingError(f"Enter a decimal number for {field.accessibleName()}.")
-            return int(value) if name == "minutes" else D(value)
+                kind = "whole" if integer else "decimal"
+                raise TradingError(f"Enter a {kind} number for {field.accessibleName()}.")
+            return int(value) if integer else D(value)
 
-        values = {name: read(name) for name in _FIELDS if not self.fields[name].isHidden()}
-        if self.venue == "MEXC" and not test_order:
-            values["limits"] = Limits(**{name: read(name) for name in _LIMITS})
+        values = {
+            name: read(name)
+            for name in _FIELDS
+            if not self.fields[name].isHidden()
+            and (name not in _QUOTE_OPTIONS or self.fields[name].text().strip())
+        }
+        if self.venue == "MEXC":
+            values["private_updates"] = not test_order and self.private_updates.isChecked()
+            if not test_order or "target_firo" in values:
+                values["limits"] = Limits(**{name: read(name) for name in _LIMITS})
         return Plan(self.venue, self.mode.currentText(), **values)
 
     def unlock(self):
@@ -610,6 +649,7 @@ class TradeDialog(QDialog):
         self.phrase.clear()
         self.confirm.clear()
         self.permission.setChecked(False)
+        self.private_updates.setChecked(False)
         if self.control:
             self.control.abort.set()
             self.start.hide()

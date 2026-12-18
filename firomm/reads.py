@@ -82,6 +82,22 @@ def read_json(open_connection, path, headers, *, error, defer_reads, account_tim
     return _request(open_connection, path, headers, error, defer_reads, account_time, "GET", None)
 
 
+def mexc_stream_request(open_connection, method, query, headers, *, error, defer_reads, account_time):
+    """Manage one private subscription without exposing an order route or listing keys."""
+    if method not in ("POST", "PUT", "DELETE"):
+        raise error("Unsupported MEXC stream operation.")
+    return _request(
+        open_connection,
+        "/api/v3/userDataStream?" + query,
+        headers,
+        error,
+        defer_reads,
+        account_time,
+        method,
+        None,
+    )
+
+
 def mexc_order_test(open_connection, query, headers, *, error, defer_reads, account_time, send_time):
     """Keep diagnostics on a fixed non-matching route, separate from order submission."""
     return _request(

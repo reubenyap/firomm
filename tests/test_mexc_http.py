@@ -15,9 +15,10 @@ from urllib.parse import parse_qs
 
 from firomm import mexc_http as api
 from firomm.mexc_http import _Connection
+from firomm.mexc_trade import Client
 from firomm.model import EPOCH
 from firomm.offline import client_tls, mexc_network, mexc_socket
-from firomm.reads import _LIMIT
+from firomm.reads import _LIMIT, mexc_stream_request, order_json
 from firomm.vault import Entry
 
 
@@ -164,6 +165,174 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(api.MexcError):
                 api.read_account(self.entry, Event())
             self.assertEqual(self.client.request.call_count, 2)
+
+    def stream_reply(self, value, **changes):
+        clock, info = fixtures(self.entry)[:2]
+        info["permissions"] += ",SPOT_DEAL_WRITE"
+        info.update(changes)
+        self.data = [clock, info, value]
+
+    def test_private_stream_signed_lifecycle_uses_only_its_key(self):
+        owner = Client(self.entry, Event())
+        key = os.urandom(32).hex()
+        for method in ("POST", "PUT", "DELETE"):
+            self.stream_reply({"listenKey": key})
+            original = None if method == "POST" else key
+            self.assertEqual(owner.listen_key(method, original), key)
+            self.assertFalse(owner.post_attempted)
+            clock, info, stream = self.client.request.call_args_list
+            self.assertEqual(clock.args, ("GET", "/api/v3/time"))
+            self.assertTrue(info.args[0] == "GET" and info.args[1].startswith("/api/v3/apiKeyInfo?"))
+            self.assertEqual(stream.args[0], method)
+            path, query = stream.args[1].split("?")
+            self.assertEqual(path, "/api/v3/userDataStream")
+            self.assertNotIn("body", stream.kwargs)
+            self.assertNotIn(self.entry.secret, str(stream))
+            self.assertEqual(stream.kwargs["headers"]["X-MEXC-APIKEY"], self.entry.key)
+            message, signature = query.split("&signature=")
+            self.assertEqual(
+                signature, hmac.digest(self.entry.secret.encode(), message.encode(), "sha256").hex()
+            )
+            params = parse_qs(message)
+            self.assertGreaterEqual(int(params.pop("timestamp")[0]), EPOCH)
+            self.assertEqual(params.pop("recvWindow"), ["5000"])
+            self.assertEqual(params, {"listenKey": [key]} if original else {})
+            self.client.reset_mock()
+        self.assertEqual(sum(weight for _, weight in api._recent), 9)
+        with self.assertRaises(api.MexcError):
+            owner.listen_key("DELETE", key)
+        self.client.request.assert_not_called()
+
+    def test_private_stream_rechecks_authority_and_only_manages_issued_key(self):
+        owner = Client(self.entry, Event())
+        key = os.urandom(32).hex()
+        other = os.urandom(32).hex()
+        self.stream_reply({"listenKey": key})
+        owner.listen_key("POST")
+        self.client.reset_mock()
+        for method, value in (
+            ("GET", None),
+            ("POST", None),
+            ("POST", key),
+            ("PUT", None),
+            ("PUT", other),
+            ("DELETE", None),
+            ("DELETE", other),
+            ("DELETE", key + "&all=true"),
+        ):
+            with self.assertRaises(api.MexcError):
+                owner.listen_key(method, value)
+        with self.assertRaises(api.MexcError):
+            Client(self.entry, Event()).listen_key("DELETE", key)
+        self.client.request.assert_not_called()
+        for method in ("POST", "PUT", "DELETE"):
+            for changes in (
+                {"permissions": "SPOT_ACCOUNT_READ,SPOT_DEAL_READ"},
+                {"permissions": "SPOT_ACCOUNT_READ,SPOT_DEAL_READ,SPOT_DEAL_WRITE,SPOT_WITHDRAW_WRITE"},
+                {"accessKey": sample().key},
+                {"remainingValidity": 0},
+            ):
+                self.client.reset_mock()
+                self.stream_reply({"listenKey": key}, **changes)
+                with self.assertRaises(api.MexcError):
+                    if method == "POST":
+                        Client(self.entry, Event()).listen_key("POST")
+                    else:
+                        owner.listen_key(method, key)
+                self.assertEqual(
+                    [call.args[0] for call in self.client.request.call_args_list], ["GET", "GET"]
+                )
+
+    def test_private_stream_does_not_trust_unexpected_or_changed_keys(self):
+        owner = Client(self.entry, Event())
+        key = os.urandom(32).hex()
+        for value in (
+            None,
+            [key],
+            "x",
+            key + "?",
+            key + "\n",
+            self.entry.key,
+            self.entry.secret,
+            key * 5,
+        ):
+            self.stream_reply({"listenKey": value})
+            with self.assertRaises(api.MexcError) as raised:
+                owner.listen_key("POST")
+            for part in (self.entry.key, self.entry.secret, key):
+                self.assertNotIn(part, str(raised.exception))
+        self.stream_reply({"listenKey": key, "code": 400})
+        with self.assertRaises(api.MexcError):
+            owner.listen_key("POST")
+        self.stream_reply({"listenKey": key})
+        owner.listen_key("POST")
+        for method in ("PUT", "DELETE"):
+            self.stream_reply({"listenKey": os.urandom(32).hex()})
+            with self.assertRaises(api.MexcError):
+                owner.listen_key(method, key)
+        self.stream_reply({"listenKey": key})
+        owner.listen_key("DELETE", key)
+
+    def test_stream_and_order_routes_are_disjoint(self):
+        for method in ("POST", "PUT", "DELETE"):
+            with self.assertRaises(api.MexcError):
+                order_json(
+                    api._open,
+                    "/api/v3/userDataStream",
+                    {},
+                    error=api.MexcError,
+                    account_time=None,
+                    defer_reads=None,
+                    method=method,
+                )
+        with self.assertRaises(api.MexcError):
+            mexc_stream_request(
+                api._open, "GET", "", {}, error=api.MexcError, account_time=None, defer_reads=None
+            )
+        self.client.request.assert_not_called()
+
+    def test_stream_timeout_sanitizes_private_url_and_never_retries(self):
+        owner = Client(self.entry, Event())
+        key = os.urandom(32).hex()
+        self.stream_reply({"listenKey": key})
+        owner.listen_key("POST")
+        self.client.reset_mock()
+
+        def timeout(method, path, **kwargs):
+            if method == "PUT":
+                raise TimeoutError(path)
+
+        self.client.request.side_effect = timeout
+        self.stream_reply({"listenKey": key})
+        with self.assertRaises(api.MexcError) as raised:
+            owner.listen_key("PUT", key)
+        self.assertNotIn(key, str(raised.exception))
+        self.assertNotIn("signature", str(raised.exception))
+        self.assertEqual(
+            [call.args[0] for call in self.client.request.call_args_list], ["GET", "GET", "PUT"]
+        )
+        self.stream_reply({"listenKey": key})
+        owner.listen_key("DELETE", key)
+
+    def test_hint_poll_budget_reserves_cancel_history_and_stream_maintenance(self):
+        with patch.object(api, "time") as clock:
+            clock.monotonic.return_value = 10
+            for count in (True, 0, 3):
+                self.assertFalse(api.can_poll_orders(count))
+            api._recent.extend(((0, 49), (1, 151)))
+            self.assertTrue(api.can_poll_orders(2))
+            self.assertEqual(list(api._recent), [(0, 49), (1, 151)])
+            api._budget(1)
+            self.assertFalse(api.can_poll_orders(2))
+            self.assertTrue(api.can_poll_orders(1))
+            api._budget(22)
+            self.assertTrue(api.can_poll_orders(1))
+            api._budget(1)
+            self.assertFalse(api.can_poll_orders(1))
+            clock.monotonic.return_value = 11
+            self.assertTrue(api.can_poll_orders(2))
+            api.defer_reads(10)
+            self.assertFalse(api.can_poll_orders(1))
 
     def test_fixed_public_request_allowlist(self):
         self.assertEqual(set(api._PUBLIC), {"time", "depth", "exchangeInfo", "defaultSymbols"})

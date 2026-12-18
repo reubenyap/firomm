@@ -28,7 +28,7 @@ from .mexc_feed import _rules
 from .mexc_http import MexcError
 from .model import MAX_FEED_AGE
 from .offline import mexc_network
-from .reads import _amount, _when, mexc_order_test, order_json, read_json
+from .reads import _amount, _when, mexc_order_test, mexc_stream_request, order_json, read_json
 from .risk import accounting_precision
 
 _PERMISSIONS = {"SPOT_ACCOUNT_READ", "SPOT_DEAL_READ", "SPOT_DEAL_WRITE"}
@@ -111,20 +111,27 @@ def _book(rules, data):
     return venues.Mexc(allow_snapshot=True).ingest(data, 0)
 
 
+class OperationCanceled(MexcError):
+    """A cooperative stop requested by the session, distinct from a timeout."""
+
+
 class Client:
-    """One worker owns this client. A successful preflight permits at most one POST."""
+    """One worker owns this client. A successful preflight permits at most one order POST."""
 
     def __init__(self, entry, cancelled, profile=None):
         self._profile = profile
         self._entry = entry
         self._cancelled = cancelled
         self._ready = None
+        self._listen_key = None
         self.post_attempted = False
 
     def _remaining(self):
         left = 25 - (time.monotonic() - self._start)
-        if self._cancelled.is_set() or not 0 < left <= 25:
-            raise MexcError("MEXC order operation canceled or timed out.")
+        if not 0 < left <= 25:
+            raise MexcError("MEXC order operation timed out.")
+        if self._cancelled.is_set():
+            raise OperationCanceled("MEXC order operation canceled.")
         return left
 
     def _day_left(self):
@@ -176,6 +183,37 @@ class Client:
         if not 0 <= self._synced - self._start <= 1:
             raise MexcError("MEXC server time check was too slow.")
         self._day_left()
+
+    def listen_key(self, method, key=None):
+        """Only renew or close the private stream this client created."""
+        if method == "POST" and key is None and self._listen_key is None:
+            params = {}
+        elif method in ("PUT", "DELETE") and type(key) is str and key == self._listen_key:
+            params = {"listenKey": key}
+        else:
+            raise MexcError("Invalid MEXC private stream operation.")
+        with self._operation():
+            query, headers = self._sign(params)
+            reply = mexc_stream_request(
+                api._open,
+                method,
+                query,
+                headers,
+                error=MexcError,
+                defer_reads=api.defer_reads,
+                account_time=self._remaining,
+            )
+            value = reply.get("listenKey")
+            if (
+                type(value) is not str
+                or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", value)
+                or set(reply) != {"listenKey"}
+                or (key is not None and value != key)
+                or any(part in value for part in (self._entry.key, self._entry.secret))
+            ):
+                raise MexcError("Unexpected MEXC private stream response.")
+            self._listen_key = None if method == "DELETE" else value
+            return value
 
     def server_ms(self):
         """Verify the current exchange day without accessing account data."""
@@ -317,13 +355,22 @@ class Client:
             return book.bids[0][0], book.asks[0][0]
 
     @accounting_precision
-    def preflight(self, allow=None, bounds=None):
+    def preflight(self, allow=None, bounds=None, *, resting=()):
         with self._operation():
             self._check_sync()
             if allow is not None:
                 _check_ticket(allow)
                 if allow.side != "buy":
                     raise MexcError("Only the bot's resting buy may accompany a MEXC sell.")
+            if resting:
+                if (
+                    allow is not None
+                    or len(resting) != 2
+                    or {t.side for t in resting} != {"buy", "sell"}
+                ):
+                    raise MexcError("Expected both resting MEXC range orders.")
+                for ticket in resting:
+                    _check_ticket(ticket)
             rules, info = self._market_rules()
             _rules(self._signed("GET"), info)
             account = self._get("account")
@@ -341,24 +388,12 @@ class Client:
                 asset = row["asset"]
                 if asset in funds and row.get("available") is not None:
                     funds[asset] = min(funds[asset], _amount(row["available"]))
-            orders = self._get("openOrders")
-            if allow is None:
-                clear = orders == []
-            elif isinstance(orders, list) and len(orders) == 1:
-                row = orders[0]
-                bid = _order(row, allow, self._entry)
-                clear = not bid.terminal
-                if clear:
-                    self._report(row, allow, bid, remember=True)
-                    if bid.filled:
-                        # The account read can precede a fill visible here.
-                        raise MexcError("Range bid partly filled before the ask. Check MEXC fills.")
-            else:
-                clear = False
-            if not clear:
-                raise MexcError("Resolve all other FIRO/USDT orders on MEXC before trading.")
+            active = (allow,) if allow else resting
+            self._check_open(active)
             self._price_limits(info["symbols"][0])
-            book = outside_book(self._depth(rules), (allow,) if allow else (), bounds)
+            for ticket in active:
+                self._check_limits(ticket)
+            book = outside_book(self._depth(rules), active, bounds)
             bid, bid_qty = book.bids[0]
             ask, ask_qty = book.asks[0]
             market = Market(
@@ -375,8 +410,49 @@ class Client:
                 server_ms=self._timestamp(),
             )
             self._day_left()
-            self._ready = market, allow
+            # A maintenance check can never authorize another submission.
+            if not resting:
+                self._ready = market, allow
             return market
+
+    def _check_open(self, active):
+        rows = self._get("openOrders")
+        if not isinstance(rows, list):
+            raise MexcError("Missing MEXC open orders.")
+        # A fill on either side can race the account read. Preserve every
+        # identifiable observation, even if another row invalidates the set.
+        expected = {t.client_id: t for t in active}
+        verified = set()
+        conflict = None
+        partial = False
+        for row in rows:
+            try:
+                ticket = expected.get(row.get("clientOrderId"))
+                if ticket is None:
+                    continue
+                observed = _order(row, ticket, self._entry)
+                if observed.terminal:
+                    if observed.filled:
+                        self._report(
+                            row,
+                            ticket,
+                            replace(observed, terminal=False, status="Check status"),
+                            remember=True,
+                        )
+                    continue
+                self._report(row, ticket, observed, remember=True)
+                verified.add(ticket.client_id)
+                partial |= bool(observed.filled)
+            except TradingError as exc:
+                conflict = exc
+            except (AttributeError, KeyError, TypeError, ArithmeticError, ValueError):
+                continue
+        if conflict:
+            raise conflict
+        if len(rows) != len(active) or verified != expected.keys():
+            raise MexcError("Resolve all other FIRO/USDT orders on MEXC before trading.")
+        if partial:
+            raise MexcError("Range order partly filled during the MEXC check. Check fills.")
 
     def _report(self, row, ticket, order, *, remember=False):
         try:
@@ -409,6 +485,10 @@ class Client:
         buy = ticket.side == "buy"
         if allow and (buy or ticket.price <= allow.price or ticket.client_id == allow.client_id):
             raise MexcError("Refusing a conflicting MEXC order.")
+        self._check_limits(ticket)
+
+    def _check_limits(self, ticket):
+        buy = ticket.side == "buy"
         if (
             ticket.price * ticket.qty > self._max
             # MEXC excludes LIMIT_MAKER buys from bidMultiplierUp.

@@ -1,8 +1,4 @@
-"""Public-only subset of https://github.com/mexcdevelop/websocket-proto.
-
-Build the three public wire schemas from their documented field numbers. No
-account, order, or other market message has a descriptor in this pool.
-"""
+"""Disjoint public and private subsets of https://github.com/mexcdevelop/websocket-proto."""
 
 from google.protobuf.descriptor_pb2 import FieldDescriptorProto as Field
 from google.protobuf.descriptor_pb2 import FileDescriptorProto
@@ -112,3 +108,59 @@ def depth_frame(push):
             "asks": [{"price": r.price, "quantity": r.quantity} for r in delta.asks],
         },
     }
+
+
+ORDERS = "spot@private.orders.v3.api.pb"
+EXECUTIONS = "spot@private.deals.v3.api.pb"
+
+
+def _private_wrapper():
+    # Use an independent pool. Only the channel, symbol and event identity
+    # needed to wake REST reconciliation are decoded, never balances or prices.
+    schema = FileDescriptorProto(name="mexc_private.proto", syntax="proto3")
+    order = schema.message_type.add(name="Order")
+    order.field.add(number=1, name="id", type=Field.TYPE_STRING)
+    order.field.add(number=2, name="clientId", type=Field.TYPE_STRING)
+    order.field.add(number=15, name="status", type=Field.TYPE_INT32)
+    deal = schema.message_type.add(name="Deal")
+    deal.field.add(number=7, name="tradeId", type=Field.TYPE_STRING)
+    deal.field.add(number=9, name="orderId", type=Field.TYPE_STRING)
+    push = schema.message_type.add(name="PrivatePush")
+    push.field.add(number=1, name="channel", type=Field.TYPE_STRING)
+    push.field.add(number=3, name="symbol", type=Field.TYPE_STRING)
+    push.field.add(number=6, name="sendTime", type=Field.TYPE_INT64)
+    push.field.add(number=304, name="privateOrders", type=Field.TYPE_MESSAGE, type_name="Order")
+    push.field.add(number=306, name="privateDeals", type=Field.TYPE_MESSAGE, type_name="Deal")
+    desc = DescriptorPool().Add(schema)
+    return GetMessageClass(desc.message_types_by_name["PrivatePush"])
+
+
+_PrivatePush = _private_wrapper()
+
+
+def order_changed(raw: bytes):
+    """Request a FIRO/USDT status check. Never use a stream payload as a fill."""
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_FRAME:
+        raise ValueError("Invalid MEXC private frame size")
+    try:
+        push = _PrivatePush.FromString(raw)
+    except DecodeError:
+        raise ValueError("Malformed MEXC private frame") from None
+    if (
+        not push.symbol
+        or push.sendTime <= 0
+        or push.channel not in (ORDERS, EXECUTIONS)
+        or push.HasField("privateOrders") != (push.channel == ORDERS)
+        or push.HasField("privateDeals") != (push.channel == EXECUTIONS)
+    ):
+        raise ValueError("Unexpected private channel")
+    if push.symbol != SYMBOL:
+        return False
+    if push.channel == ORDERS:
+        order = push.privateOrders
+        if not (order.id or order.clientId) or order.status not in (1, 2, 3, 4, 5):
+            raise ValueError("Invalid private order")
+        return order.status != 1  # The initial placement is already checked via REST.
+    if not push.privateDeals.orderId or not push.privateDeals.tradeId:
+        raise ValueError("Invalid private trade")
+    return True

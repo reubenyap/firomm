@@ -30,6 +30,8 @@ _PRIVATE = {
 _lock = Lock()
 _recent = deque()
 _retry_at = 0.0
+_WINDOW = 10
+_CAPACITY = 200
 
 
 class MexcError(ReadError):
@@ -47,15 +49,27 @@ def _budget(weight):
     # Shared per-process ceiling, including reconnects and account refreshes.
     with _lock:
         now = time.monotonic()
-        while _recent and _recent[0][0] <= now - 10:
+        while _recent and _recent[0][0] <= now - _WINDOW:
             _recent.popleft()
-        if now < _retry_at or sum(w for _, w in _recent) + weight > 200:
+        if now < _retry_at or sum(w for _, w in _recent) + weight > _CAPACITY:
             raise MexcError(
                 "MEXC requests paused. Wait before retrying.",
                 status=429,
                 retry_after=max(1, int(_retry_at - now) + 1),
             )
         _recent.append((now, weight))
+
+
+def can_poll_orders(count):
+    """Check spare capacity for an optional private-stream wakeup without spending it."""
+    if type(count) is not int or count not in (1, 2):
+        return False
+    # Per ticket, leave room for a status read (4), cancel and verify (7),
+    # and fill history (12). One listen-key operation takes another 3.
+    with _lock:
+        now = time.monotonic()
+        used = sum(w for at, w in _recent if at > now - _WINDOW)
+        return now >= _retry_at and used + count * (4 + 7 + 12) + 3 <= _CAPACITY
 
 
 class _Connection(HTTPSConnection):

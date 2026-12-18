@@ -36,8 +36,10 @@ def disallowed_reference(node, filename=None):
         name = node.value
     else:
         return False
-    if name == "mexc_order_test":
+    if name in {"mexc_order_test", "mexc_stream_request"}:
         return filename != "mexc_trade.py"
+    if name == "listen_key":
+        return filename != "mexc_private.py"
     return name in {"__import__", "import_module", "modules", "QProcess", "QDesktopServices"}
 
 
@@ -98,16 +100,22 @@ for network, dial, host, other_dial, other_host in (
             with self.subTest(source=source):
                 self.assertTrue(any(map(disallowed_reference, ast.walk(ast.parse(source)))))
 
-    def test_order_test_helper_belongs_to_mexc_trading_only(self):
+    def test_mexc_transport_helpers_belong_to_trading_only(self):
         for source in (
             "from .reads import mexc_order_test as check",
             "from . import reads; reads.mexc_order_test()",
             "getattr(reads, 'mexc_order_test')",
+            "from .reads import mexc_stream_request as request",
+            "reads.mexc_stream_request()",
+            "getattr(reads, 'mexc_stream_request')",
         ):
             with self.subTest(source=source):
                 tree = ast.parse(source)
                 self.assertTrue(any(disallowed_reference(n, "engine.py") for n in ast.walk(tree)))
                 self.assertFalse(any(disallowed_reference(n, "mexc_trade.py") for n in ast.walk(tree)))
+        tree = ast.parse("client.listen_key('POST')")
+        self.assertTrue(any(disallowed_reference(n, "trading.py") for n in ast.walk(tree)))
+        self.assertFalse(any(disallowed_reference(n, "mexc_private.py") for n in ast.walk(tree)))
 
     def test_desktop_imports(self):
         # The execution engine has no transports or access to API credentials.
@@ -139,6 +147,12 @@ for network, dial, host, other_dial, other_host in (
             "PySide6",
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
+        stream_imports = {
+            ("trading.py", "mexc_http"): {"can_poll_orders"},
+            ("mexc_private.py", "mexc_trade"): {"Client"},
+            ("mexc_private.py", "mexc_http"): {"defer_reads", "MexcError"},
+            ("mexc_private.py", "mexc_feed"): {"_control"},
+        }
 
         def check_module(name, path):
             if name in {
@@ -152,6 +166,7 @@ for network, dial, host, other_dial, other_host in (
                 "nonkyc_http.py": {"http.client", "hmac"},
                 "nonkyc_feed.py": {"websockets.sync.client", "websockets.exceptions"},
                 "mexc_feed.py": {"websockets.sync.client", "websockets.exceptions"},
+                "mexc_private.py": {"logging", "websockets.sync.client", "websockets.exceptions"},
                 "mexc_wire.py": {
                     "google.protobuf.descriptor_pb2",
                     "google.protobuf.descriptor_pool",
@@ -193,8 +208,16 @@ for network, dial, host, other_dial, other_host in (
                         self.assertEqual(path.name, "trade_dialog.py")
                     if "trade_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
+                    if "mexc_private" in modules:
+                        self.assertEqual(path.name, "trading.py")
                     if {"order_json", "_request"} & modules:
                         self.assertIn(path.name, ("mexc_trade.py", "nonkyc_trade.py"))
+                    if isinstance(node, ast.ImportFrom) and (
+                        allowed := stream_imports.get((path.name, node.module))
+                    ):
+                        self.assertEqual(node.level, 1)
+                        self.assertLessEqual({item.name for item in node.names}, allowed)
+                        continue
                     for prefix in ("mexc", "nonkyc"):
                         trade = f"{prefix}_trade.py"
                         if f"{prefix}_trade" in modules:
@@ -217,6 +240,7 @@ for network, dial, host, other_dial, other_host in (
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     if (path.name, node.value) in {
                         ("mexc_feed.py", "wss://wbs-api.mexc.com/ws"),
+                        ("mexc_private.py", "wss://wbs-api.mexc.com/ws"),
                         ("nonkyc_feed.py", "wss://ws.nonkyc.io"),
                         ("nonkyc_http.py", "https://api.nonkyc.io"),
                     }:

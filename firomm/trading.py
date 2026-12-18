@@ -20,6 +20,8 @@ from .execution import (
     reserve,
     validate_ticket,
 )
+from .mexc_http import can_poll_orders
+from .mexc_private import PrivateStream
 from .model import LIVE_VENUES
 from .reads import ReadError
 from .risk import BP, ZERO, accounting_precision, down, up
@@ -47,6 +49,10 @@ class Plan:
     upper: D = ZERO
     width: D = ZERO
     limits: live_limits.Limits | None = None
+    private_updates: bool = False
+    tolerance_bp: D = D(10)
+    max_age: int = 180
+    target_firo: D | None = None
 
     @property
     def manual(self):
@@ -79,6 +85,25 @@ class Plan:
     def __post_init__(self):
         if self.venue not in LIVE_VENUES or self.mode not in MODES:
             raise TradingError("Choose a supported spot venue and strategy.")
+        if type(self.private_updates) is not bool or (self.private_updates and self.venue != "MEXC"):
+            raise TradingError("Private order updates require MEXC.")
+        if not (
+            isinstance(self.tolerance_bp, D)
+            and self.tolerance_bp.is_finite()
+            and (self.tolerance_bp == 0 or amount(self.tolerance_bp))
+            and self.tolerance_bp <= 100
+        ):
+            raise TradingError("Set refresh tolerance between 0 and 100 bp.")
+        if type(self.max_age) is not int or not 24 <= self.max_age <= 600:
+            raise TradingError("Set maximum quote age between 24 and 600 seconds.")
+        if self.target_firo is not None and not (
+            self.venue == "MEXC"
+            and self.paired
+            and isinstance(self.limits, live_limits.Limits)
+            and amount(self.target_firo)
+            and self.limits.min_firo < self.target_firo < self.limits.max_firo
+        ):
+            raise TradingError("Set a target strictly between the MEXC inventory limits.")
         if type(self.minutes) is not int or not 1 <= self.minutes <= 1440:
             raise TradingError("Enter a whole number of minutes from 1 to 1,440.")
         if not amount(self.total) or not amount(self.fee_pct) or self.fee_pct > 1:
@@ -117,12 +142,26 @@ class Plan:
 
     @accounting_precision
     def quotes(self, market, filled, elapsed):
-        """Only compute a reference with no outstanding orders, before placing either leg."""
+        """Use a book excluding our quotes and balances before our own reservations."""
         self.check(market)
         self.cover(market, filled)
         rules = market.rules
         if self.paired:
-            bid, ask, _, _ = prices((market.bid + market.ask) / 2, ZERO, ZERO, self.width, rules.tick)
+            skew = ZERO
+            if self.target_firo is not None:
+                held = market.total_firo
+                if held is None:
+                    raise TradingError("Need the total MEXC FIRO balance for inventory sizing.")
+                delta = held - self.target_firo
+                span = (
+                    self.limits.max_firo - self.target_firo
+                    if delta > 0
+                    else self.target_firo - self.limits.min_firo
+                )
+                skew = max(D(-1), min(D(1), delta / span))
+            bid, ask, buy_scale, sell_scale = prices(
+                (market.bid + market.ask) / 2, skew, ZERO, self.width, rules.tick
+            )
             bid, ask = min(bid, market.bid), max(ask, market.ask)
             if not self.lower <= bid < ask <= self.upper:
                 raise TradingError("Both passive quotes must fit inside the confirmed range.")
@@ -139,9 +178,10 @@ class Plan:
                 due = self.total
                 if not self.paired:
                     due *= min(D(1), D(int(elapsed) + CYCLE) / (60 * self.minutes))
-                qty = down(
-                    min(due - filled[side], self.clip, depth * self.participation / 100), rules.step
-                )
+                cap = min(self.clip, depth * self.participation / 100)
+                if self.paired:
+                    cap *= buy_scale if side == "buy" else sell_scale
+                qty = down(min(due - filled[side], cap), rules.step)
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
                     return ()
             ticket = Ticket(
@@ -150,6 +190,33 @@ class Plan:
             self.check_order(ticket, market)
             result.append(ticket)
         return tuple(result)
+
+    @accounting_precision
+    def retain(self, market, filled, pair, *, bid_only=False):
+        """Compare intact maker orders to a fresh plan without spending locked funds."""
+        bid, ask = pair
+        # Add back only our own reservations, exclusively for comparison.
+        # Another submission always requires a fresh authorization snapshot.
+        available = replace(
+            market,
+            firo=min(market.total_firo, market.firo + (ZERO if bid_only else ask.qty)),
+            usdt=min(market.total_usdt, market.usdt + bid.price * bid.qty),
+        )
+        planned = self.quotes(available, filled, 0)
+        if not planned:
+            return False
+        mid = (market.bid + market.ask) / 2
+        for old, new in zip(pair, planned, strict=True):
+            edge = mid - old.price if old.side == "buy" else old.price - mid
+            if (
+                old.qty != new.qty
+                or old.side != new.side
+                or abs(new.price - old.price) * BP > old.price * self.tolerance_bp
+                or edge <= mid * self.fee_pct / 100
+            ):
+                return False
+            self.check_order(old, available)
+        return True
 
     @accounting_precision
     def check_order(self, ticket, market):
@@ -179,6 +246,8 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, ini
             # whether even one tradable slice can fit the proposed policy.
             eventual = plan.quotes(market, filled, plan.minutes * 60)
             if not eventual:
+                if plan.target_firo is not None:
+                    raise TradingError("Inventory sizing or depth leaves a quote below the minimum.")
                 raise TradingError("Order cap or visible depth is below the exchange minimum.")
             if check_limits and not plan.paired:
                 (ticket,) = eventual
@@ -214,6 +283,11 @@ def preview(plan, market, profile=None):
         limits.append(f"Sell up to {plan.total:f} FIRO")
     if risk:
         limits.append(risk.summary(market.bid))
+    if plan.venue == "MEXC" and plan.paired:
+        target = "" if plan.target_firo is None else f" / target {plan.target_firo:f} FIRO"
+        limits.append(f"Refresh beyond {plan.tolerance_bp:f} bp or at {plan.max_age}s{target}")
+    if plan.private_updates:
+        limits.append("Private MEXC updates enabled for this session. REST checks continue.")
     quotes = "  /  ".join(f"{t.side} {t.qty:f} at {t.price:f}" for t in orders)
     return (
         f"{plan.venue}   /   {plan.mode}   /   {plan.minutes} min\n"
@@ -327,22 +401,58 @@ class Session:
         self.midnight = None
         self.bounds = (plan.lower, plan.upper) if plan.paired else None
         self.started = None
+        self.quote_until = None
+        self.stream = None
 
     def _client(self, stop):
         return _client(self.plan.venue, self.entry, stop, self.profile)
 
     def is_set(self):
-        if self.midnight is not None and time.monotonic() >= self.midnight:
-            return True
-        return self.stop.is_set() or (
-            self.started is not None and time.monotonic() - self.started >= self.plan.minutes * 60
+        now = time.monotonic()
+        return (
+            self.stop.is_set()
+            or (self.midnight is not None and now >= self.midnight)
+            or (self.quote_until is not None and now >= self.quote_until)
+            or (self.started is not None and now - self.started >= self.plan.minutes * 60)
         )
 
+    def _early_check(self):
+        # A private message is only a wake-up signal. Use the signed status
+        # lookup for identity and quantities, even on duplicates or reconnect.
+        self.stream.changed.clear()
+        for ticket in tuple(self.active.values()):
+            report = self._client(self).query(ticket)
+            self._observe(ticket, report)
+            if report.filled and not self.plan.manual:
+                return False  # cancel remaining size before settling the cycle
+        return bool(self.active)
+
     def _wait(self):
-        remaining = self.plan.minutes * 60 - (time.monotonic() - self.started)
+        if self.is_set():
+            return False
+        now = time.monotonic()
+        until = min(now + INTERVAL, self.started + self.plan.minutes * 60)
         if self.midnight is not None:
-            remaining = min(remaining, self.midnight - time.monotonic())
-        return not self.stop.wait(min(INTERVAL, max(remaining, 0))) and not self.is_set()
+            until = min(until, self.midnight)
+        if self.quote_until is not None:
+            until = min(until, self.quote_until)
+        # Coalesce bursts into at most one extra status pass. A stream cannot
+        # postpone normal polling, spend cancellation capacity or skip cooldown.
+        watch = self.stream and len(self.active) == len(self.plan.sides)
+        while watch and not self.is_set() and now < until:
+            if self.stream.changed.is_set() and can_poll_orders(len(self.active)):
+                if not self._early_check():
+                    return False
+                break
+            if self.stop.wait(min(0.25, until - now)):
+                return False
+            now = time.monotonic()
+        if self.stop.wait(max(0, until - time.monotonic())):
+            return False
+        if self.quote_until is not None and time.monotonic() >= self.quote_until:
+            self.notify("Maximum quote age reached. Canceling the pair.")
+            return False
+        return not self.is_set()
 
     def _record(self, ticket, report):
         reconcile(self.profile, ticket, report)
@@ -380,12 +490,24 @@ class Session:
         if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
             raise TradingError("Range crossed. Stopping both quotes.")
 
+    def _retain_pair(self):
+        pair = tuple(self.active.values())
+        market = self._preflight(self._client(self), resting=pair, bounds=self.bounds)
+        self.exposure.check(market.bid, profile=self.profile)
+        if (market.total_firo, market.total_usdt) != (self.exposure.firo, self.exposure.usdt):
+            raise TradingError("MEXC balances changed while quoting. Check fills and transfers.")
+        if not self.plan.retain(market, self.filled, pair):
+            self.notify("The planned prices or sizes changed. Canceling the pair.")
+            return False
+        self.notify(f"Keeping both MEXC quotes. Bid {pair[0].price:f} / ask {pair[1].price:f}.")
+        return True
+
     def _rest(self):
         polls = 0
         partials = {}
         while self.active and self._wait():
             polls += 1
-            if not self.plan.manual and polls >= 2:
+            if not self.plan.manual and self.quote_until is None and polls >= 2:
                 return
             if self.plan.paired and not self.exposure:
                 self._mark()
@@ -400,11 +522,19 @@ class Session:
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
             if self.exposure and self.active and not self.is_set():
+                if self.quote_until is not None and not partials and len(self.active) == 2:
+                    if not self._retain_pair():
+                        return
+                    continue
                 # A completed order leaves active even when it filled at
                 # submission. Settle it before marking the other side.
                 for ticket, report in self._settle_reports():
                     self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
                 self._mark()
+                if self.quote_until is not None:
+                    # A fill changes inventory and exposure. Never leave a lone
+                    # quote hanging or refill it before both sides reconcile.
+                    return
 
     def _observe(self, ticket, result):
         self._record(ticket, result)
@@ -455,25 +585,29 @@ class Session:
                     return
                 if self.exposure:
                     if allow is None:
-                        # The bid already filled. Check its exact settlement before
-                        # authorizing a sale against the new account snapshot.
+                        # The bid filled before the ask. Reconcile the new
+                        # holdings, then replan instead of selling alone.
                         self.exposure = live_limits.assess(
                             self.profile,
                             self.plan.limits,
                             market,
-                            (ticket,),
+                            (),
                             self.plan.fee_pct / 100,
                             commit=True,
                         )
-                    else:
-                        # Locked funds are included. A change can be a racing
-                        # partial fill or external account activity. Cancel first.
-                        if (market.total_firo, market.total_usdt) != (
-                            self.exposure.firo,
-                            self.exposure.usdt,
-                        ):
-                            raise TradingError("MEXC balances changed before the ask. Check fills.")
-                        self.exposure.check(market.bid, profile=self.profile)
+                        self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
+                        return
+                    # Locked funds are included. A change can be a racing
+                    # partial fill or external account activity. Cancel first.
+                    if (market.total_firo, market.total_usdt) != (
+                        self.exposure.firo,
+                        self.exposure.usdt,
+                    ):
+                        raise TradingError("MEXC balances changed before the ask. Check fills.")
+                    self.exposure.check(market.bid, profile=self.profile)
+                    if not self.plan.retain(market, self.filled, orders, bid_only=True):
+                        self.notify("The book changed before the ask. Canceling the bid.")
+                        return
                 self.plan.check_order(ticket, market)
             if self.plan.venue == "MEXC":
                 client.validate(ticket)
@@ -483,6 +617,8 @@ class Session:
             if self.is_set():
                 mark_unsent(self.profile, ticket)
                 return
+            if self.exposure and self.plan.paired and not self.active:
+                self.quote_until = time.monotonic() + self.plan.max_age
             self.active[ticket.client_id] = ticket
             try:
                 result = client.submit(ticket)
@@ -502,9 +638,26 @@ class Session:
         if self.plan.venue == "MEXC" and not isinstance(self.plan.limits, live_limits.Limits):
             raise TradingError("Set daily and inventory limits for MEXC.")
         self.started = time.monotonic()
+        if self.plan.private_updates and not self.is_set():
+            self.stream = PrivateStream(self.entry, self.stop, self.notify)
+        try:
+            if self.stream:
+                self.stream.start()
+            return self._run()
+        finally:
+            if self.stream:
+                self.stream.close()
+
+    def _run(self):
         while not self.is_set():
             try:
                 self._cycle()
+            except mexc_trade.OperationCanceled:
+                # Age can expire during a signed check, not just while waiting.
+                # Cleanup must confirm both orders before a new cycle can start.
+                if self.quote_until is None or time.monotonic() < self.quote_until:
+                    raise
+                self.notify("Maximum quote age reached. Canceling the pair.")
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -512,6 +665,7 @@ class Session:
                     self.exposure.check(exc.bid, profile=self.profile)
                 raise
             finally:
+                self.quote_until = None
                 self._cleanup()
             if self.plan.manual or any(
                 self.filled[side] >= self.plan.total for side in self.plan.sides

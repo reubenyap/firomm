@@ -1,0 +1,330 @@
+"""MEXC range maintenance and optional private wakeups with a simulated clock."""
+
+import unittest
+from dataclasses import replace
+from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock, patch
+
+from firomm import trading
+from firomm.execution import TradingError, outstanding, pending
+from firomm.trading import Session, preview
+from firomm.vault import Entry
+from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, report
+
+PAIR = replace(RANGE, venue="MEXC", limits=LIMITS)
+EMPTY = {"buy": D(0), "sell": D(0)}
+
+
+class QuoteTests(unittest.TestCase):
+    def test_inventory_only_reduces_the_side_adding_to_imbalance(self):
+        plan = replace(PAIR, target_firo=D(80))
+        for held, expected in ((40, (4, 2)), (80, (4, 4)), (100, (2, 4)), (116, ()), (120, ())):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual(tuple(t.qty for t in pair), expected)
+                if pair:
+                    self.assertEqual([t.price for t in pair], [D(".5445"), D(".5555")])
+        # Total includes locked FIRO. Until a smaller clip is due, size down
+        # from the depth cap, without ever increasing either leg.
+        thin = replace(BOOK, firo=D(20), bid_qty=D("37.55"))
+        bid, ask = plan.quotes(thin, EMPTY, 0)
+        self.assertEqual((bid.qty, ask.qty), (D("1.87"), D(4)))
+        self.assertEqual(plan.quotes(BOOK, {"buy": D("4.1"), "sell": D(0)}, 0)[0].qty, D("1.9"))
+        with self.assertRaisesRegex(TradingError, "balance"):
+            plan.quotes(replace(BOOK, total_firo=None), EMPTY, 0)
+
+    def test_options_are_bounded_and_previewed(self):
+        for change in (
+            {"max_age": 23},
+            {"max_age": 601},
+            {"max_age": D(60)},
+            {"tolerance_bp": D("NaN")},
+            {"tolerance_bp": D("-0.1")},
+            {"tolerance_bp": D(101)},
+            {"target_firo": D(0)},
+            {"target_firo": D(120)},
+            {"target_firo": D("NaN")},
+            {"target_firo": D(70), "limits": None},
+            {"private_updates": 1},
+        ):
+            with self.subTest(change=change), self.assertRaises(TradingError):
+                replace(PAIR, **change)
+        for plan in (MANUAL, RANGE):
+            with self.assertRaises(TradingError):
+                replace(plan, target_firo=D(80), limits=LIMITS)
+        with self.assertRaises(TradingError):
+            replace(RANGE, private_updates=True)
+        plan = replace(PAIR, private_updates=True, target_firo=D(80), max_age=60, tolerance_bp=D(0))
+        with patch.object(trading, "PrivateStream") as stream:
+            summary = preview(plan, BOOK)
+            stream.assert_not_called()
+        for term in ("0 bp", "60s", "target 80 FIRO", "Private MEXC", "buy 2", "sell 4"):
+            self.assertIn(term, summary)
+
+    def test_drift_size_and_fee_independently_invalidate_the_pair(self):
+        pair = PAIR.quotes(BOOK, EMPTY, 0)
+        small = replace(BOOK, bid=D(".5500"), ask=D(".5502"))
+        self.assertTrue(PAIR.retain(small, EMPTY, pair))
+        self.assertFalse(replace(PAIR, tolerance_bp=D(0)).retain(small, EMPTY, pair))
+        self.assertTrue(replace(PAIR, tolerance_bp=D(0)).retain(BOOK, EMPTY, pair))
+        self.assertFalse(PAIR.retain(replace(BOOK, bid_qty=D(30)), EMPTY, pair))
+        self.assertFalse(PAIR.retain(replace(BOOK, bid=D(".5509"), ask=D(".5511")), EMPTY, pair))
+        # Price drift fits the widest tolerance but the fee ceiling consumes the edge.
+        broad = replace(PAIR, tolerance_bp=D(100))
+        self.assertFalse(broad.retain(replace(BOOK, bid=D(".545"), ask=D(".5452")), EMPTY, pair))
+        with self.assertRaisesRegex(TradingError, "fee"):
+            PAIR.retain(replace(BOOK, fee=D(".003")), EMPTY, pair)
+
+    def test_only_our_reservations_are_available_for_comparison(self):
+        pair = PAIR.quotes(BOOK, EMPTY, 0)
+        tight = replace(BOOK, firo=D(2), usdt=PAIR.buy_cost(PAIR.total) - pair[0].price * pair[0].qty)
+        self.assertTrue(PAIR.retain(tight, EMPTY, pair))
+        with self.assertRaisesRegex(TradingError, "FIRO"):
+            PAIR.retain(replace(tight, firo=D(1)), EMPTY, pair)
+        with self.assertRaisesRegex(TradingError, "USDT"):
+            PAIR.retain(replace(tight, usdt=tight.usdt - D(".01")), EMPTY, pair)
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = Path(self.enterContext(TemporaryDirectory()))
+        self.now = 0
+        self.stop = Event()
+        self.events = []
+        self.entry = Entry("fixture", "fixture")
+        clock = self.enterContext(patch.object(trading, "time"))
+        clock.monotonic.side_effect = lambda: self.now
+        self.enterContext(patch.object(self.stop, "wait", side_effect=self.wait))
+        self.enterContext(patch("socket.socket", side_effect=AssertionError))
+        self.enterContext(patch("socket.getaddrinfo", side_effect=AssertionError))
+        self.private = self.enterContext(patch.object(trading, "PrivateStream"))
+        self.hint = Event()
+        self.private.return_value.changed = self.hint
+        self.budget = self.enterContext(patch.object(trading, "can_poll_orders", return_value=True))
+        self.client = Mock()
+        self.enterContext(patch.dict(trading.CLIENTS, {"MEXC": lambda *args: self.client}))
+        self.client.preflight.return_value = BOOK
+        self.client.prices.return_value = BOOK.bid, BOOK.ask
+        self.client.submit.side_effect = report
+        self.client.query.side_effect = report
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+        self.client.fills.side_effect = fills
+
+    def wait(self, seconds):
+        self.now += seconds
+        return self.stop.is_set()
+
+    def session(self, plan=PAIR):
+        return Session(self.profile, self.entry, plan, self.stop, self.events.append)
+
+    def test_unchanged_quotes_retain_ids_until_age_then_reconcile_before_replacing(self):
+        orders = []
+
+        def submit(ticket):
+            orders.append((self.now, ticket))
+            self.assertIn(ticket, outstanding(self.profile))
+            return report(ticket)
+
+        self.client.submit.side_effect = submit
+        self.session(replace(PAIR, max_age=61)).run()
+        self.assertEqual([at for at, _ in orders], [0, 0, 73, 73])
+        self.assertEqual(self.now, 120)
+        self.assertEqual(len({t.client_id for _, t in orders}), 4)
+        self.assertEqual([c.args[0] for c in self.client.cancel.call_args_list], [t for _, t in orders])
+        checks = [
+            c.kwargs["resting"] for c in self.client.preflight.call_args_list if "resting" in c.kwargs
+        ]
+        self.assertEqual(
+            checks, [tuple(t for _, t in orders[:2])] * 5 + [tuple(t for _, t in orders[2:])] * 3
+        )
+        self.assertIsNone(pending(self.profile))
+        self.private.assert_not_called()
+
+    def test_age_during_status_check_cleans_up_and_requotes(self):
+        session = self.session(replace(PAIR, max_age=24, minutes=1))
+        real = trading.mexc_trade.Client(self.entry, session, self.profile)
+
+        def query(ticket):
+            if self.now == 12:
+                real._start = self.now
+                self.now = 25
+                real._remaining()
+            return report(ticket)
+
+        self.client.query.side_effect = query
+        with patch.object(trading.mexc_trade, "time", trading.time):
+            session.run()
+        self.assertEqual(self.now, 60)
+        self.assertEqual(self.client.submit.call_count, 4)
+        self.assertEqual(self.client.cancel.call_count, 4)
+        self.assertIsNone(pending(self.profile))
+
+    def test_timeout_at_quote_expiry_still_halts(self):
+        session = self.session(replace(PAIR, max_age=24))
+        real = trading.mexc_trade.Client(self.entry, session, self.profile)
+
+        def query(ticket):
+            real._start = self.now
+            self.now += 26
+            real._remaining()
+
+        self.client.query.side_effect = query
+        with (
+            patch.object(trading.mexc_trade, "time", trading.time),
+            self.assertRaisesRegex(trading.mexc_trade.MexcError, "timed out"),
+        ):
+            session.run()
+        self.assertEqual(self.client.submit.call_count, 2)
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertIsNone(pending(self.profile))
+
+    def test_repricing_waits_for_confirmation_of_both_cancellations(self):
+        moved = replace(BOOK, ask=D(".5521"), bid=D(".5519"))
+        self.client.preflight.side_effect = [BOOK, BOOK, moved]
+        self.client.cancel.side_effect = lambda t: report(t, terminal=t.side == "buy")
+        with self.assertRaisesRegex(TradingError, "may still be live"):
+            self.session().run()
+        self.assertEqual(self.now, 12)
+        self.assertEqual(self.client.submit.call_count, 2)
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertEqual(pending(self.profile).side, "sell")
+
+    def test_immediate_bid_fill_requires_a_new_plan_before_selling(self):
+        updated = replace(
+            BOOK,
+            bid=D(".5550"),
+            ask=D(".5552"),
+            firo=D(104),
+            total_firo=D(104),
+            usdt=D("97.822"),
+            total_usdt=D("97.822"),
+        )
+        self.client.preflight.side_effect = [BOOK, updated]
+        self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        session = self.session()
+        with patch.object(session, "_wait", return_value=False):
+            session.run()
+        self.client.submit.assert_called_once()
+        self.client.fills.assert_called_once()
+        self.assertEqual(session.exposure.firo, D(104))
+        self.assertEqual(session.exposure.orders, ())
+        self.assertIsNone(pending(self.profile))
+
+    def test_slow_second_preflight_cannot_submit_after_bid_expires(self):
+        def delay(allow=None, bounds=None):
+            if allow:
+                self.now = 25
+            return BOOK
+
+        def cancel(t):
+            self.stop.set()
+            return report(t, terminal=True)
+
+        self.client.preflight.side_effect = delay
+        self.client.cancel.side_effect = cancel
+        self.session(replace(PAIR, max_age=24)).run()
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once_with(self.client.submit.call_args.args[0])
+        self.assertIsNone(pending(self.profile))
+
+    def test_recheck_new_depth_before_sending_ask(self):
+        self.client.preflight.side_effect = [BOOK, replace(BOOK, bid_qty=D(30))]
+        self.client.cancel.side_effect = lambda t: report(t)
+        with self.assertRaises(TradingError):
+            self.session().run()
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once()
+        self.assertEqual(pending(self.profile).side, "buy")
+
+    def test_balance_drift_stops_both_legs(self):
+        self.client.preflight.side_effect = [BOOK, BOOK, replace(BOOK, total_firo=D(101))]
+        with self.assertRaisesRegex(TradingError, "balances changed"):
+            self.session().run()
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertIsNone(pending(self.profile))
+
+    def test_retention_does_not_bypass_measured_loss(self):
+        self.client.preflight.side_effect = [BOOK, BOOK, replace(BOOK, bid=D(".44"), ask=D(".58"))]
+        with self.assertRaisesRegex(TradingError, "Daily loss"):
+            self.session().run()
+        self.assertEqual(self.client.cancel.call_count, 2)
+        with self.assertRaisesRegex(TradingError, "Daily loss"):
+            preview(PAIR, BOOK, self.profile)
+
+    def test_partial_ends_pair_and_cannot_hang_or_refill_early(self):
+        self.client.query.side_effect = lambda t: report(t, int(t.side == "sell"))
+
+        def cancel(ticket):
+            self.stop.set()
+            return report(ticket, int(ticket.side == "sell"), terminal=True)
+
+        self.client.cancel.side_effect = cancel
+        session = self.session()
+        session.run()
+        self.assertEqual(self.now, 12)
+        self.assertEqual(session.filled["sell"], 1)
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertIsNone(pending(self.profile))
+
+    def test_private_hints_only_accelerate_authoritative_reads(self):
+        times = []
+
+        def query(t):
+            times.append(self.now)
+            self.hint.set()
+            return report(t, t.qty, terminal=True) if self.now == 12 else report(t)
+
+        self.hint.set()
+        self.client.query.side_effect = query
+        session = self.session(replace(MANUAL, private_updates=True))
+        session.run()
+        self.assertEqual(times, [0, 12])
+        self.assertEqual(session.filled["buy"], MANUAL.total)
+        self.client.fills.assert_called_once()
+        self.client.submit.assert_called_once()
+        self.private.return_value.start.assert_called_once()
+        self.private.return_value.close.assert_called_once()
+        self.assertIsNone(pending(self.profile))
+
+    def test_stream_can_never_use_reserved_cancel_budget(self):
+        self.hint.set()
+        self.budget.return_value = False
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+        self.session(replace(MANUAL, private_updates=True)).run()
+        self.assertEqual(self.now, 12)
+        self.client.query.assert_called_once()
+
+    def test_early_fill_cancels_before_history_and_disconnects_after_cleanup(self):
+        self.hint.set()
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+
+        def cancel(t):
+            self.private.return_value.close.assert_not_called()
+            self.stop.set()
+            return report(t, terminal=True)
+
+        self.client.cancel.side_effect = cancel
+        session = self.session(replace(PAIR, private_updates=True))
+        session.run()
+        self.assertEqual(session.filled["buy"], 4)
+        self.assertEqual(self.now, 0)
+        self.assertEqual([c[0] for c in self.client.method_calls][-3:], ["query", "cancel", "fills"])
+        self.private.return_value.close.assert_called_once()
+        self.assertIsNone(pending(self.profile))
+
+    def test_private_updates_cannot_restart_after_uncertain_cancellation(self):
+        self.hint.set()
+        self.client.query.side_effect = TradingError("Lookup failed")
+        self.client.cancel.side_effect = TradingError("No final status")
+        plan = replace(PAIR, private_updates=True)
+        with self.assertRaisesRegex(TradingError, "may still be live"):
+            self.session(plan).run()
+        self.private.return_value.close.assert_called_once()
+        with self.assertRaisesRegex(TradingError, "Resolve"):
+            self.session(plan).run()
+        self.private.assert_called_once()
+        self.assertEqual(len(outstanding(self.profile)), 2)
