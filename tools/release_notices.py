@@ -1,6 +1,7 @@
 """Generate the shared release notices offline on the Windows build runner."""
 
 import platform
+import subprocess
 import sys
 import tomllib
 from importlib.metadata import distribution
@@ -31,14 +32,14 @@ def qt_notice(name):
     return f"{package.name} {package.version}    {expression}"
 
 
-def main():
+def main(commit):
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
     header = f"""Firo Market Maker {version}
 Third-party notices
 
 These notices accompany the portable Windows x64 and macOS arm64 builds.
 The project source, locked dependency versions and build instructions are at
-https://github.com/reubenyap/firomm/tree/v{version}
+https://github.com/reubenyap/firomm/tree/{commit}
 
 The following texts come from CPython and the project's locked Python
 packages, including build tools. Native libraries and platform components
@@ -58,6 +59,9 @@ Qt Core includes double-conversion 3.4.0 (BSD-3-Clause).
 Copyright 2006-2012, the V8 project authors. All rights reserved.
 https://github.com/qt/qtbase/tree/v6.12.1/src/3rdparty/double-conversion
 
+Qt GUI includes HarfBuzz-NG 15.1.0 (MIT).
+https://github.com/qt/qtbase/tree/v6.12.1/src/3rdparty/harfbuzz-ng
+
 Other upstream components
 https://github.com/openssl/openssl
 https://github.com/libffi/libffi
@@ -68,6 +72,7 @@ The GNU General Public License, version 3, is included below.
     licenses = {f"CPython-{platform.python_version()}/LICENSE.txt": PYTHON_LICENSE.read_text("utf8")}
     notices = Path(__file__).with_name("notices")
     licenses["double-conversion-3.4.0/LICENSE"] = (notices / "double-conversion.txt").read_text("utf8")
+    licenses["harfbuzz-ng-15.1.0/COPYING"] = (notices / "harfbuzz-ng.txt").read_text("utf8")
     for name, paths in WHEEL_LICENSES.items():
         package = distribution(name)
         for path in paths:
@@ -87,4 +92,4 @@ The GNU General Public License, version 3, is included below.
 
 
 if __name__ == "__main__":
-    main()
+    main(subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip())
