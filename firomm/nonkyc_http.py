@@ -16,6 +16,9 @@ _HOST = _ORIGIN.partition("://")[2]
 _PAIR = "FIRO/USDT"
 _MAX_ORDERS = 3000
 _MAX_FILLS = 50
+_CAPACITY = 25
+# Each side may need a clock sample, lookup, cancellation and final lookup.
+_CANCEL_RESERVE = 2 * 4
 _PUBLIC = {
     "time": "/time",
     "market": "/market/info?symbol=FIRO%2FUSDT",
@@ -43,13 +46,14 @@ def defer_reads(seconds):
         _retry_at = max(_retry_at, time.monotonic() + seconds)
 
 
-def _budget():
+def _budget(*, cancellation=False):
     # Local ceiling shared by account reads, public snapshots and reconnects.
+    limit = _CAPACITY if cancellation else _CAPACITY - _CANCEL_RESERVE
     with _lock:
         now = time.monotonic()
         while _recent and _recent[0] <= now - 10:
             _recent.popleft()
-        earliest = max(_retry_at, _recent[0] + 10) if len(_recent) >= 25 else _retry_at
+        earliest = max(_retry_at, _recent[-limit] + 10) if len(_recent) >= limit else _retry_at
         if now < earliest:
             raise NonKycError(
                 "NonKYC requests paused. Wait before retrying.",
@@ -89,11 +93,11 @@ def _open(remaining):
     return _Connection(_HOST, timeout=remaining(), context=context)
 
 
-def _get(name, *, entry=None, timestamp=None, account_time=None):
+def _get(name, *, entry=None, timestamp=None, account_time=None, cancellation=False):
     routes = _PUBLIC if entry is None else _PRIVATE
     if type(name) is not str or name not in routes:
         raise NonKycError("Unsupported NonKYC read.")
-    _budget()
+    _budget(cancellation=cancellation and name == "time")
     path = "/api/v2" + routes[name]
     headers = {"Accept": "application/json", "Connection": "close"}
     if entry is not None:

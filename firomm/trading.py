@@ -350,8 +350,7 @@ def diagnose(entry, control, plan=None):
 
 
 def _client(venue, entry, stop, profile):
-    factory = CLIENTS[venue]
-    return factory(entry, stop, profile) if venue == "MEXC" else factory(entry, stop)
+    return CLIENTS[venue](entry, stop, profile)
 
 
 def _settle(profile, entry, reports, *, possibly_live=False):

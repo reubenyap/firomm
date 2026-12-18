@@ -234,7 +234,7 @@ class ReadTests(unittest.TestCase):
         api._retry_at = 0
         api._recent.clear()
         with patch.object(api.time, "monotonic", return_value=10) as clock:
-            for _ in range(25):
+            for _ in range(17):
                 api._budget()
             clock.return_value = 10.1
             for deadline, delay in ((0, 10), (12, 10), (30, 20)):
@@ -246,6 +246,24 @@ class ReadTests(unittest.TestCase):
             clock.return_value = 30
             api._budget()
         self.client.request.assert_called_once()
+
+    def test_reserved_cancel_capacity_still_obeys_total_and_server_limits(self):
+        with patch.object(api.time, "monotonic", return_value=10) as clock:
+            for _ in range(17):
+                api._budget()
+            with self.assertRaises(api.NonKycError):
+                api.public_get("time")
+            api.defer_reads(1)
+            with self.assertRaises(api.NonKycError):
+                api._budget(cancellation=True)
+            clock.return_value = 11
+            for _ in range(8):
+                api._budget(cancellation=True)
+            with self.assertRaises(api.NonKycError):
+                api._budget(cancellation=True)
+            clock.return_value = 20
+            api._budget()
+        self.client.request.assert_not_called()
 
     def test_regressing_server_clock_does_not_send_a_stale_signature(self):
         api._last_nonce = EPOCH + 6000
