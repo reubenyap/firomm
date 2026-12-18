@@ -132,16 +132,13 @@ class KeyDialog(QDialog):
             field.setEnabled(hidden)
             field.setEchoMode(QLineEdit.Password if hidden else QLineEdit.Normal)
 
-    def clear_fields(self):
+    def lock(self):
         self.timeout.stop()
         self.mask()
         for field in (self.phrase, self.confirm, self.key, self.secret):
             field.setText("")
         self.authorize.setChecked(False)
         self.vault.lock()
-
-    def lock(self):
-        self.clear_fields()
         self.pages.setCurrentIndex(0)
         self.lock_now.hide()
         self.unlock.setEnabled(False)
@@ -249,5 +246,5 @@ class KeyDialog(QDialog):
         return super().event(event)
 
     def hideEvent(self, event):
-        self.clear_fields()
+        self.lock()
         super().hideEvent(event)

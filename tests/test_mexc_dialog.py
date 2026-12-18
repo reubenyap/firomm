@@ -75,6 +75,34 @@ class AccountDialogTests(unittest.TestCase):
             self.assertEqual(table.rowCount(), 0)
         self.assertFalse(d.status.text())
 
+    def test_failed_reader_start_allows_another_confirmed_attempt(self):
+        vault = Vault(self.profile)
+        vault.unlock(self.phrase)
+        vault.save("NonKYC", sample())
+        vault.lock()
+        other = AccountDialog(None, self.profile, "NonKYC")
+        self.addCleanup(other.close)
+        other.show()
+        for d in (self.dialog, other):
+            with self.subTest(venue=d.venue), patch("firomm.mexc_dialog.Thread") as thread:
+                d.phrase.setText(self.phrase)
+                if d.permission:
+                    d.permission.click()
+                thread.return_value.start.side_effect = RuntimeError("thread limit")
+                d.fetch()
+                self.assertIn("try again", d.status.text())
+                self.assertFalse(d.poller.isActive() or d.phrase.text())
+                self.assertTrue(d.phrase.isEnabled())
+                if d.permission:
+                    self.assertFalse(d.permission.isChecked() or d.read.isEnabled())
+                    d.permission.click()
+                self.assertTrue(d.read.isEnabled())
+                thread.return_value.start.side_effect = None
+                d.phrase.setText(self.phrase)
+                d.read.click()
+                self.assertEqual(thread.return_value.start.call_count, 2)
+                self.assertTrue(d.poller.isActive())
+
     def test_close_prevents_further_signed_requests(self):
         started, release, finished = Event(), Event(), Event()
 

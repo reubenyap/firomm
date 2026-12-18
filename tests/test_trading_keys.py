@@ -52,6 +52,29 @@ class TradingKeyTests(unittest.TestCase):
             for value in (entry.key, entry.secret, trading_slot(venue)):
                 self.assertFalse(value.encode() in self.vault.path.read_bytes())
 
+    def test_restoring_minimized_editor_requires_a_fresh_unlock(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.vault.save("MEXC trading", Entry(sample(), sample()))
+        self.vault.lock()
+        dialog = KeyDialog(None, self.profile, "MEXC trading", "REAL")
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.phrase.setText(self.phrase)
+        dialog.unlock.click()
+        self.assertTrue(dialog.key.text() and dialog.secret.text())
+        dialog.authorize.setChecked(True)
+        dialog.showMinimized()
+        self.app.processEvents()
+        dialog.showNormal()
+        self.app.processEvents()
+        self.assertFalse(dialog.vault.unlocked or dialog.key.text() or dialog.secret.text())
+        self.assertFalse(dialog.authorize.isChecked() or dialog.save.isVisible())
+        self.assertTrue(dialog.unlock.isVisible() and dialog.unlock.isEnabled())
+        self.assertEqual(dialog.status.text(), "Locked")
+        dialog.phrase.setText(self.phrase)
+        dialog.unlock.click()
+        self.assertTrue(dialog.save.isVisible() and dialog.key.text() and dialog.secret.text())
+
     def test_slot_selection_and_unresolved_order_protection(self):
         self.app = QApplication.instance() or QApplication([])
         self.vault.save("NonKYC", Entry(sample(), sample()))

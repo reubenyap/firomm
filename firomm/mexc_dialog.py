@@ -165,12 +165,17 @@ class AccountDialog(QDialog):
         self.status.setText(f"Reading {self.venue}…")
         self.set_busy(True)
         self.timeout.start()
-        Thread(
-            target=_fetch,
-            args=(entry, self.cancelled, self.result),
-            kwargs={"venue": self.venue},
-            daemon=True,
-        ).start()
+        try:
+            Thread(
+                target=_fetch,
+                args=(entry, self.cancelled, self.result),
+                kwargs={"venue": self.venue},
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            self.set_busy(False)
+            self.status.setText("Could not start the account reader. Unlock and try again.")
+            return
         self.poller.start()
 
     def receive(self):
