@@ -13,6 +13,7 @@ from .execution import (
     TradingError,
     amount,
     last_report,
+    mark_rejected,
     mark_unsent,
     new_id,
     outstanding,
@@ -409,6 +410,8 @@ def resolve(profile, entry, venue, *, cancel):
                 report = client.cancel(ticket) if cancel else client.query(ticket)
                 reconcile(profile, ticket, report)
             possibly_live |= not report.terminal
+            if not report.terminal and report.fee:
+                continue  # Leave cancellation capacity available for the live remainder.
             if report.filled and not (venue == "Biconomy" and pending_fee(profile, ticket)):
                 reports.append((ticket, report))
         except Exception:  # noqa: BLE001 - preserve both reservations on uncertainty
@@ -568,8 +571,8 @@ class Session:
                 client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
-                if self.quote_until is not None and report.filled:
-                    return  # retire both legs before reading trade history
+                if report.filled and (self.quote_until is not None or report.fee):
+                    return  # Retire range quotes and fee-bearing remainders before trade history.
                 if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
                 fills = client.fills(ticket, report)
@@ -678,6 +681,10 @@ class Session:
             self.active[ticket.client_id] = ticket
             try:
                 result = client.submit(ticket)
+            except biconomy_trade.OrderRejected as exc:
+                mark_rejected(self.profile, ticket, exc.code)
+                del self.active[ticket.client_id]
+                raise
             except (TradingError, ReadError):
                 # A deadline or local request budget can expire during the journal commit.
                 if client.post_attempted is False:
@@ -685,7 +692,7 @@ class Session:
                     mark_unsent(self.profile, ticket)
                 raise
             self._observe(ticket, result)
-            if self.quote_until is not None and result.filled and self.active:
+            if self.active and result.filled and (self.quote_until is not None or result.fee):
                 # Cancel remaining size before waiting or fetching history.
                 # A fully filled first bid has no live remainder to cancel.
                 return

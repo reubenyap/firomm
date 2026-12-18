@@ -424,14 +424,12 @@ class Client:
             if observed.order_id != report.order_id:
                 raise NonKycError("NonKYC trade history belongs to another order.")
             if observed.filled != report.filled or observed.terminal != report.terminal:
-                if (
-                    self._profile is not None
-                    and observed.filled > report.filled
-                    and not report.terminal
-                ):
-                    reconcile(
-                        self._profile, ticket, replace(observed, terminal=False, status="Check status")
-                    )
+                if self._profile is not None and observed.filled >= report.filled:
+                    # A final report can be contradicted by a higher fill or a
+                    # still-live order. Keep that evidence before refusing settlement.
+                    if not report.terminal:
+                        observed = replace(observed, terminal=False, status="Check status")
+                    reconcile(self._profile, ticket, observed)
                 raise NonKycError("NonKYC order changed while reading trades. Check status.")
             trades = row["trades"]
             if not isinstance(trades, list) or not 0 < len(trades) <= 1000:

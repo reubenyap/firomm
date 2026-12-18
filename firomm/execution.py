@@ -91,6 +91,7 @@ class Report:
     terminal: bool
     status: str
     quote: D | None = None
+    fee: D | None = None  # Biconomy reports a cumulative amount without its asset.
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,7 @@ def _journal(profile, *, create=False):
                     client_id TEXT PRIMARY KEY, venue TEXT, side TEXT, price TEXT, qty TEXT,
                     maker INTEGER, key_hash TEXT, created INTEGER, order_id TEXT DEFAULT '',
                     filled TEXT DEFAULT '0', status TEXT DEFAULT 'Unknown', terminal INTEGER DEFAULT 0,
-                    quote TEXT, quote_filled TEXT
+                    quote TEXT, quote_filled TEXT, fee TEXT, fee_filled TEXT
                 )""")
                 db.execute("CREATE INDEX IF NOT EXISTS orders_by_exchange_id ON orders(venue,order_id)")
             db.row_factory = sqlite3.Row
@@ -230,6 +231,7 @@ def last_report(profile, ticket):
         if terminal and not filled:
             raise TradingError("Invalid final order in the journal. Check the exchange.")
         quote, basis = _known_quote(row)
+        fee, fee_basis = _known_fee(row)
         if row["order_id"] == "" and row["status"] == "Unknown" and not filled and quote is None:
             return None
         # A previous quote for a smaller fill is a lower bound, not the final gross.
@@ -240,6 +242,7 @@ def last_report(profile, ticket):
             terminal,
             "Closed" if terminal else row["status"],
             quote if basis == filled else None,
+            fee if fee_basis == filled else None,
         )
         _validate_report(ticket, report)
         return report
@@ -349,6 +352,10 @@ def _merge_fills(db, ticket, report, fills):
     return quote
 
 
+# V3 validation failures for limit price, amount or available balance only.
+BICONOMY_CREATE_REFUSALS = frozenset(
+    {400004, 400005, 400100, 400101, 400108, 400109, 400110, 400111, 400112}
+)
 DAY_MS = 86_400_000
 
 
@@ -455,13 +462,25 @@ def reserve(profile, ticket, key, allow=None):
 
 def mark_unsent(profile, ticket):
     """Close only a new local intent that never reached the order transport."""
+    _close_unacknowledged(profile, ticket, "Not sent")
+
+
+def mark_rejected(profile, ticket, code):
+    """Record a definitive creation refusal without fabricating an exchange ID."""
+    if ticket.venue != "Biconomy" or type(code) is not int or code not in BICONOMY_CREATE_REFUSALS:
+        raise TradingError("Unconfirmed order rejection.")
+    _close_unacknowledged(profile, ticket, f"Rejected {code}")
+
+
+def _close_unacknowledged(profile, ticket, status):
     with _journal(profile) as db:
         if (
             db is None
             or db.execute(
-                """UPDATE orders SET status='Not sent', terminal=1
-               WHERE client_id=? AND order_id='' AND status='Unknown' AND terminal=0""",
-                (ticket.client_id,),
+                """UPDATE orders SET status=?, terminal=1
+               WHERE client_id=? AND venue=? AND order_id='' AND status='Unknown'
+               AND terminal=0 AND filled='0'""",
+                (status, ticket.client_id, ticket.venue),
             ).rowcount
             != 1
         ):
@@ -514,6 +533,16 @@ def _validate_report(ticket, report):
                 and bool(report.quote) == bool(report.filled)
             )
         )
+        and (
+            report.fee is None
+            or (
+                ticket.venue == "Biconomy"
+                and isinstance(report.fee, D)
+                and report.fee.is_finite()
+                and report.fee >= 0
+                and (not report.fee or report.filled > 0)
+            )
+        )
         and type(report.terminal) is bool
         and isinstance(report.status, str)
         and re.fullmatch(r"[a-zA-Z0-9_ -]{1,45}", report.status)
@@ -541,6 +570,41 @@ def _known_quote(row):
     return quote, basis
 
 
+def _known_fee(row):
+    columns = row.keys()
+    if "fee" not in columns or row["fee"] is None:
+        return None, None
+    fee, basis = D(row["fee"]), D(row["fee_filled"])
+    if not (
+        row["venue"] == "Biconomy"
+        and fee.is_finite()
+        and fee >= 0
+        and basis.is_finite()
+        and 0 <= basis <= D(row["filled"])
+        and (not fee or basis)
+    ):
+        raise TradingError("Invalid Biconomy fee in the journal. Check the exchange.")
+    return fee, basis
+
+
+def _merge_fee(row, filled, fee, *, settling):
+    fee_filled = filled if fee is not None else None
+    prior_fee, prior_basis = _known_fee(row)
+    # Keep the largest observed cumulative fee even on an inconsistent
+    # retry. A later zero must never remove the currency confirmation.
+    changed_fee = False
+    if prior_fee is not None:
+        if fee is None:
+            fee, fee_filled = prior_fee, prior_basis
+        elif fee < prior_fee or (prior_basis == filled and fee != prior_fee):
+            if settling:
+                raise TradingError("Biconomy changed the cumulative fee. Check trade history.")
+            changed_fee = True
+            if fee < prior_fee:
+                fee, fee_filled = prior_fee, prior_basis
+    return fee, fee_filled, changed_fee
+
+
 @accounting_precision
 def reconcile(profile, ticket, report, *, fills=None):
     _validate_report(ticket, report)
@@ -561,15 +625,34 @@ def reconcile(profile, ticket, report, *, fills=None):
         awaiting = "Awaiting fills" if report.filled > 0 and fills is None else None
         if row["status"] == "Awaiting fee":
             raise TradingError("Confirm the outstanding fee currency on Biconomy.")
-        if row["status"] in _SETTLING and (not report.terminal or report.filled != D(row["filled"])):
+        changed_final = row["status"] == "Awaiting fills" and (
+            not report.terminal or report.filled != D(row["filled"])
+        )
+        # A second signed lookup can contradict the original terminal snapshot.
+        # Save the higher quantity first. Settlement needs another matching read.
+        if changed_final and not (
+            fills is None
+            and ticket.venue in ("Biconomy", "NonKYC")
+            and (
+                report.filled > D(row["filled"])
+                or (ticket.venue == "NonKYC" and report.status == "Partly Filled")
+                or (ticket.venue == "Biconomy" and report.fee)
+            )
+        ):
             raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
         quote = report.quote
+        fee = report.fee
         if fills is not None:
             if not isinstance(fills, tuple):
                 raise TradingError("Unexpected trade history.")
             quote = _merge_fills(db, ticket, report, fills)
-            if ticket.venue == "Biconomy" and any(f.fee and f.fee_asset == "UNKNOWN" for f in fills):
-                awaiting = "Awaiting fee"
+            if ticket.venue == "Biconomy":
+                paid = sum((f.fee for f in fills), D(0))
+                if fee is not None and fee != paid:
+                    raise TradingError("Biconomy trades disagree with the reported fee.")
+                fee = paid
+                if any(f.fee and f.fee_asset == "UNKNOWN" for f in fills):
+                    awaiting = "Awaiting fee"
 
         # Preserve the quantity a known total describes. After more fills it
         # becomes a strict lower bound until a new total or trade list arrives.
@@ -578,15 +661,24 @@ def reconcile(profile, ticket, report, *, fills=None):
             db.execute("ALTER TABLE orders ADD COLUMN quote TEXT")
         if "quote_filled" not in columns:
             db.execute("ALTER TABLE orders ADD COLUMN quote_filled TEXT")
+        if "fee" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN fee TEXT")
+            db.execute("ALTER TABLE orders ADD COLUMN fee_filled TEXT")
+        fee, fee_filled, changed_fee = _merge_fee(row, report.filled, fee, settling=fills is not None)
         quote_filled = report.filled if quote is not None else None
         previous, previous_filled = _known_quote(row)
         stale_quote = False
+        changed_quote = False
         if previous is not None:
             if quote is None:
                 quote, quote_filled = previous, previous_filled
             elif report.filled == previous_filled:
                 if quote != previous:
-                    raise TradingError(f"{ticket.venue} changed order quote totals.")
+                    if fills is not None or ticket.venue != "Biconomy" or not report.fee:
+                        raise TradingError(f"{ticket.venue} changed order quote totals.")
+                    # Don't lose fee evidence just because the gross also changed.
+                    changed_quote = True
+                    quote = previous
             elif quote <= previous:
                 if fills is not None or report.filled <= D(row["filled"]):
                     raise TradingError(f"{ticket.venue} quote total did not increase with fills.")
@@ -596,8 +688,8 @@ def reconcile(profile, ticket, report, *, fills=None):
                 quote, quote_filled = previous, previous_filled
                 report = replace(report, terminal=False, status="Check status")
         db.execute(
-            """UPDATE orders SET order_id=?, filled=?, status=?, terminal=?, quote=?, quote_filled=?
-               WHERE client_id=?""",
+            """UPDATE orders SET order_id=?, filled=?, status=?, terminal=?, quote=?, quote_filled=?,
+               fee=?, fee_filled=? WHERE client_id=?""",
             (
                 report.order_id,
                 str(report.filled),
@@ -605,9 +697,17 @@ def reconcile(profile, ticket, report, *, fills=None):
                 int(report.terminal and not awaiting),
                 str(quote) if quote is not None else None,
                 str(quote_filled) if quote_filled is not None else None,
+                str(fee) if fee is not None else None,
+                str(fee_filled) if fee_filled is not None else None,
                 ticket.client_id,
             ),
         )
+    if changed_final:
+        raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
+    if changed_fee:
+        raise TradingError("Biconomy changed the cumulative fee. Check trade history.")
+    if changed_quote:
+        raise TradingError(f"{ticket.venue} changed order quote totals.")
     if stale_quote:
         raise TradingError(f"{ticket.venue} quote total did not increase with fills.")
 

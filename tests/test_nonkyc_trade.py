@@ -585,6 +585,58 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(last_report(profile, BUY).filled, D(3))
         self.assertEqual(outstanding(profile), (BUY,))
 
+    def test_larger_final_execution_survives_stale_and_incomplete_history_retries(self):
+        profile = self.reserve_bid()
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        extra = dict(TRADE, id="trade-02", quantity="2", fee="0.00216", totalWithFee="1.08216")
+        complete = dict(FILLED, trades=[TRADE, extra])
+        self.replies(TIME, closed, TIME, complete)
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        saved = last_report(profile, BUY)
+        self.assertTrue(saved.terminal)
+        self.assertEqual(saved.filled, 3)
+        self.assertFalse(self.writes())
+
+        # A fresh client must require all three FIRO even if a stale reply
+        # agrees with the first cancellation report and its trade list.
+        for retry in (dict(closed, trades=[TRADE]), dict(FILLED, trades=[TRADE])):
+            self.replies(TIME, retry)
+            with self.assertRaisesRegex(TradingError, "Unresolved"):
+                trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+            self.assertEqual(last_report(profile, BUY), saved)
+            self.assertFalse(self.writes())
+            with self.assertRaisesRegex(TradingError, "outstanding"):
+                reserve(profile, SELL, self.entry.key)
+
+        self.replies(TIME, complete)
+        trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertFalse(self.writes() or outstanding(profile))
+        self.assertIn("1.62 USDT gross, fees 0.00324 USDT", history(profile))
+
+    def test_active_execution_after_final_report_requires_order_lookup_and_allows_cancel(self):
+        for qty in (1, 2):
+            with self.subTest(qty=qty):
+                profile = self.reserve_bid()
+                closed = dict(ORDER, status="Cancelled", isActive=False)
+                active = dict(ORDER, executedQuantity=str(qty), remainQuantity=str(3 - qty))
+                self.replies(TIME, closed, TIME, active)
+                with self.assertRaises(TradingError):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                saved = last_report(profile, BUY)
+                self.assertFalse(saved.terminal)
+                self.assertEqual(saved.filled, qty)
+                self.assertFalse(self.writes())
+
+                final = dict(active, status="Cancelled", isActive=False)
+                trades = [dict(TRADE, id=f"trade-{n}") for n in range(qty)]
+                self.replies(TIME, active, ACK, final, TIME, dict(final, trades=trades))
+                trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+                (request,) = self.writes()
+                self.assertEqual(request.args, ("POST", "/api/v2/cancelorder"))
+                self.assertEqual(json.loads(request.kwargs["body"])["id"], ORDER["id"])
+                self.assertFalse(outstanding(profile))
+
     def test_terminal_fill_recovery_waits_only_after_all_orders_closed(self):
         profile = self.reserve_bid()
         client = trade.Client(self.entry, self.stop, profile)

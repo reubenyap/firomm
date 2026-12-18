@@ -22,6 +22,7 @@ from firomm.execution import (
     Ticket,
     TradingError,
     confirm_fee,
+    history,
     last_report,
     mark_unsent,
     outstanding,
@@ -32,6 +33,7 @@ from firomm.execution import (
 from firomm.model import EPOCH, Rules
 from firomm.vault import Entry
 from firomm.venues import FIXTURES
+from tests.test_trading import RANGE
 
 BUY = Ticket("Biconomy", "buy", D("0.55"), D(3), "FD" + "a" * 24)
 SELL = Ticket("Biconomy", "sell", D("0.56"), D(3), "FD" + "b" * 24)
@@ -85,8 +87,8 @@ TRADE = {
     "orderId": 32730,
     "time": EPOCH + 1,
 }
-OPEN = Report("32730", D(0), False, "NEW", D(0))
-FILLED_ONE = Report("32730", D(1), False, "PARTIALLY_FILLED", D("0.54"))
+OPEN = Report("32730", D(0), False, "NEW", D(0), D(0))
+FILLED_ONE = Report("32730", D(1), False, "PARTIALLY_FILLED", D("0.54"), D("0.00054"))
 CLOSED = replace(FILLED_ONE, terminal=True, status="CANCELLED")
 
 
@@ -304,21 +306,75 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assertFalse(self.writes())
 
     def test_acknowledged_order_can_be_recovered_when_status_read_fails(self):
-        self.ready(PARTIAL, TimeoutError())
+        self.ready(dict(PARTIAL, fee="0"), TimeoutError())
         self.client.preflight()
         reserve(self.profile, BUY, self.entry.key)
         with self.assertRaises(BiconomyError):
             self.client.submit(BUY)
         self.assertTrue(self.client.post_attempted)
-        self.assertEqual(last_report(self.profile, BUY), FILLED_ONE)
-        self.replies(CLOCK, 400103, HISTORY)
+        self.assertEqual(last_report(self.profile, BUY), replace(FILLED_ONE, fee=D(0)))
+        self.replies(CLOCK, 400103, dict(HISTORY, fee="0"))
         fresh = trade.Client(self.entry, self.stop, self.profile)
-        self.assertEqual(fresh.query(BUY), CLOSED)
+        self.assertEqual(fresh.query(BUY), replace(CLOSED, fee=D(0)))
         self.assertEqual(
             self.conn.request.call_args.args, ("GET", "/api/v3/trade/historyOrder/detail?orderId=32730")
         )
         self.assert_signatures()
         self.assertFalse(self.writes())
+
+    def test_positive_fee_on_open_ack_goes_directly_to_cleanup(self):
+        self.ready(PARTIAL)
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        self.assertEqual(self.client.submit(BUY), FILLED_ONE)
+        self.assertEqual(last_report(self.profile, BUY), FILLED_ONE)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/api/v3/trade/order"))
+
+    def test_only_definitive_create_refusals_are_order_rejections(self):
+        for code in (400004, 400005, 400100, 400101, 400108, 400109, 400110, 400111, 400112):
+            with self.subTest(code=code), TemporaryDirectory() as tmp:
+                client = trade.Client(self.entry, self.stop, Path(tmp))
+                self.ready(code)
+                client.preflight()
+                reserve(Path(tmp), BUY, self.entry.key)
+                with self.assertRaises(trade.OrderRejected) as err:
+                    client.submit(BUY)
+                self.assertEqual(err.exception.code, code)
+                self.assertNotIn(self.entry.secret, str(err.exception))
+                self.assertEqual(len(self.writes()), 1)
+
+    def test_ambiguous_or_malformed_create_reply_cannot_release_reservation(self):
+        refusal = {"code": 400112, "message": "Out of range", "data": None}
+        for reply in (
+            dict(refusal, code=500),
+            dict(refusal, code=429),
+            dict(refusal, code=400103),
+            dict(refusal, code="400112"),
+            dict(refusal, message="Success"),
+            dict(refusal, data=NEW),
+            dict(refusal, id=32730),
+            {"code": 400112},
+        ):
+            with self.subTest(reply=reply), TemporaryDirectory() as tmp:
+                client = trade.Client(self.entry, self.stop, Path(tmp))
+                self.ready()
+                client.preflight()
+                reserve(Path(tmp), BUY, self.entry.key)
+                self.response.read.side_effect = [json.dumps(reply).encode()]
+                with self.assertRaises(BiconomyError) as err:
+                    client.submit(BUY)
+                self.assertNotIsInstance(err.exception, trade.OrderRejected)
+                self.assertIsNone(last_report(Path(tmp), BUY))
+                self.assertTrue(client.post_attempted)
+
+    def test_business_error_after_ack_cannot_reject_the_submission(self):
+        self.ready(NEW, 400100)
+        self.client.preflight()
+        reserve(self.profile, BUY, self.entry.key)
+        with self.assertRaises(BiconomyError) as err:
+            self.client.submit(BUY)
+        self.assertNotIsInstance(err.exception, trade.OrderRejected)
+        self.assertEqual(last_report(self.profile, BUY), OPEN)
 
     def test_lost_ack_never_guesses_id_or_posts_symbol_cancel(self):
         self.ready(TimeoutError())
@@ -384,12 +440,68 @@ class BiconomyTradeTests(unittest.TestCase):
             trade.Client(Entry("different", self.entry.secret), self.stop, self.profile).cancel(BUY)
         self.conn.request.assert_not_called()
 
+    def test_malformed_cancel_ack_uses_original_id_for_read_only_confirmation(self):
+        for ack in (None, {}, PARTIAL, dict(CANCELED, id=32731), dict(CANCELED, filledTotal="invalid")):
+            with self.subTest(ack=ack), TemporaryDirectory() as tmp:
+                client = trade.Client(self.entry, self.stop, Path(tmp))
+                reserve(Path(tmp), BUY, self.entry.key)
+                reconcile(Path(tmp), BUY, OPEN)
+                self.replies(CLOCK, PARTIAL, ack, HISTORY)
+                self.assertEqual(client.cancel(BUY), CLOSED)
+                self.assertEqual(len(self.writes()), 1)
+                self.assertEqual(
+                    self.conn.request.call_args.args,
+                    ("GET", "/api/v3/trade/historyOrder/detail?orderId=32730"),
+                )
+
+    def test_malformed_cancel_ack_cannot_hide_a_fill_or_bypass_cooldown(self):
+        self.prior()
+        self.replies(CLOCK, NEW, dict(CANCELED, filledTotal="invalid"), dict(HISTORY, id=32731))
+        with self.assertRaises(BiconomyError):
+            self.client.cancel(BUY)
+        self.assertEqual(len(self.writes()), 1)
+        report = last_report(self.profile, BUY)
+        self.assertEqual((report.filled, report.fee), (D(1), FILLED_ONE.fee))
+        self.replies(CLOCK, PARTIAL, 429, HISTORY)
+        with self.assertRaises(BiconomyError) as err:
+            self.client.cancel(BUY)
+        self.assertEqual(err.exception.retry_after, 1)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/api/v3/trade/cancelOrder"))
+        self.assertEqual(outstanding(self.profile), (BUY,))
+
     def test_invalid_quote_does_not_discard_known_execution(self):
         self.prior()
         self.replies(CLOCK, dict(PARTIAL, filledTotal="0"))
         with self.assertRaises(BiconomyError):
             self.client.query(BUY)
         self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+        self.assertEqual(last_report(self.profile, BUY).fee, FILLED_ONE.fee)
+
+    def test_invalid_fee_does_not_discard_known_gross(self):
+        self.prior()
+        self.replies(CLOCK, dict(PARTIAL, fee="invalid"))
+        with self.assertRaises(BiconomyError):
+            self.client.query(BUY)
+        self.assertEqual(last_report(self.profile, BUY).quote, FILLED_ONE.quote)
+
+    def test_changed_fee_on_open_order_is_preserved_before_refusing_the_query(self):
+        self.prior(replace(FILLED_ONE, fee=D(0)))
+        self.replies(CLOCK, PARTIAL)
+        with self.assertRaises(TradingError):
+            self.client.query(BUY)
+        self.assertEqual(last_report(self.profile, BUY).fee, FILLED_ONE.fee)
+
+    def test_recovery_remembers_first_reported_fee_before_reading_trade_pages(self):
+        old = replace(CLOSED, fee=None)
+        self.prior(old)
+        self.replies(CLOCK, HISTORY, TimeoutError())
+        with self.assertRaises(BiconomyError):
+            self.client.fills(BUY, old)
+        self.assertEqual(last_report(self.profile, BUY).fee, CLOSED.fee)
+        self.replies(CLOCK, dict(HISTORY, fee="0"), [dict(TRADE, fee="0")])
+        with self.assertRaises(TradingError):
+            self.client.fills(BUY, last_report(self.profile, BUY))
+        self.assertEqual(last_report(self.profile, BUY).fee, CLOSED.fee)
 
     def test_cancel_still_retires_exact_order_on_bad_totals_without_clearing_hold(self):
         self.prior()
@@ -444,6 +556,120 @@ class BiconomyTradeTests(unittest.TestCase):
         ]
         self.replies(CLOCK, HISTORY, *pages)
         self.assertEqual(len(self.client.fills(BUY, CLOSED)), 1000)
+
+    def run_order(self, mode="Limit buy"):
+        limits = live_limits.Limits(D(0), D(20), D(6), D(2))
+        if mode == "Buyback":
+            plan = trading.Plan(
+                "Biconomy", mode, D(9), 1, D(".4"), BUY.price, D(3), D(10), limits=limits
+            )
+        elif mode == "Range":
+            plan = replace(RANGE, venue="Biconomy", fee_pct=D(".4"), clip=D(3), limits=limits)
+        else:
+            plan = trading.Plan("Biconomy", mode, D(3), 1, D(".4"), BUY.price, limits=limits)
+        with patch("time.sleep", side_effect=self.advance):
+            trading.Session(self.profile, self.entry, plan, self.stop, lambda _: None).run()
+
+    def advance(self, seconds):
+        self.clock.return_value += seconds
+
+    def test_fee_on_placement_retires_remainder_before_wait_or_trades(self):
+        for mode, price in (("Limit buy", "0.55"), ("Buyback", "0.5499"), ("Range", "0.5445")):
+            with self.subTest(mode=mode):
+                opened, final = dict(PARTIAL, price=price), dict(HISTORY, price=price)
+                self.ready(
+                    opened, CLOCK, opened, dict(CANCELED, price=price), final, CLOCK, final, [TRADE]
+                )
+                with patch.object(self.stop, "wait", return_value=True) as wait:
+                    with self.assertRaisesRegex(TradingError, "fee currency"):
+                        self.run_order(mode)
+                    wait.assert_not_called()
+                self.assertEqual(
+                    [c.args[1].split("/")[-1] for c in self.writes()], ["order", "cancelOrder"]
+                )
+                (ticket,) = outstanding(self.profile)
+                self.assertEqual(pending_fee(self.profile, ticket), D(TRADE["fee"]))
+                confirm_fee(self.profile, self.entry.key, ticket, "USDT")
+                self.profile = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_fee_first_seen_on_poll_cancels_before_throttled_trade_read(self):
+        self.ready(NEW, NEW, CLOCK, PARTIAL, CLOCK, PARTIAL, CANCELED, HISTORY, CLOCK, HISTORY, 429)
+        with patch.object(self.stop, "wait", side_effect=self.advance) as wait:
+            with self.assertRaisesRegex(TradingError, "Unresolved Biconomy fills"):
+                self.run_order()
+            wait.assert_called_once()
+        self.assertEqual([c.args[1].split("/")[-1] for c in self.writes()], ["order", "cancelOrder"])
+        self.assertIn("orderTrades", self.conn.request.call_args.args[1])
+        (ticket,) = outstanding(self.profile)
+        self.assertTrue(last_report(self.profile, ticket).terminal)
+        self.assertIsNone(pending_fee(self.profile, ticket))
+
+    def test_zero_fee_retry_cannot_clear_buyback_after_positive_ack(self):
+        ack = dict(
+            NEW,
+            price="0.5499",
+            status="FILLED",
+            filledAmount="3",
+            filledTotal="1.62",
+            left="0",
+            fee="0.00162",
+        )
+        final = dict(ack, finishTime=EPOCH + 5)
+        row = dict(TRADE, amount="3", total="1.62", fee=ack["fee"])
+        stale = (CLOCK, dict(final, fee="0"), [dict(row, fee="0")])
+        self.ready(ack, final, *stale)
+        with patch.object(self.stop, "wait", return_value=True) as wait:
+            with self.assertRaisesRegex(TradingError, "Unresolved Biconomy fills"):
+                self.run_order("Buyback")
+            wait.assert_not_called()
+        self.assertEqual(len(self.writes()), 1)
+        (ticket,) = outstanding(self.profile)
+        self.replies(*stale)
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(last_report(self.profile, ticket).fee, D(ack["fee"]))
+        self.replies(CLOCK, final, [row])
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(pending_fee(self.profile, ticket), D(ack["fee"]))
+        self.assertFalse(self.writes())
+
+    def test_larger_final_fill_survives_retry_and_consumes_limit_value(self):
+        self.prior()
+        small = dict(HISTORY, fee="0")
+        full = dict(small, status="FILLED", filledAmount="3", filledTotal="1.62")
+        self.replies(CLOCK, 400103, small, CLOCK, full)
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertEqual(last_report(self.profile, BUY).filled, 3)
+        self.replies(CLOCK, small, [dict(TRADE, fee="0")])
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        with self.assertRaisesRegex(TradingError, "Resolve open"):
+            self.run_order()
+        self.assertFalse(self.writes())
+        self.replies(CLOCK, full, [dict(TRADE, fee="0", amount="3", total="1.62")])
+        trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertFalse(outstanding(self.profile))
+        self.ready()
+        market = self.client.preflight()
+        limits = live_limits.Limits(D(0), D(20), D(2), D(2))
+        position = live_limits.assess(self.profile, limits, market, (), market.fee, venue="Biconomy")
+        self.assertEqual(position.used, D("1.65"))
+
+    def test_only_known_placement_refusals_release_reservation(self):
+        for code in (400112, 400100):
+            self.ready(code)
+            with self.assertRaises(trade.OrderRejected):
+                self.run_order()
+            self.assertIn(f"Rejected {code}", history(self.profile))
+            self.assertFalse(outstanding(self.profile))
+            self.assertEqual(len(self.writes()), 1)
+        self.ready(TimeoutError())
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            self.run_order()
+        self.assertEqual(len(outstanding(self.profile)), 1)
+        self.assertEqual(len(self.writes()), 1)
 
     def test_session_holds_until_fee_verified_then_checks_actual_balances_and_turnover(self):
         limits = live_limits.Limits(D(0), D(20), D(4), D(2))

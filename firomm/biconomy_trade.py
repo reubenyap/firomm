@@ -14,6 +14,7 @@ from threading import Lock
 
 from . import venues
 from .execution import (
+    BICONOMY_CREATE_REFUSALS,
     DAY_MS,
     BookRejected,
     Fill,
@@ -43,6 +44,14 @@ _retry_at = 0.0
 
 class BiconomyError(ReadError):
     venue = "Biconomy"
+
+
+class OrderRejected(BiconomyError):
+    """The placement itself failed validation before accepting an order."""
+
+    def __init__(self, code):
+        super().__init__(f"Biconomy rejected the order ({code}). Check price, size and balances.")
+        self.code = code
 
 
 class PartialFill(BiconomyError):
@@ -140,6 +149,14 @@ def _balances(rows):
             free = _amount(row["available"])
             balances[asset] = free, free + _amount(row["freeze"])
     return balances["FIRO"], balances["USDT"]
+
+
+def _observed_total(value):
+    # One invalid total must not erase the other from an identified fill.
+    try:
+        return _amount(value)
+    except (ValueError, ArithmeticError):
+        return None
 
 
 class Client:
@@ -293,6 +310,15 @@ class Client:
             raise BiconomyError("Biconomy rate limit.", status=429, retry_after=1)
         if code == 400103 and route == "open":
             raise _NotFound("No open Biconomy order. Check its history.")
+        if (
+            route == "create"
+            and code in BICONOMY_CREATE_REFUSALS
+            and set(result) == {"code", "message", "data"}
+            and result["data"] is None
+            and isinstance(result["message"], str)
+            and result["message"].strip().casefold() not in ("", "success")
+        ):
+            raise OrderRejected(code)
         if code != 0:
             raise BiconomyError("Biconomy refused the request. Check your account and orders.")
         return result["data"]
@@ -394,16 +420,23 @@ class Client:
             or (expected is None and _when(row["createTime"]) < self._server)
         ):
             raise BiconomyError("Biconomy order does not match the recorded ticket.")
-        filled = None
+        filled = quote = fee = None
         try:
             filled = _amount(row["filledAmount"])
-            quote = _amount(row["filledTotal"])
-            status = row["status"]
+            fee = _observed_total(row.get("fee"))
+            quote = _observed_total(row.get("filledTotal"))
             value = ticket.price * filled
             if (
-                bool(quote) != bool(filled)
+                quote is None
+                or bool(quote) != bool(filled)
                 or (quote > value if ticket.side == "buy" else quote < value)
-                or (_amount(row["fee"]) and not filled)
+            ):
+                quote = None
+                raise ValueError
+            status = row["status"]
+            if (
+                fee is None
+                or (fee and not filled)
                 or (not history and _amount(row["left"]) != ticket.qty - filled)
                 or not (
                     (status == "NEW" and not filled)
@@ -413,11 +446,13 @@ class Client:
                 )
             ):
                 raise ValueError
-            return Report(order_id, filled, status in ("FILLED", "CANCELLED"), status, quote)
+            return Report(order_id, filled, status in ("FILLED", "CANCELLED"), status, quote, fee)
         except (KeyError, ValueError, ArithmeticError, TypeError):
             # A bad quote total or status cannot erase an identified fill.
             if filled and filled <= ticket.qty:
-                reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
+                reconcile(
+                    self._profile, ticket, Report(order_id, filled, False, "Check status", quote, fee)
+                )
             elif expected is None:
                 record_identity(self._profile, ticket, order_id)
             raise _InvalidTotals("Inconsistent Biconomy order. Verify its status.") from None
@@ -508,31 +543,36 @@ class Client:
                 raise TradingError("Biconomy order already acknowledged.")
             ack = self._order(ticket, self._request("create", ticket=ticket))
             self._remember(ticket, ack)
+            if ack.fee and not ack.terminal:
+                # Cleanup needs its own exact-ID status check. Let it run first.
+                return ack
             report, _ = self._lookup(ticket, ack)
-            return self._verified(ack, report)
+            return self._verified(ticket, ack, report)
 
-    @staticmethod
-    def _verified(previous, current):
-        if current.filled < previous.filled or (
-            previous.filled == current.filled
-            and previous.quote is not None
-            and previous.quote != current.quote
+    def _verified(self, ticket, previous, current):
+        if current.filled < previous.filled:
+            raise BiconomyError("Biconomy order lost a recorded execution.")
+        if previous.filled == current.filled and (
+            (previous.quote is not None and previous.quote != current.quote)
+            or (previous.fee is not None and previous.fee != current.fee)
         ):
-            raise BiconomyError("Biconomy order lost or changed a recorded execution.")
+            # Record a newly observed fee even when another total conflicts.
+            reconcile(self._profile, ticket, current)
+            raise BiconomyError("Biconomy changed a recorded execution.")
         return current
 
     def query(self, ticket):
         prior = self._known(ticket)
         with self._operation():
             report, _ = self._lookup(ticket, prior)
-            return self._verified(prior, report)
+            return self._verified(ticket, prior, report)
 
     def cancel(self, ticket):
         prior = self._known(ticket)
         with self._operation(cancellation=True):
             report, _ = self._lookup(ticket, prior)
             if report.terminal:
-                return self._verified(prior, report)
+                return self._verified(ticket, prior, report)
             try:
                 self._remember(ticket, report)
             except TradingError:
@@ -542,19 +582,23 @@ class Client:
                 raise
             self._cancel_once(ticket, report)
             final, _ = self._history(ticket, report.order_id)
-            return self._verified(self._known(ticket), final)
+            return self._verified(ticket, self._known(ticket), final)
 
     def _cancel_once(self, ticket, report):
         try:
             row = self._request("cancel", order_id=report.order_id)
+            ack = self._order(ticket, row, expected=report.order_id)
+        except TradingError:
+            raise  # Never discard a journal conflict.
         except BiconomyError as exc:
             if exc.retry_after or self._cancelled.is_set():
                 raise
-            return  # A lost cancellation may be confirmed by history. Never POST again.
-        ack = self._order(ticket, row, expected=report.order_id)
+            return  # A lost reply may be confirmed by history. Never POST again.
+        except (KeyError, TypeError, ArithmeticError, ValueError):
+            return  # Malformed reply. The caller checks history by the original ID.
+        # Even a racing fill or an open status can carry new execution
+        # totals. Only signed history can confirm closure.
         self._remember(ticket, ack)
-        if ack.status != "CANCELLED":
-            raise BiconomyError("Biconomy did not acknowledge cancellation.")
 
     @accounting_precision
     def fills(self, ticket, report):
@@ -575,13 +619,18 @@ class Client:
             time.sleep(wait)
         with self._operation():
             confirmed, detail = self._lookup(ticket, prior)
-            if (
+            changed = (
                 confirmed.filled != prior.filled
                 or confirmed.terminal != prior.terminal
                 or confirmed.quote != prior.quote
                 or confirmed.quote != report.quote
-            ):
-                self._remember(ticket, confirmed)
+                or (prior.fee is not None and confirmed.fee != prior.fee)
+                or (report.fee is not None and confirmed.fee != report.fee)
+            )
+            if changed or prior.fee is None:
+                # Preserve signed evidence before any trade page can fail.
+                reconcile(self._profile, ticket, confirmed)
+            if changed:
                 raise BiconomyError("Biconomy order changed. Retry Check status.")
             fills = {}
             created = _when(detail["createTime"])
@@ -628,7 +677,7 @@ class Client:
             if (
                 sum(f.qty for f in result) != confirmed.filled
                 or sum(f.quote for f in result) != confirmed.quote
-                or sum(f.fee for f in result) != _amount(detail["fee"])
+                or sum(f.fee for f in result) != confirmed.fee
             ):
                 raise BiconomyError("Biconomy fills do not match the order totals and fees.")
             return result

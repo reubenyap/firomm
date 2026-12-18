@@ -20,6 +20,7 @@ from firomm.execution import (
     can_verify,
     confirm_fee,
     last_report,
+    mark_rejected,
     new_id,
     outstanding,
     pending_fee,
@@ -120,6 +121,16 @@ class VenueRecoveryTests(unittest.TestCase):
                     self.assess(venue, next_day)
                 self.assess(venue, replace(next_day, server_ms=EPOCH + 2 * DAY_MS))
                 self.assess("MEXC")
+
+    def test_refusal_cannot_close_acknowledged_or_ambiguous_orders(self):
+        ticket = self.ticket("Biconomy")
+        for code in (500, 429, "400100", 400103):
+            with self.assertRaises(TradingError):
+                mark_rejected(self.profile, ticket, code)
+        record_identity(self.profile, ticket, "78")
+        with self.assertRaises(TradingError):
+            mark_rejected(self.profile, ticket, 400100)
+        self.assertEqual(outstanding(self.profile), (ticket,))
 
     def test_a_backdated_manual_closure_cannot_clear_a_pending_order(self):
         for venue in TRADING_VENUES:
