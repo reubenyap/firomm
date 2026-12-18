@@ -71,18 +71,25 @@ def _identity(row, ticket, entry):
     return order_id
 
 
-def _order(row, ticket, entry):
+def _order(row, ticket, entry, *, acknowledgement=None):
     """Identify an open order independently of the cumulative USDT amount."""
     order_id = _identity(row, ticket, entry)
-    status = row["status"]
-    canceled = status in ("CANCELED", "PARTIALLY_CANCELED")
+    status = row.get("status")
+    canceled = status in ("CANCELED", "PARTIALLY_CANCELED") or (
+        acknowledgement == "DELETE" and "status" not in row
+    )
     original = row.get("origClientOrderId")
     # A cancellation can have its own ID, with our ID in origClientOrderId.
-    if original not in (None, "", ticket.client_id) or (
-        row.get("clientOrderId") != ticket.client_id and not (canceled and original == ticket.client_id)
+    if original not in (None, "", ticket.client_id) or not (
+        row.get("clientOrderId") == ticket.client_id
+        or (canceled and original == ticket.client_id)
+        or (acknowledgement and "clientOrderId" not in row)
     ):
         raise MexcError("MEXC did not confirm the recorded client order ID.")
     filled = _amount(row["executedQty"])
+    # A direct write response may omit status. It cannot establish finality.
+    if acknowledgement and "status" not in row and filled <= ticket.qty:
+        return Report(order_id, filled, False, "Check status")
     if not (
         (status == "NEW" and not filled)
         or (status == "FILLED" and filled == ticket.qty)
@@ -537,22 +544,22 @@ class Client:
             order_id = _identity(row, ticket, self._entry)
             if row.get("clientOrderId", ticket.client_id) != ticket.client_id:
                 raise MexcError("MEXC acknowledgement does not match the ticket.")
-            if self._profile is not None:
-                ack = None
-                try:
-                    if {"status", "clientOrderId", "executedQty"} <= row.keys():
-                        ack = _order(row, ticket, self._entry)
-                except (ArithmeticError, ValueError):
+            ack = None
+            try:
+                if "executedQty" in row:
+                    ack = _order(row, ticket, self._entry, acknowledgement="POST")
+            except (ArithmeticError, ValueError):
+                if self._profile is not None:
                     record_identity(self._profile, ticket, order_id)
-                    raise
-                if ack and ack.filled:
-                    # Save the ID and known amount atomically, pending confirmation.
-                    if ack.terminal:
-                        ack = replace(ack, terminal=False, status="Check status")
-                    self._report(row, ticket, ack, remember=True)
-                else:
-                    record_identity(self._profile, ticket, order_id)
-            report = self._query(ticket)
+                raise
+            if ack and ack.filled:
+                # Save the ID and known amount atomically, pending confirmation.
+                if ack.terminal:
+                    ack = replace(ack, terminal=False, status="Check status")
+                self._report(row, ticket, ack, remember=True)
+            elif self._profile is not None:
+                record_identity(self._profile, ticket, order_id)
+            report = self._query(ticket, ack)
             if report.order_id != order_id:
                 raise MexcError("MEXC acknowledgement does not match the order lookup.")
             return report
@@ -617,6 +624,27 @@ class Client:
                 )
             return tuple(result.values())
 
+    def _cancel_once(self, ticket, previous):
+        try:
+            row = self._signed("DELETE", order_id=previous.order_id)
+        except MexcError as exc:
+            # A failed or lost acknowledgement permits a GET, never a second DELETE.
+            if exc.retry_after or self._cancelled.is_set():
+                raise
+            return previous
+        if "executedQty" not in row:
+            return previous
+        ack = _order(row, ticket, self._entry, acknowledgement="DELETE")
+        if ack.order_id != previous.order_id or ack.filled < previous.filled:
+            raise MexcError("MEXC cancellation conflicts with the recorded order.")
+        if not ack.filled:
+            return previous
+        # DELETE can reveal a fill racing cancellation. Preserve its lower bound
+        # even if the final GET fails, without accepting the ack as final status.
+        return self._report(
+            row, ticket, replace(ack, terminal=False, status="Check status"), remember=True
+        )
+
     def cancel(self, ticket):
         _check_ticket(ticket)
         with self._operation():
@@ -635,15 +663,7 @@ class Client:
             except (TradingError, MexcError):
                 # Identity and open status are certain. An accounting failure
                 # still permits one cancellation but never clears the hold.
-                self._signed("DELETE", order_id=order.order_id)
+                self._cancel_once(ticket, order)
                 raise
-            # Only cancel the exchange order just verified against the durable ticket.
-            # DELETE acknowledgement does not prove a terminal state or final fills.
-            try:
-                self._signed("DELETE", order_id=previous.order_id)
-            except MexcError as exc:
-                # The order could have filled or the acknowledgement could be lost.
-                # Only a GET may follow, subject to the same deadline and cooldown.
-                if exc.retry_after or self._cancelled.is_set():
-                    raise
+            previous = self._cancel_once(ticket, previous)
             return self._query(ticket, previous)

@@ -1013,6 +1013,109 @@ class TradingTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
         self.assertEqual(self.http.request.call_args.args[0], "GET")
 
+    def test_manual_status_poll_leaves_capacity_for_both_cancellations(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        reconcile(profile, BUY, Report("bid", D(0), False, "NEW"))
+        reserve(profile, SELL, self.entry.key, BUY)
+        reconcile(profile, SELL, Report("ask", D(0), False, "NEW"))
+        api._budget(186)  # exactly two cancel and verify operations remain
+        with self.assertRaisesRegex(TradingError, "capacity"):
+            resolve(profile, self.entry, "MEXC", cancel=False)
+        self.http.request.assert_not_called()
+        for ticket, name in ((BUY, "bid"), (SELL, "ask")):
+            before = order(ticket, orderId=name)
+            self.orders.extend((before, {}, dict(before, status="CANCELED")))
+        resolve(profile, self.entry, "MEXC", cancel=True)
+        self.assertEqual([c.args[0] for c in self.writes()], ["DELETE", "DELETE"])
+        self.assertFalse(outstanding(profile))
+
+    def test_cancel_ack_fill_is_a_durable_lower_bound_until_confirmed(self):
+        ack = order(
+            origClientOrderId=BUY.client_id,
+            clientOrderId="cancel1",
+            status="PARTIALLY_CANCELED",
+            executedQty="2",
+            cumulativeQuoteQty="1.08",
+        )
+        for before, final in (
+            (order(), TimeoutError()),
+            (order(), order(status="CANCELED")),
+            (order(), dict(ack, cumulativeQuoteQty="1.07")),
+            # The initial quote error still permits a verified cancellation.
+            (order(status="PARTIALLY_FILLED", executedQty="1", cumulativeQuoteQty="bad"), None),
+        ):
+            with self.subTest(final=final), TemporaryDirectory() as folder:
+                self.http.reset_mock()
+                profile = Path(folder)
+                reserve(profile, BUY, self.entry.key)
+                self.orders.extend((before, ack))
+                if final is not None:
+                    self.orders.append(final)
+                with self.assertRaises(TradingError):
+                    resolve(profile, self.entry, "MEXC", cancel=True)
+                self.assertEqual([c.args[0] for c in self.writes()], ["DELETE"])
+                self.assertFalse(can_verify(profile, BUY))
+                observed = last_report(profile, BUY)
+                self.assertEqual(
+                    (observed.filled, observed.quote, observed.terminal), (2, D("1.08"), False)
+                )
+                self.orders.append(ack)
+                self.data["myTrades"] = [trade()]
+                resolve(profile, self.entry, "MEXC", cancel=False)
+                self.assertFalse(outstanding(profile))
+                self.assertIn("1.08 USDT gross", history(profile))
+
+    def test_cancel_ack_without_status_can_identify_the_original_client_order(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        ack = order(origClientOrderId=BUY.client_id, clientOrderId="cancel1", executedQty="2")
+        del ack["status"]
+        self.orders.extend((order(), ack, order(status="CANCELED")))
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=True)
+        self.assertEqual(last_report(profile, BUY).filled, 2)
+        self.assertFalse(can_verify(profile, BUY))
+
+    def test_stale_positive_gross_cannot_erase_a_larger_cancel_fill(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        before = order(status="PARTIALLY_FILLED", executedQty="2", cumulativeQuoteQty="1.08")
+        ack = dict(before, status="PARTIALLY_CANCELED", executedQty="4")
+        self.orders.extend((before, ack))
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=True)
+        self.assertEqual(last_report(profile, BUY), Report("MEXC123", D(4), False, "Check status"))
+        self.orders.append(dict(before, status="PARTIALLY_CANCELED"))
+        self.data["myTrades"] = [trade()]
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, D(4))
+        self.orders.append(dict(ack, cumulativeQuoteQty="2.16"))
+        self.data["myTrades"].append(trade(id="fill2"))
+        resolve(profile, self.entry, "MEXC", cancel=False)
+        self.assertFalse(outstanding(profile))
+
+    def test_conflicting_cancel_ack_cannot_attribute_a_fill_to_this_ticket(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        self.orders.extend((order(), order(orderId="other", status="CANCELED", executedQty="2")))
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=True)
+        self.assertEqual(last_report(profile, BUY), Report("MEXC123", D(0), False, "NEW"))
+        self.assertEqual([c.args[0] for c in self.writes()], ["DELETE"])
+
+    def test_submit_rejects_lookup_below_acknowledged_quantity_without_journal(self):
+        self.client.preflight()
+        self.orders.extend(
+            (
+                order(status="PARTIALLY_FILLED", executedQty="4"),
+                order(status="PARTIALLY_FILLED", executedQty="2"),
+            )
+        )
+        with self.assertRaisesRegex(MexcError, "lost reported fills"):
+            self.client.submit(BUY)
+
     def test_cancel_stores_partial_before_delete_and_rejects_changed_quote(self):
         for failure in (
             TimeoutError(),
@@ -1099,6 +1202,24 @@ class TradingTests(unittest.TestCase):
         self.assertEqual(
             last_report(profile, BUY), Report("MEXC123", D(2), False, "PARTIALLY_FILLED", D("1.08"))
         )
+
+    def test_partial_submit_ack_with_optional_fields_absent_keeps_quantity(self):
+        for field in ("status", "clientOrderId"):
+            with self.subTest(field=field), TemporaryDirectory() as folder:
+                profile = Path(folder)
+                client = Client(self.entry, self.cancelled, profile)
+                client.preflight()
+                reserve(profile, BUY, self.entry.key)
+                ack = order(status="PARTIALLY_FILLED", executedQty="2", cumulativeQuoteQty="1.08")
+                del ack[field]
+                self.orders.extend((ack, TimeoutError()))
+                with self.assertRaises(MexcError):
+                    client.submit(BUY)
+                self.assertFalse(can_verify(profile, BUY))
+                self.assertEqual(last_report(profile, BUY).filled, 2)
+                self.orders.append(order(status="CANCELED"))
+                with self.assertRaises(TradingError):
+                    resolve(profile, self.entry, "MEXC", cancel=False)
 
     def test_missing_or_conflicting_identity_blocks_cancel(self):
         for invalid in (

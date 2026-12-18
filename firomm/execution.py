@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal as D
 
 from .model import LIVE_VENUES, Rules
@@ -538,6 +538,7 @@ def reconcile(profile, ticket, report, *, fills=None):
             db.execute("ALTER TABLE orders ADD COLUMN quote_filled TEXT")
         quote_filled = report.filled if quote is not None else None
         previous, previous_filled = _known_quote(row)
+        stale_quote = False
         if previous is not None:
             if quote is None:
                 quote, quote_filled = previous, previous_filled
@@ -545,7 +546,13 @@ def reconcile(profile, ticket, report, *, fills=None):
                 if quote != previous:
                     raise TradingError("MEXC changed order quote totals.")
             elif quote <= previous:
-                raise TradingError("MEXC quote total did not increase with fills.")
+                if fills is not None or ticket.venue != "MEXC" or report.filled <= D(row["filled"]):
+                    raise TradingError("MEXC quote total did not increase with fills.")
+                # Keep the larger verified quantity and the old gross basis.
+                # Commit this evidence before refusing the inconsistent report.
+                stale_quote = True
+                quote, quote_filled = previous, previous_filled
+                report = replace(report, terminal=False, status="Check status")
         db.execute(
             """UPDATE orders SET order_id=?, filled=?, status=?, terminal=?, quote=?, quote_filled=?
                WHERE client_id=?""",
@@ -559,6 +566,8 @@ def reconcile(profile, ticket, report, *, fills=None):
                 ticket.client_id,
             ),
         )
+    if stale_quote:
+        raise TradingError("MEXC quote total did not increase with fills.")
 
 
 def _has_table(db, name):

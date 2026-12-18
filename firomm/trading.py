@@ -374,6 +374,8 @@ def resolve(profile, entry, venue, *, cancel):
     tickets = outstanding(profile, entry.key)
     if not tickets or any(t.venue != venue for t in tickets):
         raise TradingError("No matching unresolved orders in this profile.")
+    if venue == "MEXC" and not cancel and not can_poll_orders(len(tickets)):
+        raise TradingError("MEXC status check paused to leave capacity for cancellation. Retry later.")
     possibly_live = False
     reports = []
     for ticket in tickets:
