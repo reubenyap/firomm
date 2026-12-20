@@ -21,7 +21,7 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**Risk controls in 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
+**Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
 **Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
 
@@ -93,7 +93,7 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.8.0` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+After the intended commit passes on `main`, push a version tag such as `v0.8.1` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
 With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. Only the maintainer can create version tags. They cannot be moved or deleted. Future releases are immutable after publication. Correct a published binary by releasing a new version.
 
