@@ -154,6 +154,89 @@ class TradeDialogTests(unittest.TestCase):
         self.clients[d.venue].return_value.submit.assert_not_called()
         self.assertEqual(self.clients[d.venue].call_args.args[0], self.entries[d.venue])
 
+    def test_suggestions_are_read_only_and_require_a_separate_preview(self):
+        for venue in TRADING_VENUES:
+            with self.subTest(venue=venue):
+                d = self.dialog(venue)
+                d.mode.setCurrentText("Two-sided range")
+                for field in (
+                    *d.fields.values(),
+                    d.mode,
+                    d.exchange,
+                    d.suggest,
+                    d.phrase,
+                    d.permission,
+                ):
+                    self.assertTrue(field.toolTip(), field.accessibleName())
+                d.suggest.click()
+                self.clients[venue].assert_not_called()
+                self.unlock(d, d.suggest)
+                self.wait(lambda d=d: d.control is None)
+                client = self.clients[venue].return_value
+                client.preflight.assert_called_once()
+                client.submit.assert_not_called()
+                client.test_order.assert_not_called()
+                self.assertIn("50 FIRO", d.status.text())
+                self.assertFalse(
+                    d.start.isVisible() or d.confirm.isVisible() or d.permission.isChecked()
+                )
+                self.assertIsNone(saved(self.profile, venue=venue))
+                plan = d.read_plan()
+                self.assertEqual((plan.target_firo, plan.total, plan.width), (50, D("2.4"), 100))
+                self.assertFalse(plan.private_updates)
+                d.preview.click()
+                self.assertIsNone(d.control)
+                self.unlock(d, d.preview)
+                self.wait(d.start.isVisible)
+                self.assertEqual(client.preflight.call_count, 2)
+                client.submit.assert_not_called()
+                d.stop.click()
+                self.wait(lambda d=d: d.control is None)
+                d.close()
+
+    def test_refresh_keeps_edits_and_saved_limits_and_discards_old_suggestions(self):
+        venue = "NonKYC"
+        client = self.clients[venue].return_value
+        market = client.preflight.return_value
+        limits = Limits(D(0), D(100), D(80), D(4))
+        assess(self.profile, limits, market, (), market.fee, commit=True, venue=venue)
+        d = self.dialog(venue)
+        d.mode.setCurrentText("Two-sided range")
+        d.fields["width"].setText("125")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().limits, limits)
+        self.assertEqual(d.read_plan().width, 125)
+        d.fields["minutes"].setText("8")
+        client.preflight.return_value = replace(market, firo=D(40))
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().total, D("1.9"))
+        self.assertEqual(d.read_plan().minutes, 8)
+        d.mode.setCurrentText("Buyback")
+        self.assertFalse(d.fields["total"].text() or d.fields["target_firo"].text())
+        self.assertEqual(d.fields["minutes"].text(), "8")
+        self.assertEqual(d.fields["daily_usdt"].text(), "80")
+        d.exchange.setCurrentText("MEXC")
+        self.assertFalse(any(f.text() for f in d.fields.values()) or d.status.text())
+
+    def test_stopped_or_unavailable_lookup_cannot_populate_or_arm(self):
+        d = self.dialog("Biconomy")
+        client = self.clients[d.venue].return_value
+        market = client.preflight.return_value
+        self.unlock(d, d.suggest)
+        self.assertFalse(d.suggest.isVisible())
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        self.assertFalse(any(f.text() for f in d.fields.values()))
+        client.preflight.return_value = replace(market, bid_qty=D("0.1"))
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertIn("depth", d.status.text())
+        self.assertFalse(any(f.text() for f in d.fields.values()))
+        self.assertFalse(d.start.isVisible() or d.confirm.isVisible())
+        client.submit.assert_not_called()
+
     def test_diagnostics_distinguish_missing_assets_from_explicit_zero(self):
         d = self.dialog()
         client = self.clients["MEXC"].return_value

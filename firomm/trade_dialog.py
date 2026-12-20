@@ -39,7 +39,18 @@ from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field
 from .live_limits import BalanceMismatch, Limits, confirm_balances, saved
 from .model import TRADING_VENUES
 from .reads import ReadError
-from .trading import CLIENTS, INTERVAL, MODES, OPEN_WARNING, Plan, Session, diagnose, preview, resolve
+from .trading import (
+    CLIENTS,
+    INTERVAL,
+    MODES,
+    OPEN_WARNING,
+    Plan,
+    Session,
+    diagnose,
+    preview,
+    resolve,
+    suggest,
+)
 from .vault import Vault, VaultError, trading_slot
 
 
@@ -115,6 +126,12 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
         if venue == "MEXC" and action in ("test", "test_order"):
             result = diagnose(entry, control, plan)
             return
+        if action == "suggest":
+            market = CLIENTS[venue](entry, control).preflight()
+            draft = suggest(venue, plan, market, saved(profile, venue=venue))
+            preview(draft, market)  # No journal updates or session authorization.
+            result = (draft, f"Free on {venue}: {market.firo:f} FIRO and {market.usdt:f} USDT.")
+            return
         if action != "preview":
             raise TradingError("Unsupported trading action.")
         market = CLIENTS[venue](entry, control).preflight()
@@ -178,12 +195,27 @@ _FIELDS = {
     "target_firo": "Target FIRO held",
 }
 _QUOTE_OPTIONS = {
-    "tolerance_bp": ("10 (0 to 100)", "Allow this much price drift before replacing quotes."),
-    "max_age": ("180 (24 to 600)", "Refresh even unchanged quotes at this age."),
-    "target_firo": (
-        "Optional, between minimum and maximum FIRO",
-        "Reduce bid size above target or ask size below target. Leave blank for fixed sizing.",
-    ),
+    "tolerance_bp": "10 (0 to 100)",
+    "max_age": "180 (24 to 600)",
+    "target_firo": "Optional, between minimum and maximum FIRO",
+}
+_TIPS = {
+    "total": "Maximum FIRO to buy or sell over the session. In a range each side has its own cap.",
+    "limit": "Highest price per FIRO you will pay when buying, or lowest you will accept when selling.",
+    "minutes": "How long to run. At expiry the bot requests cancellation of any remaining orders.",
+    "fee_pct": "Highest fee you accept per fill, in percent. Enter 0.2 for 0.2%. Higher fees stop new orders.",
+    "clip": "Maximum FIRO in one order. A smaller amount may be used to respect depth, inventory or pacing.",
+    "participation": "Limit each buy to this percentage of the best bid size, and each sell to this percentage of the best ask size. At 5%, 100 FIRO of depth allows 5 FIRO.",
+    "lower": "Lowest allowed quote price per FIRO. Both quotes must fit between the floor and ceiling.",
+    "upper": "Highest allowed quote price per FIRO. If either quote falls outside the range, the bot cannot place the pair.",
+    "width": "Distance from the midpoint to each quote. 100 bp = 1%. At 0.50 USDT that gives 0.495 and 0.505 before tick, book and fee adjustments.",
+    "tolerance_bp": "How far a quote price can drift before replacement. 10 basis points is 0.1%.",
+    "max_age": "Refresh a resting quote at the next check after this many seconds, even if its price is unchanged.",
+    "target_firo": "Preferred total FIRO on this exchange, including locked funds. Above target the bot buys less. Below target it sells less. Leave blank to disable this adjustment.",
+    "min_firo": "Lowest total FIRO balance allowed after sales and possible fees. Includes locked FIRO.",
+    "max_firo": "Highest total FIRO balance allowed after purchases. Includes locked FIRO.",
+    "daily_usdt": "Combined value of buys and sells at their limit prices for this exchange and UTC day. Open orders also use this budget.",
+    "loss_usdt": "Stop for the UTC day if account value falls this much from its opening level. FIRO is valued at the best bid, so a price drop alone can trigger it.",
 }
 _LIMITS = {
     "min_firo": "Minimum FIRO held",
@@ -199,7 +231,8 @@ class TradeDialog(QDialog):
         self.worker_failed = worker_failed
         self.profile, self.venue = profile, venue
         self.invalidated = False
-        self._showing_test = False
+        self._showing_result = False
+        self._suggested = {}
         self.control = None
         self.order = None
         self.resize(680, min(745, self.screen().availableGeometry().height() - 60))
@@ -211,10 +244,16 @@ class TradeDialog(QDialog):
         header.addStretch()
         self.exchange = QComboBox()
         self.exchange.setAccessibleName("Trading exchange")
+        self.exchange.setToolTip(
+            "Choose the exchange for balances, orders and daily limits. Switching clears the form."
+        )
         self.exchange.addItems(TRADING_VENUES)
         self.exchange.setCurrentText(venue)
         header.addWidget(self.exchange)
-        self.keys = QPushButton("API keys")
+        self.keys = QPushButton("Set up API keys")
+        self.keys.setToolTip(
+            "Create or unlock your local vault, then check and save a dedicated trading key."
+        )
         self.keys.setAutoDefault(False)
         self.keys.clicked.connect(self.manage_keys)
         header.addWidget(self.keys)
@@ -226,7 +265,21 @@ class TradeDialog(QDialog):
         warning.setObjectName("warning")
         warning.setWordWrap(True)
         layout.addWidget(warning)
-        scroll = QScrollArea()
+        self.guide = QWidget()
+        guide = QHBoxLayout(self.guide)
+        guide.setContentsMargins(0, 0, 0, 0)
+        hint = QLabel("Choose a strategy and unlock below to fill empty fields. Review before trading.")
+        hint.setWordWrap(True)
+        guide.addWidget(hint, 1)
+        self.suggest = QPushButton("Suggest from balances")
+        self.suggest.setAutoDefault(False)
+        self.suggest.setToolTip(
+            "Read balances, fees and market depth. Draft sizes use up to 5% of free funds and 5% of the best level. Keeps your entries and saved limits. No orders are sent."
+        )
+        self.suggest.clicked.connect(lambda: self.begin("suggest"))
+        guide.addWidget(self.suggest)
+        layout.addWidget(self.guide)
+        self.scroll = scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         layout.addWidget(scroll, 1)
         pane = QWidget()
@@ -236,6 +289,9 @@ class TradeDialog(QDialog):
         form = QFormLayout(self.form)
         form.setSizeConstraint(QFormLayout.SizeConstraint.SetMinimumSize)
         self.mode = QComboBox()
+        self.mode.setToolTip(
+            "Limit places one order. Buyback buys over time. Liquidation sells over time. Two-sided range quotes both sides."
+        )
         self.mode.addItems(MODES)
         form.addRow("Strategy", self.mode)
         self.fields = {}
@@ -243,14 +299,14 @@ class TradeDialog(QDialog):
             field = QLineEdit()
             field.setAccessibleName(title)
             field.setMaxLength(28)
+            field.setToolTip(_TIPS[name])
             self.fields[name] = field
-            field.textChanged.connect(self._clear_test)
+            field.textChanged.connect(self._clear_result)
             if name in _FIELDS:
                 form.addRow(title, field)
+                form.labelForField(field).setToolTip(field.toolTip())
             if name in _QUOTE_OPTIONS:
-                placeholder, tip = _QUOTE_OPTIONS[name]
-                field.setPlaceholderText(placeholder)
-                field.setToolTip(tip)
+                field.setPlaceholderText(_QUOTE_OPTIONS[name])
         self.mode.currentIndexChanged.connect(self._select)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
@@ -266,6 +322,7 @@ class TradeDialog(QDialog):
         limits.addWidget(caption, 0, 0, 1, len(_LIMITS))
         for column, (name, title) in enumerate(_LIMITS.items()):
             label = QLabel(title)
+            label.setToolTip(_TIPS[name])
             label.setWordWrap(True)
             limits.addWidget(label, 1, column)
             limits.addWidget(self.fields[name], 2, column)
@@ -276,15 +333,21 @@ class TradeDialog(QDialog):
         self.private_updates.setToolTip(
             "Use a private WebSocket for this session only. Tests, previews and recovery use REST."
         )
-        self.private_updates.toggled.connect(self._clear_test)
+        self.private_updates.toggled.connect(self._clear_result)
         form.addRow(self.private_updates)
         inner.addWidget(self.form)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
+        self.permission.setToolTip(
+            "Check your account eligibility, spot permissions and withdrawal restrictions on this exchange first."
+        )
         self.details = QLabel()
         self.details.setWordWrap(True)
         inner.addWidget(self.details)
         inner.addWidget(self.permission)
         self.phrase = _field("Vault passphrase")
+        self.phrase.setToolTip(
+            "Unlock this exchange’s trading key for one action. The passphrase stays on this device."
+        )
         self.phrase.setPlaceholderText("Vault passphrase")
         inner.addWidget(self.phrase)
         self.log = QTextEdit()
@@ -298,6 +361,9 @@ class TradeDialog(QDialog):
         self.status.setObjectName("subhead")
         layout.addWidget(self.status)
         self.confirm = QLineEdit()
+        self.confirm.setToolTip(
+            "Review the details and type the exact phrase shown to authorize this action."
+        )
         layout.addWidget(self.confirm)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
@@ -335,6 +401,21 @@ class TradeDialog(QDialog):
         self.stop.setObjectName("danger")
         buttons.addStretch()
         self.close_button = button("Paper trading", self.reject)
+        self.preview.setToolTip(
+            "Read the market and your account, then check these settings against daily limits. This sends no order."
+        )
+        self.start.setToolTip(
+            "Confirm the action shown above. Starting a trading session can place real orders."
+        )
+        self.query.setToolTip("Check the tracked order and reconcile its fills with the exchange.")
+        self.cancel.setToolTip("Request cancellation of tracked orders and check for fills.")
+        self.external.setToolTip(
+            "Record details you verified on the exchange. This sends no cancellation."
+        )
+        self.stop.setToolTip(
+            "Stop the current action. During trading the bot also tries to cancel its orders."
+        )
+        self.close_button.setToolTip("Return to the simulator, which uses virtual funds.")
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self.receive)
         self.timeout = QTimer(self, interval=60_000, singleShot=True)
@@ -374,9 +455,9 @@ class TradeDialog(QDialog):
             except TradingError as exc:
                 self.status.setText(str(exc))
 
-    def _clear_test(self):
-        if self._showing_test and not self.control:
-            self._showing_test = False
+    def _clear_result(self):
+        if self._showing_result and not self.control:
+            self._showing_result = False
             self.status.clear()
 
     def manage_keys(self):
@@ -386,15 +467,51 @@ class TradeDialog(QDialog):
         self.permission.setChecked(False)
         self.private_updates.setChecked(False)
         self.confirm.clear()
-        self._clear_test()
+        self._clear_result()
+        self._clear_suggestions()
         dialog = KeyDialog(self, self.profile, trading_slot(self.venue), "REAL")
         try:
             dialog.exec()
+            if dialog.last_saved == trading_slot(self.venue) and not self.order:
+                self.status.setText(
+                    "Trading key checked. Choose a strategy and use Suggest from balances or enter your own values."
+                )
+                self._showing_result = True
         finally:
             dialog.deleteLater()
 
+    def _clear_suggestions(self):
+        for name, value in self._suggested.items():
+            if self.fields[name].text() == value:
+                self.fields[name].clear()
+        self._suggested.clear()
+
+    def _apply_suggestions(self, draft, summary):
+        if (
+            self.control.is_set()
+            or self.invalidated
+            or draft.venue != self.venue
+            or draft.mode != self.mode.currentText()
+        ):
+            self.reset("Balance lookup stopped. No suggestions applied.")
+            return
+        self._clear_suggestions()
+        for name, field in self.fields.items():
+            if field.isHidden() or field.text().strip():
+                continue
+            value = getattr(draft.limits if name in _LIMITS else draft, name)
+            text = str(value) if isinstance(value, int) else format(value, "f")
+            field.setText(text)
+            self._suggested[name] = text
+        self.reset(
+            f"{summary} Filled {len(self._suggested)} fields. Kept your entries and saved limits. "
+            "Review the values, then unlock again to preview."
+        )
+        self.scroll.verticalScrollBar().setValue(0)
+
     def _select(self):
-        self._clear_test()
+        self._clear_result()
+        self._clear_suggestions()
         self.private_updates.setChecked(False)
         mode = self.mode.currentText()
         paired = mode == "Two-sided range"
@@ -449,6 +566,7 @@ class TradeDialog(QDialog):
         self.stop.hide()
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
+        self.guide.hide()
         self.fee_detail = ""
         try:
             self.order = pending(self.profile)
@@ -485,6 +603,7 @@ class TradeDialog(QDialog):
         self.keys.setEnabled(True)
         self.log.setPlainText(log)
         self.log.setVisible(bool(log))
+        self.guide.setVisible(ready)
         self.form.setVisible(ready)
         self.form.setEnabled(True)
         self.preview.setVisible(ready)
@@ -620,9 +739,18 @@ class TradeDialog(QDialog):
         testing = action in ("test", "test_order")
         if testing and self.venue != "MEXC":
             return
-        self._clear_test()
+        self._clear_result()
         try:
             plan = None
+            if action == "suggest":
+                if not self.permission.isChecked() or not self.phrase.text():
+                    field = self.phrase if self.permission.isChecked() else self.permission
+                    field.setFocus()
+                    self.scroll.ensureWidgetVisible(self.phrase)
+                    raise TradingError(
+                        "Confirm permissions and enter the vault passphrase below, then choose Suggest from balances. Use Set up API keys first if needed."
+                    )
+                plan = self.mode.currentText()
             if action in ("preview", "test_order"):
                 plan = self.read_plan(test_order=testing)
             entry = self.unlock()
@@ -630,17 +758,20 @@ class TradeDialog(QDialog):
             self.phrase.clear()
             self.status.setText(str(exc))
             return
-        self._showing_test = testing
+        self._showing_result = testing or action == "suggest"
         self.control = _Control(self.worker_failed)
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
+        self.guide.hide()
         self.form.setEnabled(False)
         self.permission.setEnabled(False)
         self.phrase.setEnabled(False)
         for widget in (*self._idle_actions, self.confirm):
             widget.hide()
-        self.stop.setText("Stop test" if testing else "Stop and cancel")
+        self.stop.setText(
+            "Stop lookup" if action == "suggest" else "Stop test" if testing else "Stop and cancel"
+        )
         self.stop.setVisible(not self.order)
         self.stop.setEnabled(True)
         self.status.setText(f"Checking {self.venue}…")
@@ -676,7 +807,10 @@ class TradeDialog(QDialog):
             while self.control:
                 stage, message = self.control.events.get_nowait()
                 if stage == "done":
-                    self.reset(message)
+                    if isinstance(message, tuple):
+                        self._apply_suggestions(*message)
+                    else:
+                        self.reset(message)
                 elif stage in ("preview", "balances") and not self.control.is_set():
                     self.status.setText(message)
                     if stage == "balances":

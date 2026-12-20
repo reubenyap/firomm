@@ -67,6 +67,165 @@ def fills(ticket, response):
     )
 
 
+class SuggestionTests(unittest.TestCase):
+    def test_every_mode_previews_and_eventually_quotes_within_free_funds_and_depth(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        market = replace(BOOK, total_firo=D(237), total_usdt=D(500), ask_qty=D("43.21"))
+        for venue in trading.TRADING_VENUES:
+            for mode in trading.MODES:
+                with self.subTest(venue=venue, mode=mode):
+                    with patch.object(trading, "new_id", side_effect=AssertionError):
+                        plan = trading.suggest(venue, mode, market)
+                    self.assertFalse(plan.private_updates)
+                    self.assertIn(mode, trading.preview(plan, market, profile))
+                    orders = plan.quotes(market, {"buy": D(0), "sell": D(0)}, plan.minutes * 60)
+                    self.assertEqual(tuple(t.side for t in orders), plan.sides)
+                    for ticket in orders:
+                        buy = ticket.side == "buy"
+                        depth = market.bid_qty if buy else market.ask_qty
+                        self.assertLessEqual(ticket.qty, depth * D(".05"))
+                        if not plan.paired:
+                            self.assertEqual(plan.limit, market.bid if buy else market.ask)
+                        if buy:
+                            self.assertLessEqual(plan.buy_cost(plan.total), market.usdt * D(".05"))
+                            self.assertEqual(plan.limits.max_firo, market.total_firo + plan.total)
+                        else:
+                            sold = plan.total * (1 + plan.fee_pct / 100)
+                            self.assertLessEqual(sold, market.firo * D(".05"))
+                            self.assertEqual(plan.limits.min_firo, market.total_firo - sold)
+                    if plan.paired:
+                        self.assertEqual(plan.target_firo, market.total_firo)
+                        self.assertEqual(plan.clip, D("2.16"))
+                        self.assertGreaterEqual(plan.limits.daily_usdt, 2 * plan.total * plan.upper)
+        self.assertFalse(list(profile.iterdir()))
+
+    def test_saved_limits_cap_total_without_changing_policy(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        for mode, limits, total in (
+            ("Limit buy", replace(LIMITS, max_firo=D("102.54")), D("2.54")),
+            ("Liquidation", replace(LIMITS, min_firo=D(97)), D("2.99")),
+            ("Two-sided range", replace(LIMITS, daily_usdt=D(3)), D("2.59")),
+            ("Limit buy", replace(LIMITS, loss_usdt=BOOK.bid * BOOK.fee * 3), D("2.99")),
+        ):
+            with self.subTest(mode=mode, limits=limits):
+                plan = trading.suggest("MEXC", mode, BOOK, limits)
+                self.assertIs(plan.limits, limits)
+                self.assertEqual(plan.total, total)
+                trading.preview(plan, BOOK, profile)
+
+    def test_range_respects_non_decimal_steps_ticks_and_fee_ceiling(self):
+        market = replace(
+            BOOK,
+            rules=Rules(D(".025"), D(".25"), D(0), D(1)),
+            bid=D(".525"),
+            ask=D(".55"),
+            fee=D(".00999"),
+        )
+        plan = trading.suggest("NonKYC", "Two-sided range", market)
+        self.assertEqual((plan.fee_pct, plan.width), (D(1), D(105)))
+        self.assertEqual((plan.lower, plan.upper), (D(".50"), D(".575")))
+        self.assertEqual((plan.total, plan.clip), (D("4.75"), D("4.75")))
+        bid, ask = plan.quotes(market, {"buy": D(0), "sell": D(0)}, 0)
+        self.assertEqual((bid.price, ask.price), (market.bid, market.ask))
+
+    def test_zero_fee_and_zero_firo_allow_buy_with_verified_totals(self):
+        market = replace(BOOK, fee=D(0), firo=D(0), total_firo=D(0))
+        plan = trading.suggest("MEXC", "Buyback", market)
+        self.assertEqual(plan.fee_pct, D(".01"))
+        self.assertEqual(plan.limits.min_firo, 0)
+        self.assertEqual(plan.total, D("9.09"))
+        self.assertIn("Waiting", trading.preview(plan, market))
+
+    def test_small_account_preserves_subcent_limits_without_rounding_up_to_minimum(self):
+        market = replace(
+            BOOK,
+            rules=Rules(D(".0001"), D(".001"), D(0), D(0)),
+            firo=D(0),
+            total_firo=D(0),
+            usdt=D(".1"),
+            total_usdt=D(".1"),
+        )
+        plan = trading.suggest("Biconomy", "Limit buy", market)
+        self.assertEqual(plan.total, D(".009"))
+        self.assertEqual(plan.limits.loss_usdt, D(".001"))
+        self.assertEqual(plan.limits.daily_usdt, market.bid * plan.total)
+        rules = replace(market.rules, min_qty=D(".0091"))
+        with self.assertRaisesRegex(TradingError, "minimum 0.010 FIRO"):
+            trading.suggest("Biconomy", "Limit buy", replace(market, rules=rules))
+
+    def test_no_suggestion_if_snapshot_or_limits_cannot_support_minimum(self):
+        for mode, market, limits, message in (
+            ("Limit buy", replace(BOOK, total_firo=None), None, "total MEXC FIRO"),
+            ("Liquidation", replace(BOOK, total_usdt=D(10)), None, "total MEXC USDT"),
+            ("Limit sell", replace(BOOK, firo=D(30)), None, "free funds"),
+            ("Buyback", replace(BOOK, usdt=D(20)), None, "free funds"),
+            ("Limit buy", replace(BOOK, bid_qty=D(36)), None, "depth"),
+            ("Two-sided range", replace(BOOK, ask_qty=D("36.6")), None, "depth"),
+            ("Two-sided range", replace(BOOK, ask=D(".70")), None, "range"),
+            ("Two-sided range", replace(BOOK, total_firo=D("100.0000000000001")), None, "12 decimal"),
+            ("Limit buy", replace(BOOK, fee=D(".01001")), None, "fee"),
+            ("Limit sell", BOOK, replace(LIMITS, max_firo=D(99)), "outside"),
+            ("Two-sided range", BOOK, replace(LIMITS, min_firo=D(100)), "minimum"),
+        ):
+            with (
+                self.subTest(mode=mode, message=message),
+                self.assertRaisesRegex(TradingError, message),
+            ):
+                trading.suggest("MEXC", mode, market, limits)
+
+
+class SliceErrorTests(unittest.TestCase):
+    def error(self, plan, market=BOOK):
+        with self.assertRaises(TradingError) as caught:
+            trading.preview(plan, market)
+        return str(caught.exception)
+
+    def test_range_reports_each_thin_side_at_its_own_quote_price(self):
+        market = replace(BOOK, bid_qty=D("4.2"), ask_qty=D("10.1"))
+        buy, sell = self.error(RANGE, market).splitlines()
+        self.assertIn("NonKYC buy at 0.5445 USDT would be 0.42 FIRO", buy)
+        self.assertIn("1.84 FIRO minimum", buy)
+        self.assertIn("10% of best bid depth (4.2 FIRO)", buy)
+        self.assertIn("Wait for 18.40 FIRO at the best bid", buy)
+        self.assertIn("NonKYC sell at 0.5555 USDT would be 1.01 FIRO", sell)
+        self.assertIn("1.81 FIRO minimum", sell)
+        self.assertIn("Wait for 18.10 FIRO at the best ask", sell)
+        self.assertNotIn("order cap", buy + sell)
+        deeper = replace(BOOK, bid_qty=D("18.4"), ask_qty=D("18.1"))
+        self.assertIn("buy 1.84 at 0.5445", trading.preview(RANGE, deeper))
+
+    def test_paced_order_distinguishes_total_and_cap_from_temporary_wait(self):
+        plan = replace(
+            MANUAL, mode="Buyback", limit=D(".40"), total=D(2), clip=D(1), participation=D(5)
+        )
+        message = self.error(plan)
+        self.assertIn("MEXC buy at 0.40 USDT", message)
+        self.assertIn("2.5 FIRO minimum", message)
+        self.assertIn("total of 2 FIRO and order cap of 1 FIRO", message)
+        self.assertNotIn("depth", message)
+        plan = replace(plan, venue="Biconomy", mode="Liquidation", limit=D(".59"))
+        message = self.error(plan)
+        self.assertIn("Biconomy sell at 0.59 USDT", message)
+        self.assertIn("1.70 FIRO minimum", message)
+        self.assertIn("order cap of 1 FIRO", message)
+        self.assertNotIn("total", message)
+        self.assertIn("Waiting", trading.preview(replace(plan, clip=D("1.70")), BOOK))
+
+    def test_target_scaling_applies_to_both_cap_and_depth_before_rounding(self):
+        plan = replace(RANGE, target_firo=D(50))
+        message = self.error(plan, replace(BOOK, bid_qty=D(40)))
+        self.assertIn("would be 1.14 FIRO", message)
+        self.assertIn("20/70", message)
+        self.assertIn("50 FIRO target against 100 held", message)
+        self.assertIn("At least 6.44 FIRO", message)
+        self.assertIn("Wait for 64.40 FIRO at the best bid", message)
+        self.assertNotIn("sell", message)
+        blocked = self.error(plan, replace(BOOK, total_firo=D(120)))
+        self.assertIn("0/70", blocked)
+        self.assertNotIn("order cap", blocked)
+        self.assertNotIn("Wait for", blocked)
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.profile = Path(self.enterContext(TemporaryDirectory()))

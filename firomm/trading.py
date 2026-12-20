@@ -9,6 +9,7 @@ from threading import Event
 from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
 from .execution import (
     BookRejected,
+    Ledger,
     Ticket,
     TradingError,
     amount,
@@ -39,6 +40,23 @@ MODES = ("Limit buy", "Limit sell", "Buyback", "Liquidation", "Two-sided range")
 INTERVAL = 12
 CYCLE = 3 * INTERVAL
 OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
+
+
+def _range_prices(market, lower, upper, width, fee_pct):
+    mid = (market.bid + market.ask) / 2
+    tick = market.rules.tick
+    bid, ask, _, _ = prices(mid, ZERO, ZERO, width, tick)
+    bid, ask = min(bid, market.bid), max(ask, market.ask)
+    # An ask paying fees in USDT must net strictly above the midpoint.
+    net_tick = tick * (1 - fee_pct / 100)
+    ask = max(ask, (mid // net_tick + 1) * tick)
+    if not lower <= bid < ask <= upper:
+        raise TradingError("Both passive quotes must fit inside the confirmed range.")
+    return bid, ask
+
+
+def _minimum(rules, price):
+    return up(max(rules.step, rules.min_qty, rules.min_value / price), rules.step)
 
 
 @dataclass(frozen=True)
@@ -155,12 +173,7 @@ class Plan:
         if self.paired and not self.lower <= (market.bid + market.ask) / 2 <= self.upper:
             raise TradingError("Midpoint outside the confirmed range.")
 
-    def _slice_size(self, market, side, remaining):
-        step = market.rules.step
-        depth = market.bid_qty if side == "buy" else market.ask_qty
-        cap = min(self.clip, depth * self.participation / 100)
-        if self.target_firo is None:
-            return down(min(remaining, cap), step)
+    def _inventory_scale(self, market, side):
         held = market.total_firo
         if held is None:
             raise TradingError(f"Need the total {self.venue} FIRO balance for inventory sizing.")
@@ -170,10 +183,25 @@ class Plan:
         else:
             room = held - self.limits.min_firo
             span = self.target_firo - self.limits.min_firo
-        # Clamp the scale to [0, 1]. Floor once in whole steps so a repeating
-        # room/span ratio cannot lose a step at an exact exchange boundary.
-        scaled = cap * max(ZERO, min(room, span))
-        return (min(remaining * span, scaled) // (step * span)) * step
+        return max(ZERO, min(room, span)), span
+
+    def _slice_size(self, market, side, remaining):
+        step = market.rules.step
+        depth = market.bid_qty if side == "buy" else market.ask_qty
+        cap = min(self.clip, depth * self.participation / 100)
+        if self.target_firo is None:
+            return down(min(remaining, cap), step)
+        # Floor once in whole steps so a repeating room/span ratio cannot
+        # lose a step at an exact exchange boundary.
+        room, span = self._inventory_scale(market, side)
+        return (min(remaining * span, cap * room) // (step * span)) * step
+
+    def _prices(self, market):
+        if self.paired:
+            return _range_prices(market, self.lower, self.upper, self.width, self.fee_pct)
+        if self.manual:
+            return self.limit, self.limit
+        return min(market.bid, self.limit), max(market.ask, self.limit)
 
     @accounting_precision
     def quotes(self, market, filled, elapsed):
@@ -181,19 +209,7 @@ class Plan:
         self.check(market)
         self.cover(market, filled)
         rules = market.rules
-        if self.paired:
-            mid = (market.bid + market.ask) / 2
-            bid, ask, _, _ = prices(mid, ZERO, ZERO, self.width, rules.tick)
-            bid, ask = min(bid, market.bid), max(ask, market.ask)
-            # An ask paying fees in USDT must net strictly above the midpoint.
-            net_tick = rules.tick * (1 - self.fee_pct / 100)
-            ask = max(ask, (mid // net_tick + 1) * rules.tick)
-            if not self.lower <= bid < ask <= self.upper:
-                raise TradingError("Both passive quotes must fit inside the confirmed range.")
-        elif not self.manual:
-            bid, ask = min(market.bid, self.limit), max(market.ask, self.limit)
-        else:
-            bid = ask = self.limit
+        bid, ask = self._prices(market)
         result = []
         for side in self.sides:
             price = bid if side == "buy" else ask
@@ -258,8 +274,148 @@ class Plan:
             raise TradingError("Insufficient USDT at the fee ceiling.")
 
 
+@accounting_precision
+def suggest(venue, mode, market, limits=None) -> Plan:
+    """Draft editable settings from one preflight. Preview still checks the day's journal."""
+    held, cash = live_limits._totals(market, Ledger(venue))
+    rules = market.rules
+    if market.bid % rules.tick or market.ask % rules.tick:
+        raise TradingError("Best prices do not match the exchange tick. Refresh the book.")
+    if market.fee > D(".01"):
+        raise TradingError("The reported fee exceeds 1%. Check the exchange fee schedule.")
+    fee_pct = max(D(".01"), up(market.fee * 100, D(".01")))
+    rate = fee_pct / 100
+    paired = mode == "Two-sided range"
+    manual = mode in ("Limit buy", "Limit sell")
+    buy = paired or mode in ("Limit buy", "Buyback")
+    sell = paired or not buy
+    limit = market.bid if buy else market.ask
+    lower = upper = width = ZERO
+    if paired:
+        if held.normalize().as_tuple().exponent < -12:
+            raise TradingError("The FIRO total exceeds 12 decimal places. Set a target manually.")
+        mid = (market.bid + market.ask) / 2
+        lower = down(mid * D(".95"), rules.tick)
+        upper = up(mid * D("1.05"), rules.tick)
+        width = max(D(100), fee_pct * 100 + 5)
+        limit, _ = _range_prices(market, lower, upper, width, fee_pct)
+
+    # Fund either leg independently, including a possible FIRO fee on sales.
+    # The lower-priced quote must clear the minimum on both sides of a pair.
+    price = upper if paired else limit
+    turnover = 2 * upper if paired else limit
+    minimum = _minimum(rules, limit)
+    amounts, depths = [], []
+    if buy:
+        amounts.append(market.usdt * D(".05") / (price * (1 + rate)))
+        depths.append(market.bid_qty)
+    if sell:
+        amounts.append(market.firo * D(".05") / (1 + rate))
+        depths.append(market.ask_qty)
+    total = down(min(amounts), rules.step)
+    if total < minimum:
+        raise TradingError(
+            f"5% of free funds after fees cannot cover the minimum {minimum:f} FIRO. Check balances."
+        )
+    if limits is not None:
+        if not limits.min_firo <= held <= limits.max_firo:
+            raise TradingError("Current FIRO is outside the saved limits. Review your inventory.")
+        if buy:
+            total = min(total, limits.max_firo - held)
+        if sell:
+            total = min(total, (held - limits.min_firo) / (1 + rate))
+        # A loss equal to the stop already blocks an order. Reserve for fees
+        # without assuming any spread income or unused intraday profit.
+        fee_cap = up(limits.loss_usdt / (turnover * rate), rules.step) - rules.step
+        total = down(min(total, limits.daily_usdt / turnover, fee_cap), rules.step)
+        if total < minimum:
+            raise TradingError(
+                f"Saved inventory or daily limits leave less than the minimum {minimum:f} FIRO."
+            )
+
+    clip = down(min(total, min(depths) * D(".05")), rules.step)
+    if clip < minimum:
+        raise TradingError(
+            f"5% of best-level depth is below the minimum {minimum:f} FIRO. Wait for more depth."
+        )
+    if manual:
+        total = clip
+    if limits is None:
+        # Preserve sub-cent limits on small accounts within the form's precision.
+        unit = D("1e-12")
+        limits = live_limits.Limits(
+            down(held - (total * (1 + rate) if sell else ZERO), unit).normalize(),
+            up(held + (total if buy else ZERO), unit).normalize(),
+            up(total * turnover, unit).normalize(),
+            up((cash + held * market.bid) / 100, unit).normalize(),
+        )
+    return Plan(
+        venue,
+        mode,
+        total,
+        5 if manual else 10,
+        fee_pct,
+        limit=ZERO if paired else limit,
+        clip=ZERO if manual else clip,
+        participation=ZERO if manual else D(5),
+        lower=lower,
+        upper=upper,
+        width=width,
+        limits=limits,
+        target_firo=held.normalize() if paired else None,
+    )
+
+
 def _zero():
     return {"buy": ZERO, "sell": ZERO}
+
+
+def _slice_errors(plan, market, filled):
+    """Explain both sides after even a fully released schedule fails to quote."""
+    rules = market.rules
+    bid, ask = plan._prices(market)
+    for side in plan.sides:
+        buy = side == "buy"
+        price = bid if buy else ask
+        minimum = _minimum(rules, price)
+        remaining = plan.total - filled[side]
+        qty = plan._slice_size(market, side, remaining)
+        if qty >= minimum:
+            continue
+        detail = (
+            f"{plan.venue} {side} at {price:f} USDT would be {qty:f} FIRO, "
+            f"below the {minimum:f} FIRO minimum ({rules.min_qty:f} FIRO and {rules.min_value:f} USDT, "
+            f"step {rules.step:f})."
+        )
+        if filled[side] and remaining < minimum:
+            detail += f" Check the remaining total of {remaining:f} FIRO."
+        room = span = D(1)
+        if plan.target_firo is not None:
+            room, span = plan._inventory_scale(market, side)
+            if room < span:
+                detail += (
+                    f" Inventory sizing applies {room:f}/{span:f} of the order size. "
+                    f"Review the {plan.target_firo:f} FIRO target against {market.total_firo:f} held."
+                )
+        if room:
+            # Sizing scales the smaller of the cap and depth share, before step rounding.
+            required = minimum * span
+            if plan.clip * room < required:
+                cap = up(required / room, rules.step)
+                total = f"total of {plan.total:f} FIRO and " if plan.total < cap else ""
+                detail += (
+                    f" Check the {total}order cap of {plan.clip:f} FIRO. "
+                    f"At least {cap:f} FIRO is needed."
+                )
+            level, depth = ("bid", market.bid_qty) if buy else ("ask", market.ask_qty)
+            share = depth * plan.participation / 100
+            if share * room < required:
+                needed = up(required * 100 / (room * plan.participation), rules.step)
+                detail += (
+                    f" {plan.participation:f}% of best {level} depth ({depth:f} FIRO) gives "
+                    f"{share:f} FIRO. Wait for {needed:f} FIRO at the best {level}."
+                )
+        yield detail
 
 
 def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, initial=True):
@@ -271,13 +427,10 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, ini
             # whether even one tradable slice can fit the proposed policy.
             eventual = plan.quotes(market, filled, plan.minutes * 60)
             if not eventual:
-                if plan.target_firo is not None:
-                    raise TradingError("Inventory sizing or depth leaves a quote below the minimum.")
-                raise TradingError("Order cap or visible depth is below the exchange minimum.")
+                raise TradingError("\n".join(_slice_errors(plan, market, filled)))
             if check_limits and not plan.paired:
                 (ticket,) = eventual
-                rules = market.rules
-                minimum = up(max(rules.step, rules.min_qty, rules.min_value / ticket.price), rules.step)
+                minimum = _minimum(market.rules, ticket.price)
                 checked = (replace(ticket, qty=minimum),)
     except TradingError:
         # A range or funding rejection must not hide a measured daily loss.
