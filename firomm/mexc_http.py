@@ -205,7 +205,30 @@ def _parse(account, fee, orders, trades, at):
 
 def read_account(entry, cancelled):
     """Run once in a dedicated reader. Never return the raw account or order identifiers."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", entry.key) or not entry.secret:
+    return _read_account(entry, cancelled, key_only=False)
+
+
+def check_key(entry, cancelled):
+    """Check the signed key information without requesting an account snapshot."""
+    _read_account(entry, cancelled, key_only=True)
+
+
+def _valid_key(info, key, permissions):
+    if not isinstance(info, dict) or not isinstance(info.get("permissions"), str):
+        return False
+    validity = info.get("remainingValidity")
+    return (
+        info.get("accessKey", info.get("apikey")) == key
+        and info.get("apikey", key) == key
+        and info.get("status") == "VALID"
+        and type(validity) is int
+        and (validity > 0 or validity == -999)
+        and {p.strip() for p in info["permissions"].split(",")} == permissions
+    )
+
+
+def _read_account(entry, cancelled, *, key_only):
+    if entry is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", entry.key) or not entry.secret:
         raise MexcError("Save a MEXC key and its paired secret first.")
     try:
         with mexc_network():
@@ -227,19 +250,13 @@ def read_account(entry, cancelled):
                 remaining()
                 return result
 
-            info = signed("apiKeyInfo")
-            validity = info.get("remainingValidity")
-            if (
-                info.get("accessKey", info.get("apikey")) != entry.key
-                or info.get("status") != "VALID"
-                or type(validity) is not int
-                or (validity <= 0 and validity != -999)
-                or {p.strip() for p in info["permissions"].split(",")}
-                != {"SPOT_ACCOUNT_READ", "SPOT_DEAL_READ"}
-            ):
+            if not _valid_key(signed("apiKeyInfo"), entry.key, {"SPOT_ACCOUNT_READ", "SPOT_DEAL_READ"}):
                 raise MexcError(
                     "Use a valid dedicated key with only SPOT_ACCOUNT_READ and SPOT_DEAL_READ."
                 )
+            if key_only:
+                remaining()
+                return
             snapshot = _parse(
                 signed("account"), signed("tradeFee"), signed("openOrders"), signed("myTrades"), server
             )

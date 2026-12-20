@@ -179,14 +179,16 @@ class Vault:
             raise VaultError("Unlock the vault and choose a supported venue.")
         return self._entries.get(venue)
 
+    def validate_entry(self, venue: str, entry: Entry):
+        self.get(venue)
+        if not isinstance(entry, Entry):
+            raise VaultError("Invalid API fields.")
+        _check_trading_keys({**self._entries, venue: entry})
+
     def save(self, venue: str, entry: Entry):
         with _WRITES:
-            self.get(venue)
-            if not isinstance(entry, Entry):
-                raise VaultError("Invalid API fields.")
-            entries = {**self._entries, venue: entry}
-            _check_trading_keys(entries)
-            self._commit(entries)
+            self.validate_entry(venue, entry)
+            self._commit({**self._entries, venue: entry})
 
     def remove(self, venue: str):
         with _WRITES:

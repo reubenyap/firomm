@@ -103,6 +103,23 @@ class ReadTests(unittest.TestCase):
             digest = hmac.digest(self.entry.secret.encode(), message.encode(), "sha256").hex()
             self.assertTrue(hmac.compare_digest(digest, headers["X-API-SIGN"]))
 
+    def test_key_check_only_reads_signed_balances_even_if_empty(self):
+        self.data[1] = []
+        self.assertIsNone(api.check_key(self.entry, Event()))
+        self.assertEqual(
+            [call.args for call in self.client.request.call_args_list],
+            [("GET", "/api/v2/time"), ("GET", "/api/v2/balances?tickerlist=FIRO%2CUSDT")],
+        )
+        self.assertIn("X-API-SIGN", self.client.request.call_args.kwargs["headers"])
+
+    def test_key_check_rejects_invalid_balances_without_echoing_response(self):
+        balance = self.data[1][0]
+        for reply in ({"message": self.entry.secret}, [dict(balance, available="-1")], [balance] * 2):
+            self.data = [fixtures()[0], reply]
+            with self.assertRaises(api.NonKycError) as raised:
+                api.check_key(self.entry, Event())
+            self.assertFalse(self.entry.secret in str(raised.exception))
+
     def test_allowlist_cannot_be_crossed_or_extended_with_query_text(self):
         self.assertEqual(set(api._PUBLIC), {"time", "market", "depth"})
         self.assertEqual(set(api._PRIVATE), {"balances", "fees", "orders", "trades"})
@@ -304,6 +321,10 @@ class ReadTests(unittest.TestCase):
             api.read_account(self.entry, cancelled)
         with self.assertRaises(api.NonKycError):
             api.read_account(Entry("invalid key", self.entry.secret), Event())
+        with self.assertRaises(api.NonKycError):
+            api.check_key(self.entry, cancelled)
+        with self.assertRaises(api.NonKycError):
+            api.check_key(Entry(self.entry.key), Event())
         self.client.request.assert_not_called()
         with patch.object(api.time, "monotonic", return_value=0) as clock:
 

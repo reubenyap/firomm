@@ -159,6 +159,36 @@ class BiconomyTradeTests(unittest.TestCase):
             public.submit(BUY)
         self.assertFalse(self.writes())
 
+    def test_key_check_only_reads_assets_even_during_recovery(self):
+        with self.assertRaises(BiconomyError):
+            trade.Client(None, self.stop).check_key()
+        self.conn.request.assert_not_called()
+        self.ready()
+        self.client.preflight()
+        self.prior()
+        for rows in ([], BALANCES[:1]):
+            self.replies(CLOCK, rows)
+            self.assertIsNone(self.client.check_key())
+            with self.assertRaises(BiconomyError):
+                self.client.validate(BUY)
+            self.assertEqual(
+                [call.args for call in self.conn.request.call_args_list],
+                [("GET", "/api/v3/time"), ("GET", "/api/v3/account/assets")],
+            )
+            self.assert_signatures()
+        self.stop.set()
+        with self.assertRaises(BiconomyError):
+            self.client.check_key()
+        self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_key_check_rejects_invalid_or_refused_asset_reads(self):
+        for reply in (401, {}, [{}], [dict(BALANCES[0], available="-1")], BALANCES * 2):
+            self.replies(CLOCK, reply)
+            with self.assertRaises(BiconomyError) as raised:
+                self.client.check_key()
+            self.assertFalse(self.entry.secret in str(raised.exception))
+            self.assertFalse(self.writes())
+
     def test_single_use_limit_preflight_locks_and_signature(self):
         self.ready(NEW, NEW)
         market = self.client.preflight()

@@ -4,8 +4,11 @@ import os
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from threading import Event, current_thread
+from time import monotonic, sleep
+from unittest.mock import ANY, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QLineEdit
@@ -14,6 +17,7 @@ from firomm.execution import Report, Ticket, TradingError, new_id, reconcile, re
 from firomm.key_dialog import KeyDialog
 from firomm.mexc_dialog import AccountDialog
 from firomm.model import TRADING_VENUES
+from firomm.reads import ReadError
 from firomm.vault import Entry, Vault, VaultError, trading_slot
 from tests.test_vault import sample
 
@@ -24,6 +28,31 @@ class TradingKeyTests(unittest.TestCase):
         self.phrase = sample()
         self.vault = Vault(self.profile)
         self.vault.unlock(self.phrase, create=True)
+
+    def editor(self, slot, mode="PAPER"):
+        self.app = QApplication.instance() or QApplication([])
+        self.check = self.enterContext(patch("firomm.key_dialog.check_key", return_value=None))
+        self.vault.lock()
+        dialog = KeyDialog(None, self.profile, slot, mode)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.phrase.setText(self.phrase)
+        if dialog.creating:
+            dialog.confirm.setText(self.phrase)
+        dialog.unlock.click()
+        self.assertTrue(dialog.vault.unlocked)
+        self.assertEqual(dialog.venue.currentData(), slot)
+        self.check.assert_not_called()
+        return dialog
+
+    def wait(self, condition):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            self.app.processEvents()
+            if condition():
+                return
+            sleep(0.01)
+        self.fail("Timed out waiting for the offline key check")
 
     def test_existing_entries_are_never_promoted_or_reused(self):
         read = Entry(sample(), sample())
@@ -55,14 +84,8 @@ class TradingKeyTests(unittest.TestCase):
                 self.assertFalse(value.encode() in self.vault.path.read_bytes())
 
     def test_restoring_minimized_editor_requires_a_fresh_unlock(self):
-        self.app = QApplication.instance() or QApplication([])
         self.vault.save("MEXC trading", Entry(sample(), sample()))
-        self.vault.lock()
-        dialog = KeyDialog(None, self.profile, "MEXC trading", "REAL")
-        self.addCleanup(dialog.close)
-        dialog.show()
-        dialog.phrase.setText(self.phrase)
-        dialog.unlock.click()
+        dialog = self.editor("MEXC trading", "REAL")
         self.assertTrue(dialog.key.text() and dialog.secret.text())
         dialog.authorize.setChecked(True)
         dialog.showMinimized()
@@ -78,32 +101,42 @@ class TradingKeyTests(unittest.TestCase):
         self.assertTrue(dialog.save.isVisible() and dialog.key.text() and dialog.secret.text())
 
     def test_slot_selection_and_unresolved_order_protection(self):
-        self.app = QApplication.instance() or QApplication([])
-        self.vault.save("NonKYC", Entry(sample(), sample()))
-        self.vault.lock()
-        dialog = KeyDialog(None, self.profile, "NonKYC", "PAPER")
-        self.addCleanup(dialog.close)
-        dialog.show()
-        dialog.phrase.setText(self.phrase)
-        dialog.unlock.click()
-        self.assertTrue(dialog.key.text())
+        read = Entry(sample(), sample())
+        self.vault.save("NonKYC", read)
+        dialog = self.editor("NonKYC")
+        self.assertTrue(dialog.key.text() == read.key)
+        self.assertTrue(dialog.permission.isVisible())
+        self.assertEqual(dialog.venue.findData("Biconomy"), -1)
         dialog.venue.setCurrentText("Biconomy trading")
         self.assertTrue(dialog.scope.isVisible())
+        self.assertTrue(dialog.permission.isVisible())
+        dialog.permission.click()
         for hint in ("approved Biconomy V3", "asset.read", "spot.read", "spot.write"):
             self.assertIn(hint, dialog.scope.text())
         self.assertIn("required", dialog.secret.accessibleName())
         self.assertFalse(dialog.key.text() or dialog.secret.text())
         dialog.venue.setCurrentText("NonKYC trading")
-        self.assertFalse(dialog.scope.isVisible())
+        self.assertFalse(dialog.permission.isChecked())
+        self.assertTrue(dialog.scope.isVisible())
         self.assertFalse(dialog.key.text() or dialog.secret.text())
         self.assertIn("required", dialog.secret.accessibleName())
+        dialog.key.setText(read.key)
+        dialog.save.click()
+        self.assertIn("secret", dialog.status.text())
+        secret = sample()
+        dialog.secret.setText(secret)
+        dialog.save.click()
+        self.assertIn("separate", dialog.status.text())
         key = sample()
         dialog.key.setText(key)
         dialog.save.click()
-        self.assertIn("secret", dialog.status.text())
-        dialog.secret.setText(sample())
+        self.assertIn("permission", dialog.status.text())
+        self.check.assert_not_called()
+        dialog.permission.click()
         dialog.save.click()
-        self.assertFalse(dialog.vault.unlocked or dialog.key.text() or dialog.secret.text())
+        self.wait(lambda: not dialog.vault.unlocked)
+        self.check.assert_called_once_with("NonKYC", Entry(key, secret), ANY, trading=True)
+        self.assertFalse(dialog.key.text() or dialog.secret.text())
         original = self.vault.path.read_bytes()
         dialog.phrase.setText(self.phrase)
         dialog.unlock.click()
@@ -124,27 +157,24 @@ class TradingKeyTests(unittest.TestCase):
             self.assertIn("unavailable", dialog.status.text())
             self.assertEqual(self.vault.path.read_bytes(), original)
         dialog.remove.click()
+        self.check.assert_called_once()
         self.vault.unlock(self.phrase)
         self.assertIsNone(self.vault.get(trading_slot("NonKYC")))
         self.assertIsNotNone(self.vault.get("NonKYC"))
 
     def test_restoring_a_missing_entry_only_allows_original_pending_key(self):
-        self.app = QApplication.instance() or QApplication([])
         order = Ticket("MEXC", "sell", Decimal(1), Decimal(3), new_id())
         key = sample()
         reserve(self.profile, order, key)
-        dialog = KeyDialog(None, self.profile, "MEXC trading", "PAPER")
-        self.addCleanup(dialog.close)
-        dialog.show()
-        dialog.phrase.setText(self.phrase)
-        dialog.confirm.setText(self.phrase)
-        dialog.unlock.click()
+        dialog = self.editor("MEXC trading")
         dialog.key.setText(sample())
         dialog.secret.setText(sample())
         dialog.save.click()
         self.assertFalse(self.vault.path.exists())
+        self.check.assert_not_called()
         dialog.key.setText(key)
         dialog.save.click()
+        self.wait(lambda: not dialog.vault.unlocked)
         self.vault.unlock(self.phrase)
         self.assertTrue(self.vault.get("MEXC trading").key == key)
         self.vault.lock()
@@ -154,10 +184,90 @@ class TradingKeyTests(unittest.TestCase):
         dialog.secret.setText(secret)
         dialog.save.click()
         self.assertIn("Confirm replacement", dialog.status.text())
+        self.check.assert_called_once()
         dialog.authorize.setChecked(True)
         dialog.save.click()
+        self.wait(lambda: not dialog.vault.unlocked)
         self.vault.unlock(self.phrase)
         self.assertEqual(self.vault.get("MEXC trading"), Entry(key, secret))
+
+    def test_read_only_recheck_and_failed_replacement(self):
+        saved = Entry(sample(), sample())
+        self.vault.save("MEXC", saved)
+        original = self.vault.path.read_bytes()
+        dialog = self.editor("MEXC")
+        dialog.save.click()
+        self.wait(lambda: not dialog.vault.unlocked)
+        self.check.assert_called_once_with("MEXC", saved, ANY, trading=False)
+        self.assertEqual(self.vault.path.read_bytes(), original)
+
+        dialog.phrase.setText(self.phrase)
+        dialog.unlock.click()
+        replacement = Entry(sample(), sample())
+        for error, message in (
+            (ReadError(replacement.key), "Could not verify"),
+            (ReadError(replacement.key, status=429), "rate limit"),
+            (RuntimeError(replacement.secret), "Key check failed"),
+        ):
+            dialog.key.setText(replacement.key)
+            dialog.secret.setText(replacement.secret)
+            dialog.authorize.setChecked(True)
+            self.check.reset_mock()
+            self.check.side_effect = error
+            dialog.save.click()
+            self.wait(dialog.pages.isEnabled)
+            self.check.assert_called_once_with("MEXC", replacement, ANY, trading=False)
+            self.assertEqual(self.vault.path.read_bytes(), original)
+            self.assertEqual(dialog.vault.get("MEXC"), saved)
+            self.assertIn(message, dialog.status.text())
+            for value in (replacement.key, replacement.secret, self.phrase):
+                self.assertFalse(value in dialog.status.text())
+
+    def test_lock_discards_late_success(self):
+        dialog = self.editor("MEXC")
+        started, release = Queue(), Event()
+
+        def delayed(venue, entry, cancelled, *, trading):
+            started.put((current_thread(), cancelled))
+            release.wait(5)
+
+        self.check.side_effect = delayed
+        self.addCleanup(release.set)
+        dialog.key.setText(sample())
+        dialog.secret.setText(sample())
+        dialog.save.click()
+        worker, cancelled = started.get(timeout=3)
+        self.assertFalse(dialog.pages.isEnabled())
+        dialog.lock_now.click()
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(dialog.vault.unlocked or dialog.key.text() or dialog.secret.text())
+        release.set()
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        dialog.receive()
+        self.assertFalse(self.vault.path.exists())
+        self.assertTrue(dialog.unlock.isEnabled())
+
+    def test_legacy_biconomy_entry_can_be_removed_without_a_check(self):
+        legacy = Entry(sample())
+        self.vault.save("Biconomy", legacy)
+        trading = Entry(sample(), sample())
+        self.vault.save("Biconomy trading", trading)
+        dialog = self.editor("Biconomy trading")
+        dialog.save.click()
+        self.assertIn("permission", dialog.status.text())
+        dialog.venue.setCurrentIndex(dialog.venue.findData("Biconomy"))
+        self.assertTrue(dialog.key.text() == legacy.key)
+        self.assertTrue(dialog.key.isReadOnly() and dialog.secret.isReadOnly())
+        self.assertFalse(dialog.save.isVisible())
+        dialog.authorize.click()
+        dialog.remove.click()
+        dialog.phrase.setText(self.phrase)
+        dialog.unlock.click()
+        self.assertEqual(dialog.venue.findData("Biconomy"), -1)
+        self.assertIsNone(dialog.vault.get("Biconomy"))
+        self.assertEqual(dialog.vault.get("Biconomy trading"), trading)
+        self.check.assert_not_called()
 
     def test_read_account_cannot_fall_back_to_trading_credentials(self):
         self.app = QApplication.instance() or QApplication([])

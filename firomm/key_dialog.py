@@ -1,6 +1,8 @@
 """Edit local API keys. Check unresolved orders before changing a trading key."""
 
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 from unicodedata import normalize
 
 from PySide6.QtCore import QEvent, Qt, QTimer
@@ -19,9 +21,36 @@ from PySide6.QtWidgets import (
 )
 
 from .execution import TradingError, outstanding, pending
-from .vault import MIN_PHRASE, SLOTS, TRADING_SLOTS, Entry, Vault, VaultError, trading_slot
+from .reads import ReadError
+from .trading import check_key
+from .vault import MIN_PHRASE, TRADING_SLOTS, Entry, Vault, VaultError, trading_slot
 
 BICONOMY_ACCESS = "Use an approved Biconomy V3 account with only asset.read, spot.read and spot.write."
+
+
+_SCOPES = {
+    "MEXC trading": "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE.",
+    "MEXC": "Use only SPOT_ACCOUNT_READ and SPOT_DEAL_READ.",
+    "NonKYC trading": "Enable only account reads and spot trading on NonKYC.",
+    "NonKYC": "Use a read-only NonKYC key with trading disabled.",
+    "Biconomy trading": BICONOMY_ACCESS,
+}
+
+
+def _verify(slot, entry, cancelled, results):
+    venue = slot.removesuffix(" trading")
+    error = ""
+    try:
+        check_key(venue, entry, cancelled, trading=slot in TRADING_SLOTS)
+    except ReadError as exc:
+        if exc.retry_after or exc.status == 429:
+            error = f"{venue} rate limit reached. Wait before retrying."
+        else:
+            error = f"Could not verify with {venue}. Check the key, secret, permissions, IP restrictions and connection."
+    except Exception:  # noqa: BLE001 - never display request details or credentials
+        error = "Key check failed. Check the connection and try again."
+    if not cancelled.is_set():
+        results.put((slot, entry, error))
 
 
 def _field(name):
@@ -40,20 +69,20 @@ class KeyDialog(QDialog):
         super().__init__(parent)
         self.profile = profile
         self.vault = Vault(profile)
+        self._check = None
+        self.last_saved = None
+        self.poll = QTimer(self, interval=50)
+        self.poll.timeout.connect(self.receive)
         self.setWindowTitle(f"{mode}   /   Local API keys")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 22, 22, 22)
         layout.setSpacing(14)
-        heading = QLabel("Encrypted API keys")
-        heading.setObjectName("title")
-        layout.addWidget(heading)
-        info = QLabel(
-            "Choose MEXC or NonKYC for account reads. For real orders, choose your exchange's "
-            "trading entry and use a separate spot key. Disable transfers and withdrawals. "
-            "Saving stays local and never enables trading."
-        )
-        info.setWordWrap(True)
-        layout.addWidget(info)
+        self.heading = QLabel()
+        self.heading.setObjectName("title")
+        layout.addWidget(self.heading)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        layout.addWidget(self.info)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages)
         form = QWidget()
@@ -66,6 +95,10 @@ class KeyDialog(QDialog):
         fields.addRow(self.hint)
         self.phrase = _field("Vault passphrase")
         self.confirm = _field("Repeat passphrase")
+        self.phrase.setToolTip(
+            "This local passphrase encrypts your API keys. Keep a copy somewhere safe."
+        )
+        self.confirm.setToolTip("Type the same vault passphrase again.")
         fields.addRow("Vault passphrase", self.phrase)
         fields.addRow("Repeat passphrase", self.confirm)
         self.unlock = QPushButton()
@@ -80,30 +113,51 @@ class KeyDialog(QDialog):
         fields = QFormLayout(edit)
         fields.setContentsMargins(0, 0, 0, 0)
         self.venue = QComboBox()
-        self.venue.addItems(SLOTS)
-        self.venue.setCurrentText(venue)
+        self.venue.setToolTip("Use separate keys for real trading and read-only account snapshots.")
+        for slot in _SCOPES:
+            self.venue.addItem(slot if slot in TRADING_SLOTS else f"{slot} read only", slot)
+        self.venue.setCurrentIndex(
+            self.venue.findData(venue if venue in _SCOPES else trading_slot("Biconomy"))
+        )
         self.venue.currentIndexChanged.connect(self.load)
-        fields.addRow("Exchange", self.venue)
-        self.scope = QLabel(BICONOMY_ACCESS)
+        fields.addRow("Exchange and purpose", self.venue)
+        self.scope = QLabel()
         self.scope.setWordWrap(True)
         fields.addRow(self.scope)
         self.key = _field("API key")
         self.secret = _field("API secret")
+        self.key.setPlaceholderText("Paste the API key from the exchange")
+        self.secret.setPlaceholderText("Paste its matching secret")
+        self.key.setToolTip("The API key identifies this account to the selected exchange.")
+        self.secret.setToolTip("FiroMM signs requests locally with this secret.")
         self.secret_label = QLabel()
         fields.addRow("API key", self.key)
         fields.addRow(self.secret_label, self.secret)
         self.show_values = QPushButton("Hold to reveal")
         self.show_values.pressed.connect(lambda: self.mask(False))
         self.show_values.released.connect(self.mask)
+        self.show_values.setToolTip("Keep this button pressed to view the key and secret.")
         fields.addRow(self.show_values)
+        self.permission = QCheckBox("I verified these permissions on the exchange.")
+        self.permission.setToolTip(
+            "The check confirms signed read access only. Verify permissions on the exchange."
+        )
+        fields.addRow(self.permission)
         self.authorize = QCheckBox("Allow replacement or deletion of this saved entry")
+        self.authorize.setToolTip("Required to change a saved key or remove it from this profile.")
         fields.addRow(self.authorize)
         controls = QHBoxLayout()
         self.remove = QPushButton("Delete entry")
+        self.remove.setToolTip("Remove the local copy. Revoke the key separately on the exchange.")
         self.remove.setObjectName("danger")
         self.remove.clicked.connect(lambda: self.commit(True))
         controls.addWidget(self.remove)
-        self.save = QPushButton("Save encrypted")
+        self.save = QPushButton("Check and save")
+        self.save.setToolTip(
+            "Run a signed read, then encrypt the key and secret if the check succeeds."
+        )
+        for field in (self.key, self.secret):
+            field.textChanged.connect(self._edited)
         self.save.setObjectName("primary")
         self.save.clicked.connect(lambda: self.commit(False))
         controls.addWidget(self.save)
@@ -129,7 +183,7 @@ class KeyDialog(QDialog):
         self.timeout.timeout.connect(self.lock)
         for field in (self.phrase, self.confirm, self.key, self.secret):
             field.textEdited.connect(lambda: self.timeout.start())
-        self.setMinimumWidth(max(460, self.minimumSizeHint().width()))
+        self.setMinimumWidth(max(520, self.minimumSizeHint().width()))
         self.lock()
 
     def mask(self, hidden=True):
@@ -137,13 +191,29 @@ class KeyDialog(QDialog):
             field.setEnabled(hidden)
             field.setEchoMode(QLineEdit.Password if hidden else QLineEdit.Normal)
 
+    def cancel_check(self):
+        if self._check:
+            cancelled, _ = self._check
+            cancelled.set()
+            self._check = None
+            self.poll.stop()
+            self.pages.setEnabled(True)
+
     def lock(self):
+        self.cancel_check()
         self.timeout.stop()
+        self.permission.setChecked(False)
+        self.heading.setText("1 of 2   /   Unlock API keys")
+        self.info.setText(
+            "Your vault keeps API keys encrypted on this device. Use a local passphrase, separate from your exchange password."
+        )
         self.mask()
         for field in (self.phrase, self.confirm, self.key, self.secret):
             field.setText("")
         self.authorize.setChecked(False)
         self.vault.lock()
+        if self.venue.findData("Biconomy") >= 0:
+            self.venue.removeItem(self.venue.findData("Biconomy"))
         self.pages.setCurrentIndex(0)
         self.lock_now.hide()
         self.unlock.setEnabled(False)
@@ -155,13 +225,15 @@ class KeyDialog(QDialog):
                 "Cannot open this profile's vault. Check the local file or restore a backup."
             )
             return
+        if self.creating:
+            self.heading.setText("1 of 2   /   Create your key vault")
         self.hint.setText(
             f"Choose a unique passphrase of at least {MIN_PHRASE} characters. There is no recovery if you forget it."
             if self.creating
             else "Unlock this profile's saved entries with the vault passphrase."
         )
         self.confirm.parentWidget().layout().setRowVisible(self.confirm, self.creating)
-        self.unlock.setText("Create vault" if self.creating else "Unlock")
+        self.unlock.setText("Continue to API key" if self.creating else "Unlock API keys")
         self.unlock.setEnabled(True)
         self.status.setText("No saved entries" if self.creating else "Locked")
         self.phrase.setFocus()
@@ -190,6 +262,12 @@ class KeyDialog(QDialog):
         finally:
             self.phrase.setText("")
             self.confirm.setText("")
+        self.heading.setText("2 of 2   /   Check your API key")
+        self.info.setText(
+            "Use separate keys for trading and account reads. Disable withdrawals and transfers. Checking sends the API key and a signed read request to the selected exchange. The secret stays here. No orders are placed."
+        )
+        if self.vault.get("Biconomy") and self.venue.findData("Biconomy") < 0:
+            self.venue.addItem("Biconomy (legacy, view or delete)", "Biconomy")
         self.pages.setCurrentIndex(1)
         self.lock_now.show()
         self.load()
@@ -197,41 +275,80 @@ class KeyDialog(QDialog):
     def load(self):
         if not self.vault.unlocked:
             return
+        self.cancel_check()
         self.mask()
-        slot = self.venue.currentText()
-        self.scope.setVisible(slot == trading_slot("Biconomy"))
-        title = "API secret (required)" if slot in TRADING_SLOTS else "API secret (optional)"
+        slot = self.venue.currentData()
+        legacy = slot == "Biconomy"
+        scope = _SCOPES.get(
+            slot,
+            "This older entry can only be viewed or deleted. Choose Biconomy trading to add a key.",
+        )
+        manual = slot.startswith(("NonKYC", "Biconomy trading"))
+        if manual:
+            scope += " The check confirms read access only. Verify permissions yourself."
+        self.scope.setText(scope)
+        self.permission.setVisible(manual)
+        title = "API secret" if legacy else "API secret (required)"
         self.secret_label.setText(title)
         self.secret.setAccessibleName(title)
         entry = self.vault.get(slot)
+        self.key.setReadOnly(legacy)
+        self.secret.setReadOnly(legacy)
         self.key.setText(entry.key if entry else "")
         self.secret.setText(entry.secret if entry else "")
+        self._edited()
         self.authorize.setChecked(False)
         self.authorize.setVisible(bool(entry))
         self.remove.setVisible(bool(entry))
+        self.save.setVisible(not legacy)
         self.status.setText("Saved entry" if entry else "No key saved for this exchange.")
         self.timeout.start()
 
-    def commit(self, delete):
-        if not self.vault.unlocked:
+    def _edited(self):
+        self.permission.setChecked(False)
+        if self.vault.unlocked:
+            saved = self.vault.get(self.venue.currentData())
+            same = saved and saved.key == self.key.text() and saved.secret == self.secret.text()
+            self.save.setText("Check saved key" if same else "Check and save")
+
+    def commit(self, delete, *, checked=None):
+        if not self.vault.unlocked or self._check:
             return
-        venue = self.venue.currentText()
+        slot = self.venue.currentData()
         try:
-            saved = self.vault.get(venue)
-            if saved and not self.authorize.isChecked():
+            saved = self.vault.get(slot)
+            entry = None if delete else Entry(self.key.text(), self.secret.text())
+            if saved and saved != entry and not self.authorize.isChecked():
                 raise VaultError("Confirm replacement or deletion first.")
-            order = pending(self.profile) if venue in TRADING_SLOTS else None
+            order = pending(self.profile) if slot in TRADING_SLOTS else None
             # Allow restoring a missing entry or correcting the matching key's secret.
             if (
                 order
-                and trading_slot(order.venue) == venue
-                and (delete or order not in outstanding(self.profile, self.key.text()))
+                and trading_slot(order.venue) == slot
+                and (delete or order not in outstanding(self.profile, entry.key))
             ):
                 raise VaultError("Resolve the order in Real trading before changing this key.")
             if delete:
-                self.vault.remove(venue)
+                self.vault.remove(slot)
+                self.last_saved = None
+                message = f"{slot} entry removed locally."
             else:
-                self.vault.save(venue, Entry(self.key.text(), self.secret.text()))
+                if slot not in _SCOPES or not entry.secret:
+                    raise VaultError("Enter the paired API secret.")
+                self.vault.validate_entry(slot, entry)
+                if not self.permission.isHidden() and not self.permission.isChecked():
+                    raise VaultError("Confirm the key permissions on the exchange first.")
+                if checked is None:
+                    self.start_check(slot, entry)
+                    return
+                if checked != (slot, entry):
+                    raise VaultError("API fields changed. Check the key again.")
+                if saved != entry:
+                    self.vault.save(slot, entry)
+                self.last_saved = slot
+                scope = "Key and permissions" if slot.startswith("MEXC") else "Read access"
+                action = "Saved encrypted." if saved != entry else "Saved key unchanged."
+                message = f"{scope} verified. {action} Vault locked."
         except (VaultError, TradingError) as exc:
             if not self.vault.unlocked:
                 self.lock()
@@ -242,9 +359,34 @@ class KeyDialog(QDialog):
             self.status.setText("Local vault update failed. Check the file and available disk space.")
             return
         self.lock()
-        self.status.setText(
-            f"{venue} entry removed locally." if delete else f"{venue} saved encrypted. Vault locked."
-        )
+        self.status.setText(message)
+
+    def start_check(self, slot, entry):
+        self.mask()
+        self.pages.setEnabled(False)
+        self.status.setText(f"Checking {self.venue.currentText()}… Lock to cancel.")
+        self._check = (Event(), Queue())
+        try:
+            Thread(target=_verify, args=(slot, entry, *self._check), name="check-api-key").start()
+        except RuntimeError:
+            self.cancel_check()
+            self.status.setText("Could not start the key check. Nothing was saved.")
+            return
+        self.poll.start()
+
+    def receive(self):
+        if not self._check:
+            return
+        try:
+            slot, entry, error = self._check[1].get_nowait()
+        except Empty:
+            return
+        self.cancel_check()
+        if error:
+            self.status.setText(error + " Nothing was saved.")
+            return
+        # Recheck replacement consent and any pending order after the network round trip.
+        self.commit(False, checked=(slot, entry))
 
     def event(self, event):
         if event.type() == QEvent.WindowDeactivate and hasattr(self, "timeout"):

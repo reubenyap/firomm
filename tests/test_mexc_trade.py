@@ -378,6 +378,26 @@ class TradingTests(unittest.TestCase):
             self.client.prices()
         self.assertFalse(self.writes())
 
+    def test_key_check_only_reads_trading_scopes_and_disarms_previous_preflight(self):
+        with self.assertRaises(MexcError):
+            Client(None, self.cancelled).check_key()
+        self.http.request.assert_not_called()
+        self.client.preflight()
+        self.http.request.reset_mock()
+        self.assertIsNone(self.client.check_key())
+        with self.assertRaises(MexcError):
+            self.client.validate(BUY)
+        calls = self.http.request.call_args_list
+        self.assertEqual(
+            [(call.args[0], call.args[1].partition("?")[0]) for call in calls],
+            [("GET", "/api/v3/time"), ("GET", "/api/v3/apiKeyInfo")],
+        )
+        self.assertTrue("&signature=" in self.http.request.call_args.args[1])
+        self.cancelled.set()
+        with self.assertRaises(MexcError):
+            self.client.check_key()
+        self.assertEqual(self.http.request.call_count, 2)
+
     def test_bad_permissions_stop_even_recovery_before_any_other_private_call(self):
         info = self.data["apiKeyInfo"]
         for patch_info in (
@@ -391,6 +411,7 @@ class TradingTests(unittest.TestCase):
         ):
             self.data["apiKeyInfo"] = dict(info, **patch_info)
             for operation in (
+                self.client.check_key,
                 self.client.preflight,
                 lambda: self.client.query(BUY),
                 lambda: self.client.cancel(BUY),

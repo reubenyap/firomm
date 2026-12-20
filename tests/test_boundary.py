@@ -149,8 +149,9 @@ for network, dial, host, other_dial, other_host in (
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
         stream_imports = {
-            ("trading.py", "nonkyc_http"): {"read_delay"},
-            ("trading.py", "mexc_http"): {"can_poll_orders", "depth_delay"},
+            ("key_dialog.py", "trading"): {"check_key"},
+            ("trading.py", "nonkyc_http"): {"check_key", "read_delay"},
+            ("trading.py", "mexc_http"): {"can_poll_orders", "check_key", "depth_delay"},
             ("mexc_private.py", "mexc_trade"): {"Client"},
             ("mexc_private.py", "mexc_http"): {"defer_reads", "MexcError"},
             ("mexc_private.py", "mexc_feed"): {"_control"},
@@ -207,8 +208,6 @@ for network, dial, host, other_dial, other_host in (
                         self.assertIn(path.name, ("key_dialog.py", "mexc_dialog.py", "trade_dialog.py"))
                     if "key_dialog" in modules:
                         self.assertIn(path.name, ("ui.py", "mexc_dialog.py", "trade_dialog.py"))
-                    if "trading" in modules:
-                        self.assertEqual(path.name, "trade_dialog.py")
                     if "trade_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
                     if "mexc_private" in modules:
@@ -223,6 +222,8 @@ for network, dial, host, other_dial, other_host in (
                         self.assertEqual(node.level, 1)
                         self.assertLessEqual({item.name for item in node.names}, allowed)
                         continue
+                    if "trading" in modules:
+                        self.assertEqual(path.name, "trade_dialog.py")
                     for prefix in ("mexc", "nonkyc", "biconomy"):
                         trade = f"{prefix}_trade.py"
                         if f"{prefix}_trade" in modules:

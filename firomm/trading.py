@@ -24,8 +24,10 @@ from .execution import (
     validate_ticket,
 )
 from .mexc_http import can_poll_orders, depth_delay
+from .mexc_http import check_key as check_mexc_read
 from .mexc_private import THROTTLED, PrivateStream
 from .model import TRADING_VENUES
+from .nonkyc_http import check_key as check_nonkyc_read
 from .nonkyc_http import read_delay
 from .reads import ReadError
 from .risk import BP, ZERO, accounting_precision, down, up
@@ -331,6 +333,18 @@ def preview(plan, market, profile=None):
         + "\n"
         + "\n".join(limits)
     )
+
+
+def check_key(venue, entry, cancelled, *, trading):
+    """Authenticate the selected key using only signed reads."""
+    if trading:
+        CLIENTS[venue](entry, cancelled).check_key()
+    elif venue == "MEXC":
+        check_mexc_read(entry, cancelled)
+    elif venue == "NonKYC":
+        check_nonkyc_read(entry, cancelled)
+    else:
+        raise TradingError("Choose a supported account reader.")
 
 
 @accounting_precision

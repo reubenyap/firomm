@@ -238,20 +238,17 @@ class Client:
             self._check_sync()
             return self._server
 
+    def check_key(self):
+        """A fresh private operation already verifies the key and its exact trading scopes."""
+        with self._operation():
+            self._remaining()
+
     def _authorize(self):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", self._entry.key) or not self._entry.secret:
+        entry = self._entry
+        if entry is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", entry.key) or not entry.secret:
             raise MexcError("A MEXC trading key and secret are required.")
         self._sync()
-        info = self._get("apiKeyInfo")
-        validity = info.get("remainingValidity")
-        if (
-            info.get("accessKey", info.get("apikey")) != self._entry.key
-            or info.get("apikey", self._entry.key) != self._entry.key
-            or info.get("status") != "VALID"
-            or type(validity) is not int
-            or (validity <= 0 and validity != -999)
-            or {p.strip() for p in info["permissions"].split(",")} != _PERMISSIONS
-        ):
+        if not api._valid_key(self._get("apiKeyInfo"), entry.key, _PERMISSIONS):
             raise MexcError("Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE on MEXC.")
 
     def _sign(self, params, *, weight=1, use_depth=False):

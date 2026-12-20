@@ -164,6 +164,26 @@ class NonKycTradeTests(unittest.TestCase):
             signature = hmac.digest(self.entry.secret.encode(), message, "sha256").hex()
             self.assertEqual(headers["X-API-SIGN"], signature)
 
+    def test_key_check_only_reads_balances_and_disarms_previous_preflight(self):
+        with self.assertRaises(api.NonKycError):
+            trade.Client(None, self.stop).check_key()
+        self.conn.request.assert_not_called()
+        self.ready()
+        self.client.preflight()
+        self.replies(TIME, [])
+        self.assertIsNone(self.client.check_key())
+        with self.assertRaises(api.NonKycError):
+            self.client.validate(BUY)
+        self.assertEqual(
+            [call.args for call in self.conn.request.call_args_list],
+            [("GET", "/api/v2/time"), ("GET", "/api/v2/balances?tickerlist=FIRO%2CUSDT")],
+        )
+        self.check_signatures()
+        self.stop.set()
+        with self.assertRaises(api.NonKycError):
+            self.client.check_key()
+        self.assertEqual(self.conn.request.call_count, 2)
+
     def test_public_prices_do_not_authorize_orders(self):
         self.replies(TIME, INFO, BOOK)
         self.assertEqual(self.client.prices(), (D("0.54999"), D("0.56")))

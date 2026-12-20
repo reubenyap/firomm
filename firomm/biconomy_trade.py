@@ -141,15 +141,19 @@ def _rules(rows):
 
 
 def _balances(rows):
+    if not isinstance(rows, list):
+        raise TypeError
     balances = {}
     for row in rows:
         asset = row["coin"]
+        if not isinstance(asset, str) or not asset.strip():
+            raise ValueError
         if asset in ("FIRO", "USDT"):
             if asset in balances:
                 raise ValueError
             free = _amount(row["available"])
             balances[asset] = free, free + _amount(row["freeze"])
-    return balances["FIRO"], balances["USDT"]
+    return balances
 
 
 def _observed_total(value):
@@ -332,6 +336,14 @@ class Client:
         with self._operation():
             return self._server
 
+    def check_key(self):
+        """Check signed account access even when the requested assets are absent."""
+        if self._entry is None:
+            raise BiconomyError("Unlock your Biconomy trading entry.")
+        with self._operation():
+            _balances(self._request("assets"))
+            self._remaining()
+
     def _book(self, rules, active, bounds):
         self._depth_at = time.monotonic()
         depth = self._request("depth")
@@ -366,7 +378,9 @@ class Client:
             if self._profile is not None and set(outstanding(self._profile)) != set(active):
                 raise TradingError("Resolve outstanding orders before a new Biconomy preflight.")
             rules, fee = _rules(self._request("symbols"))
-            (firo, total_firo), (usdt, total_usdt) = _balances(self._request("assets"))
+            balances = _balances(self._request("assets"))
+            firo, total_firo = balances["FIRO"]
+            usdt, total_usdt = balances["USDT"]
             self._check_open(active)
             try:
                 book = self._book(rules, active, bounds)

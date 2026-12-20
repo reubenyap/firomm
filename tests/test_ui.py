@@ -540,7 +540,8 @@ class DesktopTests(unittest.TestCase):
             w.emergency_stop()
             failed.send.assert_not_called()
 
-    def test_local_key_storage_is_separate_from_paper_session(self):
+    @patch("firomm.key_dialog.check_key", return_value=None)
+    def test_local_key_storage_is_separate_from_paper_session(self, check):
         w = self.window
         self.start("Observe")
         recording = self.profile / "book.jsonl"
@@ -565,8 +566,9 @@ class DesktopTests(unittest.TestCase):
                 self.assertFalse(dialog.phrase.text() or dialog.confirm.text())
                 dialog.key.setText(key)
                 dialog.secret.setText(secret)
+                check.assert_not_called()
                 dialog.save.click()
-                self.assertFalse(dialog.vault.unlocked)
+                self.wait(lambda: not dialog.vault.unlocked)
                 self.assertFalse(dialog.key.text() or dialog.secret.text())
                 self.assertFalse(dialog.creating)
             finally:
@@ -588,6 +590,7 @@ class DesktopTests(unittest.TestCase):
             QTimer.singleShot(0, action)
             w.keys.click()
             self.errors.assert_not_called()
+        check.assert_called_once()
         self.wait(lambda: w.status.text() == "Stopped")
         with patch.object(w, "save_path", return_value=str(export)):
             w.export.click()
@@ -612,7 +615,8 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(dialog.vault.unlocked)
         self.assertFalse(dialog.phrase.text() or dialog.confirm.text())
 
-    def test_locked_dialog_masks_and_requires_confirmation(self):
+    @patch("firomm.key_dialog.check_key", return_value=None)
+    def test_locked_dialog_masks_and_requires_confirmation(self, check):
         w = self.window
         dialog = KeyDialog(w, self.profile, w.view.config.venue, w.view.mode)
         self.addCleanup(dialog.close)
@@ -626,6 +630,11 @@ class DesktopTests(unittest.TestCase):
         dialog.unlock.click()
         dialog.key.setText(os.urandom(24).hex())
         dialog.save.click()
+        self.assertIn("secret", dialog.status.text())
+        check.assert_not_called()
+        dialog.secret.setText(os.urandom(24).hex())
+        dialog.save.click()
+        self.wait(lambda: not dialog.vault.unlocked)
         saved = dialog.vault.path.read_bytes()
         dialog.phrase.setText(phrase)
         dialog.unlock.click()
@@ -652,6 +661,7 @@ class DesktopTests(unittest.TestCase):
         dialog.unlock.click()
         dialog.authorize.setChecked(True)
         dialog.remove.click()
+        check.assert_called_once()
         self.assertFalse(dialog.vault.path.exists())
         self.assertFalse(dialog.vault.unlocked)
 

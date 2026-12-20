@@ -146,15 +146,9 @@ def _positive(value):
     return number
 
 
-def _parse(balances, fees, orders, trades, at):
-    if (
-        not isinstance(balances, list)
-        or not isinstance(orders, list)
-        or not isinstance(trades, list)
-        or len(orders) > _MAX_ORDERS
-        or len(trades) > _MAX_FILLS
-    ):
-        raise ValueError
+def _balances(balances):
+    if not isinstance(balances, list):
+        raise TypeError
     amounts = {}
     for row in balances:
         asset = row["asset"]
@@ -166,6 +160,18 @@ def _parse(balances, fees, orders, trades, at):
             _amount(row["held"]),
             _amount(row["pending"]),
         )
+    return tuple(amounts.get(a, (a, None, None, None)) for a in ("FIRO", "USDT"))
+
+
+def _parse(balances, fees, orders, trades, at):
+    if (
+        not isinstance(orders, list)
+        or not isinstance(trades, list)
+        or len(orders) > _MAX_ORDERS
+        or len(trades) > _MAX_FILLS
+    ):
+        raise ValueError
+    amounts = _balances(balances)
     # NonKYC expresses both rates in percent. The desk uses fractions.
     maker, taker = (_amount(fees[key]) / 100 for key in ("makerFee", "takerFee"))
     if max(maker, taker) >= 1:
@@ -212,7 +218,7 @@ def _parse(balances, fees, orders, trades, at):
         )
     return AccountSnapshot(
         at,
-        tuple(amounts.get(a, (a, None, None, None)) for a in ("FIRO", "USDT")),
+        amounts,
         maker,
         taker,
         tuple(sorted(pending, reverse=True)),
@@ -222,7 +228,16 @@ def _parse(balances, fees, orders, trades, at):
 
 def read_account(entry, cancelled):
     """Read once with a user-confirmed read-only key. NonKYC exposes no scope lookup."""
-    if not re.fullmatch(r"[A-Za-z0-9_+./=-]{1,256}", entry.key) or not entry.secret:
+    return _read_account(entry, cancelled, key_only=False)
+
+
+def check_key(entry, cancelled):
+    """Verify a signed balance read. NonKYC exposes no scope lookup."""
+    _read_account(entry, cancelled, key_only=True)
+
+
+def _read_account(entry, cancelled, *, key_only):
+    if entry is None or not re.fullmatch(r"[A-Za-z0-9_+./=-]{1,256}", entry.key) or not entry.secret:
         raise NonKycError("Save a NonKYC key and its paired secret first.")
     try:
         with nonkyc_network():
@@ -244,6 +259,10 @@ def read_account(entry, cancelled):
                 remaining()
                 return result
 
+            if key_only:
+                _balances(signed("balances"))
+                remaining()
+                return
             snapshot = _parse(
                 signed("balances"), signed("fees"), signed("orders"), signed("trades"), server
             )

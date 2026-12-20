@@ -147,6 +147,15 @@ class TransportTests(unittest.TestCase):
             ],
         )
 
+    def test_check_key_only_reads_signed_key_info(self):
+        self.assertIsNone(api.check_key(self.entry, Event()))
+        first, second = self.client.request.call_args_list
+        self.assertEqual(first.args, ("GET", "/api/v3/time"))
+        self.assertEqual(second.args[0], "GET")
+        self.assertEqual(second.args[1].partition("?")[0], "/api/v3/apiKeyInfo")
+        self.assertTrue(second.kwargs["headers"]["X-MEXC-APIKEY"] == self.entry.key)
+        self.assertTrue("&signature=" in second.args[1])
+
     def test_write_scope_and_unrecognized_key_info_block_later_calls(self):
         for changes in (
             {"permissions": "SPOT_ACCOUNT_READ,SPOT_DEAL_READ,SPOT_DEAL_WRITE"},
@@ -158,13 +167,15 @@ class TransportTests(unittest.TestCase):
             {"remainingValidity": -1},
             {"remainingValidity": None},
             {"accessKey": sample().key},
+            {"apikey": sample().key},
         ):
-            self.data = fixtures(self.entry)
-            self.data[1].update(changes)
-            self.client.reset_mock()
-            with self.assertRaises(api.MexcError):
-                api.read_account(self.entry, Event())
-            self.assertEqual(self.client.request.call_count, 2)
+            for operation in (api.read_account, api.check_key):
+                self.data = fixtures(self.entry)
+                self.data[1].update(changes)
+                self.client.reset_mock()
+                with self.assertRaises(api.MexcError):
+                    operation(self.entry, Event())
+                self.assertEqual(self.client.request.call_count, 2)
 
     def stream_reply(self, value, **changes):
         clock, info = fixtures(self.entry)[:2]
@@ -366,6 +377,10 @@ class TransportTests(unittest.TestCase):
         flag.set()
         with self.assertRaises(api.MexcError):
             api.read_account(self.entry, flag)
+        with self.assertRaises(api.MexcError):
+            api.check_key(self.entry, flag)
+        with self.assertRaises(api.MexcError):
+            api.check_key(Entry(self.entry.key), Event())
         self.client.request.assert_not_called()
         self.data[-1][0]["symbol"] = "OTHER"
         with self.assertRaisesRegex(api.MexcError, "Unrecognized"):

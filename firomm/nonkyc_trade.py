@@ -98,6 +98,11 @@ class Client:
             self._day_left()
             return self._clock["serverTime"]
 
+    def check_key(self):
+        """Verify signed read access only, without authorizing a submission."""
+        self._market = None
+        api.check_key(self._entry, self._cancelled)
+
     @contextmanager
     def _session(self, *, new=True, cancellation=False):
         try:
