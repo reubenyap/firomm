@@ -57,6 +57,19 @@ class TradeFormTests(unittest.TestCase):
         self.assertEqual(
             (plan.minutes, plan.max_age, plan.tolerance_bp, plan.target_firo), (1440, 24, 0, D("10.5"))
         )
+        self.assertEqual(plan.skew_bp, 0)
+        self.inputs["skew_bp"] = "80"
+        self.assertEqual(self.plan().skew_bp, 80)
+        for change in ({"skew_bp": "80.1"}, {"target_firo": ""}):
+            with self.subTest(change=change), self.assertRaises(FieldError) as error:
+                plan_values("MEXC", "Two-sided range", {**self.inputs, **change})
+            self.assertEqual(error.exception.field, "skew_bp")
+        self.assertTrue(self.plan(one_sided=True).one_sided)
+        self.assertFalse(self.plan("Liquidation", one_sided=True).one_sided)
+        del self.inputs["skew_bp"], self.inputs["target_firo"]
+        with self.assertRaises(FieldError) as error:
+            self.plan(one_sided=True)
+        self.assertEqual(error.exception.field, "target_firo")
 
     def test_invalid_numbers_have_a_field_and_never_echo_input(self):
         for text in ("", "-1", "1e2", "NaN", "1,2", "1.", "١", "1234567890123", "0.1234567890123"):

@@ -43,7 +43,7 @@ from .model import TRADING_VENUES
 from .reads import ReadError
 from .trade_dashboard import TradeDashboard
 from .trade_form import LIMITS as _LIMITS
-from .trade_form import FieldError, field_names, plan_values
+from .trade_form import FieldError, field_names, plan_values, strategy_values
 from .trade_setup import _QUOTE_OPTIONS, TradeSetup, label
 from .trading import (
     CLIENTS,
@@ -275,6 +275,7 @@ class TradeDialog(QDialog):
         for field in self.fields.values():
             field.textChanged.connect(self._clear_result)
         self.private_updates.toggled.connect(self._clear_result)
+        self.setup.one_sided.toggled.connect(self._clear_result)
 
         right = QVBoxLayout()
         right.setSpacing(12)
@@ -362,7 +363,7 @@ class TradeDialog(QDialog):
         self.test_order = button("Test order (no trade)", lambda: self.begin("test_order"))
         self.test_order.setToolTip(
             "Check the first strategy order with MEXC's test endpoint. "
-            "For two-sided range, only the bid is tested."
+            "A pair tests only the bid. A lone quote tests its proposed buy or sell."
         )
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))
@@ -433,6 +434,7 @@ class TradeDialog(QDialog):
         )
         for field in self.fields.values():
             field.clear()
+        self.setup.one_sided.setChecked(False)
         self.session_cursor = None
         self._select()
         self.reset()
@@ -495,6 +497,13 @@ class TradeDialog(QDialog):
             text = str(value) if isinstance(value, int) else format(value, "f")
             field.setText(text)
             self._suggested[name] = text
+        try:
+            strategy_values(draft.mode, self.setup.values())
+        except FieldError as exc:
+            # The draft sized the skew for its own width and fee, not ones you kept.
+            if exc.field == "skew_bp" and "skew_bp" in self._suggested:
+                self.fields["skew_bp"].clear()
+                del self._suggested["skew_bp"]
         self.reset(
             f"{summary} Filled {len(self._suggested)} fields. Kept your entries and saved limits. "
             "Review the values, then unlock again to preview."
@@ -725,6 +734,7 @@ class TradeDialog(QDialog):
                 self.setup.values(),
                 test_order=test_order,
                 private_updates=self.private_updates.isChecked(),
+                one_sided=self.setup.one_sided.isChecked(),
             )
         )
 

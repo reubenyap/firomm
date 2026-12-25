@@ -20,6 +20,7 @@ FIELDS = {
     "tolerance_bp": "Refresh tolerance (bp)",
     "max_age": "Maximum quote age (seconds)",
     "target_firo": "Target FIRO held",
+    "skew_bp": "Maximum price skew (bp)",
 }
 LIMITS = {
     "min_firo": "Minimum FIRO held",
@@ -27,7 +28,7 @@ LIMITS = {
     "daily_usdt": "Daily order value (USDT)",
     "loss_usdt": "Daily loss stop (USDT)",
 }
-_OPTIONAL = ("tolerance_bp", "max_age", "target_firo")
+_OPTIONAL = ("tolerance_bp", "max_age", "target_firo", "skew_bp")
 
 
 class FieldError(TradingError):
@@ -80,7 +81,7 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", text):
         raise FieldError(name, f"{title} accepts up to 12 digits before and after the decimal point.")
     value = D(text)
-    if value == 0 and name not in ("min_firo", "tolerance_bp"):
+    if value == 0 and name not in ("min_firo", "tolerance_bp", "skew_bp"):
         raise FieldError(name, f"{title} must be greater than zero.")
     if name == "fee_pct" and value > 1:
         raise FieldError(name, "Enter a maximum fee of at most 1%. Enter 0.2 for 0.2%.")
@@ -108,14 +109,33 @@ def strategy_values(mode: str, fields: dict[str, str]) -> dict:
         fee_bp = values["fee_pct"] * 100
         if values["width"] <= fee_bp:
             raise FieldError("width", f"Set half-width above the fee ceiling of {fee_bp:f} bp.")
+        if values.get("skew_bp"):
+            if "target_firo" not in values:
+                raise FieldError("skew_bp", "Price skew needs a target FIRO held.")
+            if values["skew_bp"] > values["width"] - fee_bp:
+                raise FieldError(
+                    "skew_bp",
+                    f"Set price skew to at most {values['width'] - fee_bp:f} bp, "
+                    "the half-width less the fee ceiling.",
+                )
     return values
 
 
 def plan_values(
-    venue: str, mode: str, fields: dict[str, str], *, test_order=False, private_updates=False
+    venue: str,
+    mode: str,
+    fields: dict[str, str],
+    *,
+    test_order=False,
+    private_updates=False,
+    one_sided=False,
 ) -> dict:
     """Build the constructor arguments for one Plan, ignoring inputs for other strategies."""
     values = strategy_values(mode, fields)
+    if mode == "Two-sided range" and one_sided:
+        if "target_firo" not in values:
+            raise FieldError("target_firo", "Enter a target FIRO held to quote one side alone.")
+        values["one_sided"] = True
     # MEXC can test a single quote without daily limits unless inventory sizing needs them.
     if not test_order or venue != "MEXC" or "target_firo" in values:
         limits = {name: parse_field(name, fields.get(name, ""), mode) for name in LIMITS}
