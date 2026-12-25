@@ -714,14 +714,8 @@ class Window(QMainWindow):
         self.loading.setAlignment(Qt.AlignCenter)
         self.real_layout.addWidget(self.loading)
         self.pages.addWidget(self.real_page)
-        # Keep wide paper controls from stretching the entire stacked window
-        # even when the real trading dashboard is the only page visible.
-        self.paper_page = QScrollArea()
-        self.paper_page.setMinimumSize(800, 570)
-        self.paper_page.setWidgetResizable(True)
-        central = QWidget()
-        self.paper_page.setWidget(central)
-        self.pages.addWidget(self.paper_page)
+        self.paper_page = central = QWidget()
+        self.pages.addWidget(central)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(12)
@@ -875,9 +869,7 @@ class Window(QMainWindow):
         if obj is self.setup and event.type() in (QEvent.Show, QEvent.Hide):
             self.actions.setVisible(self.setup.isHidden())
         if obj is self.tabs and event.type() == QEvent.Resize:
-            # Changing the depth chart can itself resize the tab. Let Qt finish
-            # the current layout pass before deciding whether it fits.
-            QTimer.singleShot(0, self, self.show_depth)
+            self.show_depth()
         if event.type() == QEvent.KeyPress and event.key() == Qt.Key_F12:
             if dialog := QApplication.activeModalWidget():
                 dialog.close()
@@ -996,7 +988,9 @@ class Window(QMainWindow):
             self.real_page, self.worker.profile, venue, self.worker.failed
         )
         dialog.setWindowFlags(Qt.Widget)
-        dialog.setMaximumWidth(1390)
+        # Keep the two-column dashboard readable when the paper desk has
+        # expanded the host window to fit a wider toolbar.
+        dialog.setMaximumWidth(1024)
         self.real_layout.addWidget(dialog)
         dialog.finished.connect(self.paper_trading)
         self.pages.setCurrentWidget(self.real_page)
