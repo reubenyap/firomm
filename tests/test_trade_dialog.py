@@ -1287,6 +1287,9 @@ class TradeDialogTests(unittest.TestCase):
     def test_switch_back_from_paper_and_f12_cancels_the_order(self):
         w = self.open_desk()
         w.real_dialog.close_button.click()
+        # Simulate a wide paper toolbar regardless of the runner's font metrics.
+        w.context.setMinimumWidth(1400)
+        self.app.processEvents()
         w.feed_source.setCurrentText("Compare")
         self.assertFalse(w.real.isEnabled())
         w.feed_source.setCurrentText("MEXC")
@@ -1297,7 +1300,8 @@ class TradeDialogTests(unittest.TestCase):
         self.preview(d, "Buyback")
         self.assertLessEqual(d.width(), 1024)
         self.assertLessEqual(d.height(), 768)
-        self.assertEqual(d.findChild(QScrollArea).horizontalScrollBar().maximum(), 0)
+        self.assertEqual(d.setup.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
         self.assertTrue(d.rect().contains(d.stop.geometry()))
         d.confirm.setText("TRADE MEXC")
         d.start.click()
