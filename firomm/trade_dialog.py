@@ -275,6 +275,7 @@ class TradeDialog(QDialog):
         for field in self.fields.values():
             field.textChanged.connect(self._clear_result)
         self.private_updates.toggled.connect(self._clear_result)
+        self.setup.one_sided.toggled.connect(self._clear_result)
 
         right = QVBoxLayout()
         right.setSpacing(12)
@@ -433,6 +434,7 @@ class TradeDialog(QDialog):
         )
         for field in self.fields.values():
             field.clear()
+        self.setup.one_sided.setChecked(False)
         self.session_cursor = None
         self._select()
         self.reset()
@@ -725,6 +727,7 @@ class TradeDialog(QDialog):
                 self.setup.values(),
                 test_order=test_order,
                 private_updates=self.private_updates.isChecked(),
+                one_sided=self.setup.one_sided.isChecked(),
             )
         )
 

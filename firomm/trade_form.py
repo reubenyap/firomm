@@ -122,10 +122,20 @@ def strategy_values(mode: str, fields: dict[str, str]) -> dict:
 
 
 def plan_values(
-    venue: str, mode: str, fields: dict[str, str], *, test_order=False, private_updates=False
+    venue: str,
+    mode: str,
+    fields: dict[str, str],
+    *,
+    test_order=False,
+    private_updates=False,
+    one_sided=False,
 ) -> dict:
     """Build the constructor arguments for one Plan, ignoring inputs for other strategies."""
     values = strategy_values(mode, fields)
+    if mode == "Two-sided range" and one_sided:
+        if "target_firo" not in values:
+            raise FieldError("target_firo", "Enter a target FIRO held to quote one side alone.")
+        values["one_sided"] = True
     # MEXC can test a single quote without daily limits unless inventory sizing needs them.
     if not test_order or venue != "MEXC" or "target_firo" in values:
         limits = {name: parse_field(name, fields.get(name, ""), mode) for name in LIMITS}

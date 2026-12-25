@@ -539,7 +539,9 @@ class TradeDialogTests(unittest.TestCase):
         fields = [d.fields[name] for name in trade_dialog._QUOTE_OPTIONS]
         self.assertTrue(d.private_updates.isVisible())
         self.assertFalse(d.private_updates.isChecked() or any(f.isVisible() for f in fields))
+        self.assertFalse(d.setup.one_sided.isVisible())
         self.configure(d, "Two-sided range")
+        self.assertTrue(d.setup.one_sided.isVisible() and d.setup.one_sided.toolTip())
         self.assertTrue(all(f.isVisible() and not f.text() and f.placeholderText() for f in fields))
         plan = d.read_plan()
         self.assertEqual((plan.tolerance_bp, plan.max_age, plan.target_firo), (D(10), 180, None))
@@ -551,7 +553,12 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual((plan.tolerance_bp, plan.max_age, plan.target_firo), (D(0), 24, D("42.5")))
         self.assertTrue(plan.private_updates)
         self.assertEqual(d.read_plan(test_order=True), replace(plan, private_updates=False))
+        self.assertFalse(plan.one_sided)
+        d.setup.one_sided.setChecked(True)
+        self.assertEqual(d.read_plan(), replace(plan, one_sided=True))
+        self.assertIn("One side alone", d.setup.rules_text())
         self.configure(d, "Buyback")
+        self.assertFalse(d.setup.one_sided.isChecked() or d.setup.one_sided.isVisible())
         self.assertFalse(
             d.private_updates.isChecked() or any(f.isVisible() or f.text() for f in fields)
         )

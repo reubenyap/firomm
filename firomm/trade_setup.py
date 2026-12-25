@@ -156,6 +156,13 @@ class TradeSetup(QFrame):
             "Enable private updates for this session only. Tests, previews and recovery use REST."
         )
         form.addRow(self.private_updates)
+        self.one_sided = QCheckBox("Quote one side alone\nat an inventory limit")
+        self.one_sided.setToolTip(
+            "Needs a target. When inventory sizing leaves the buy or the sell too small, "
+            "place only the other order, which moves holdings back toward the target. "
+            "Unchecked, the bot waits until both orders fit."
+        )
+        form.addRow(self.one_sided)
         self.help = label(style="muted", wrap=True)
         self.help.hide()
         layout.addWidget(self.help)
@@ -218,6 +225,9 @@ class TradeSetup(QFrame):
         self.fields["limit"].setAccessibleName(price)
         form.setRowVisible(self.limit_box, self.limits_page or not simple)
         form.setRowVisible(self.private_updates, not simple and self.venue == "MEXC")
+        form.setRowVisible(self.one_sided, not simple and paired)
+        if not paired:
+            self.one_sided.setChecked(False)
         self.back.setVisible(self.limits_page)
         self.forward.setVisible(simple and not self.limits_page)
         self.scroll.verticalScrollBar().setValue(0)
@@ -289,4 +299,6 @@ class TradeSetup(QFrame):
             )
             if data["skew_bp"]:
                 parts.append(f"Price skew up to {data['skew_bp']} bp")
+            if self.one_sided.isChecked():
+                parts.append("One side alone at an inventory limit")
         return "   ·   ".join(parts)

@@ -62,6 +62,34 @@ class QuoteTests(unittest.TestCase):
                 self.assertLess(bid, D("0.55") * D("0.998"))
                 self.assertGreater(ask * D("0.998"), D("0.55"))
 
+    def test_one_side_quotes_alone_only_when_inventory_sizing_drops_the_other(self):
+        limits = replace(LIMITS, min_firo=D(60))
+        plan = replace(PAIR, limits=limits, target_firo=D(80), skew_bp=D(40), one_sided=True)
+        for held, expected in (
+            (62, [("buy", D(4), D("0.5464"))]),
+            (100, [("buy", D(2), D("0.5434")), ("sell", D(4), D("0.5544"))]),
+            (116, [("sell", D(4), D("0.5536"))]),
+            (120, [("sell", D(4), D("0.5533"))]),
+        ):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual([(t.side, t.qty, t.price) for t in pair], expected)
+                if len(pair) == 1:
+                    self.assertEqual(replace(plan, one_sided=False).quotes(book, EMPTY, 0), ())
+        # Thin depth is no reason to quote alone, even above target.
+        long = replace(BOOK, total_firo=D(100), bid_qty=D(5))
+        self.assertEqual(plan.quotes(long, EMPTY, 0), ())
+        # A resting pair is canceled, never compared, once the plan is one order.
+        short = replace(BOOK, total_firo=D(70), firo=D(70))
+        pair = plan.quotes(short, EMPTY, 0)
+        self.assertEqual(len(pair), 2)
+        self.assertFalse(plan.retain(replace(short, ask_qty=D(30)), EMPTY, pair))
+        self.assertIn("one side alone", preview(replace(plan, venue="NonKYC"), BOOK))
+        for change in ({"target_firo": None, "skew_bp": D(0)}, {"one_sided": 1}):
+            with self.subTest(change=change), self.assertRaises(TradingError):
+                replace(plan, **change)
+
     def test_inventory_size_floors_only_after_scaling_in_whole_steps(self):
         # At either boundary 22.08 * 2 / 24 is exactly 184 steps. Rounding
         # the ratio first can lose a step and put the bid below 1 USDT.
@@ -253,6 +281,29 @@ class MaintenanceTests(unittest.TestCase):
         )
         self.assertIsNone(pending(self.profile))
         self.private.assert_not_called()
+
+    def test_a_lone_quote_rests_like_a_slice_and_is_replaced_each_cycle(self):
+        held = replace(BOOK, total_firo=D(116), firo=D(116))
+        self.client.preflight.return_value = held
+        self.session(replace(PAIR, target_firo=D(80), one_sided=True)).run()
+        sent = [c.args[0] for c in self.client.submit.call_args_list]
+        self.assertEqual({(t.side, t.qty, t.price) for t in sent}, {("sell", D(4), D("0.5555"))})
+        self.assertEqual([c.args[0] for c in self.client.cancel.call_args_list], sent)
+        self.assertGreater(len(sent), 1)
+        self.assertFalse(any(c.kwargs for c in self.client.preflight.call_args_list))
+        self.assertIn("Quoting only the sell toward the target.", " ".join(self.events))
+        self.assertIsNone(pending(self.profile))
+        # A fill ends the cycle and the next one sizes from the new holdings.
+        self.client.submit.reset_mock()
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+        after = replace(
+            held, total_firo=D(112), firo=D(112), total_usdt=D("102.222"), usdt=D("102.222")
+        )
+        self.client.preflight.side_effect = [held, after, after, after, after, after, after]
+        self.now = 0
+        self.session(replace(PAIR, target_firo=D(80), one_sided=True, minutes=1)).run()
+        self.assertEqual(self.client.submit.call_args_list[0].args[0].side, "sell")
+        self.assertIsNone(pending(self.profile))
 
     def test_age_during_status_check_cleans_up_and_requotes(self):
         session = self.session(replace(PAIR, max_age=24, minutes=1))
