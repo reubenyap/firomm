@@ -37,6 +37,31 @@ class QuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "balance"):
             plan.quotes(replace(BOOK, total_firo=None), EMPTY, 0)
 
+    def test_price_skew_moves_both_quotes_toward_the_target(self):
+        plan = replace(PAIR, target_firo=D(80), skew_bp=D(40))
+        for held, expected in (
+            (40, ("0.5455", "0.5567")),
+            (80, ("0.5445", "0.5555")),
+            (100, ("0.5434", "0.5544")),
+        ):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual(tuple(t.price for t in pair), tuple(map(D, expected)))
+                self.assertTrue(plan.retain(book, EMPTY, pair))
+        # A shifted quote stays at or behind the best price.
+        wide = replace(BOOK, bid=D("0.54"), ask=D("0.56"))
+        self.assertEqual(plan._prices(wide), (D("0.5400"), D("0.5600")))
+        # The full shift applies at a limit. The nearer quote still clears the
+        # fee ceiling: 0.5511 would net below the 0.55 midpoint.
+        widest = replace(plan, skew_bp=D(80))
+        for held, expected in ((120, ("0.5401", "0.5512")), (0, ("0.5488", "0.5600"))):
+            with self.subTest(held=held):
+                bid, ask = widest._prices(replace(BOOK, total_firo=D(held)))
+                self.assertEqual((bid, ask), tuple(map(D, expected)))
+                self.assertLess(bid, D("0.55") * D("0.998"))
+                self.assertGreater(ask * D("0.998"), D("0.55"))
+
     def test_inventory_size_floors_only_after_scaling_in_whole_steps(self):
         # At either boundary 22.08 * 2 / 24 is exactly 184 steps. Rounding
         # the ratio first can lose a step and put the bid below 1 USDT.
@@ -107,12 +132,19 @@ class QuoteTests(unittest.TestCase):
             {"target_firo": D(120)},
             {"target_firo": D("NaN")},
             {"target_firo": D(70), "limits": None},
+            {"skew_bp": D(40)},
+            {"target_firo": D(80), "skew_bp": D(81)},
+            {"target_firo": D(80), "skew_bp": D("NaN")},
+            {"target_firo": D(80), "skew_bp": D(-1)},
+            {"target_firo": D(80), "skew_bp": 40},
             {"private_updates": 1},
         ):
             with self.subTest(change=change), self.assertRaises(TradingError):
                 replace(PAIR, **change)
         with self.assertRaises(TradingError):
             replace(MANUAL, target_firo=D(80), limits=LIMITS)
+        skewed = replace(RANGE, target_firo=D(80), skew_bp=D(40))
+        self.assertIn("target 80 FIRO / price skew up to 40 bp", preview(skewed, BOOK))
         for venue in ("NonKYC", "Biconomy"):
             self.assertIn(
                 "target 80 FIRO", preview(replace(RANGE, venue=venue, target_firo=D(80)), BOOK)

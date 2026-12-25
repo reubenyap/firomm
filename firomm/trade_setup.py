@@ -24,6 +24,7 @@ _QUOTE_OPTIONS = {
     "tolerance_bp": "10 (0 to 100)",
     "max_age": "180 (24 to 600)",
     "target_firo": "Optional",
+    "skew_bp": "Optional (needs a target)",
 }
 _TIPS = {
     "total": "Maximum FIRO to buy or sell over the session. In a range each side has its own cap.",
@@ -38,6 +39,7 @@ _TIPS = {
     "tolerance_bp": "How far a quote price can drift before replacement. 10 basis points is 0.1%.",
     "max_age": "Refresh a resting quote at the next check after this many seconds, even if its price is unchanged.",
     "target_firo": "Preferred total FIRO on this exchange, including locked funds. Above target the bot buys less. Below target it sells less. Leave blank to disable this adjustment.",
+    "skew_bp": "Moves both quotes down when you hold more FIRO than the target and up when you hold less. The full shift applies at an inventory limit. Neither quote moves inside the best price or within the fee ceiling of the midpoint. Leave blank for none.",
     "min_firo": "Lowest total FIRO balance allowed after sales and possible fees. Includes locked FIRO.",
     "max_firo": "Highest total FIRO balance allowed after purchases. Includes locked FIRO.",
     "daily_usdt": "Combined value of buys and sells at their limit prices for this exchange and UTC day. Open orders also use this budget.",
@@ -285,4 +287,6 @@ class TradeSetup(QFrame):
                     else "No inventory target",
                 ]
             )
+            if data["skew_bp"]:
+                parts.append(f"Price skew up to {data['skew_bp']} bp")
         return "   ·   ".join(parts)

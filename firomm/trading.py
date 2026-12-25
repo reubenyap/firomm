@@ -44,10 +44,12 @@ CYCLE = 3 * INTERVAL
 OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
 
 
-def _range_prices(market, lower, upper, width, fee_pct):
+def _range_prices(market, lower, upper, width, fee_pct, lean=ZERO, skew=ZERO):
     mid = (market.bid + market.ask) / 2
     tick = market.rules.tick
-    bid, ask, _, _ = prices(mid, ZERO, ZERO, width, tick)
+    # Like a reservation price, a long position moves both quotes down and a short one up.
+    # ponytail: fixed maximum shift. Scale it by measured volatility once widths adapt.
+    bid, ask, _, _ = prices(mid, lean, skew, width, tick)
     bid, ask = min(bid, market.bid), max(ask, market.ask)
     # An ask paying fees in USDT must net strictly above the midpoint.
     net_tick = tick * (1 - fee_pct / 100)
@@ -79,6 +81,7 @@ class Plan:
     tolerance_bp: D = D(10)
     max_age: int = 180
     target_firo: D | None = None
+    skew_bp: D = ZERO
 
     @property
     def manual(self):
@@ -153,6 +156,14 @@ class Plan:
                 raise TradingError("Set lower < upper and a half-width above the fee ceiling in bp.")
         elif not amount(self.limit):
             raise TradingError("Set a positive limit price.")
+        if self.skew_bp != ZERO and not (
+            self.target_firo is not None
+            and amount(self.skew_bp)
+            and self.skew_bp <= self.width - self.fee_pct * 100
+        ):
+            raise TradingError(
+                "Price skew needs a FIRO target and at most the half-width less the fee ceiling in bp."
+            )
 
     @accounting_precision
     def check_fees(self, fills):
@@ -198,9 +209,24 @@ class Plan:
         room, span = self._inventory_scale(market, side)
         return (min(remaining * span, cap * room) // (step * span)) * step
 
+    def _lean(self, market):
+        """Share of the room between target and limit in use. Positive above target."""
+        if not self.skew_bp:
+            return ZERO
+        (buy, above), (sell, below) = (self._inventory_scale(market, side) for side in self.sides)
+        return sell / below - buy / above
+
     def _prices(self, market):
         if self.paired:
-            return _range_prices(market, self.lower, self.upper, self.width, self.fee_pct)
+            return _range_prices(
+                market,
+                self.lower,
+                self.upper,
+                self.width,
+                self.fee_pct,
+                self._lean(market),
+                self.skew_bp,
+            )
         if self.manual:
             return self.limit, self.limit
         return min(market.bid, self.limit), max(market.ask, self.limit)
@@ -367,6 +393,7 @@ def suggest(venue, mode, market, limits=None) -> Plan:
         width=width,
         limits=limits,
         target_firo=held.normalize() if paired else None,
+        skew_bp=min(D(20), (width - fee_pct * 100) / 2) if paired else ZERO,
     )
 
 
@@ -509,6 +536,8 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
             )
     if plan.paired:
         target = "" if plan.target_firo is None else f" / target {plan.target_firo:f} FIRO"
+        if plan.skew_bp:
+            target += f" / price skew up to {plan.skew_bp:f} bp"
         limits.append(f"Refresh beyond {plan.tolerance_bp:f} bp or at {plan.max_age}s{target}")
     if plan.private_updates:
         limits.append("Private MEXC updates enabled for this session. REST checks continue.")
