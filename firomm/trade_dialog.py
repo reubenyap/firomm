@@ -363,7 +363,7 @@ class TradeDialog(QDialog):
         self.test_order = button("Test order (no trade)", lambda: self.begin("test_order"))
         self.test_order.setToolTip(
             "Check the first strategy order with MEXC's test endpoint. "
-            "For two-sided range, only the bid is tested."
+            "A pair tests only the bid. A lone quote tests its proposed buy or sell."
         )
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))

@@ -102,6 +102,31 @@ class QuoteTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(TradingError):
                 replace(plan, **change)
 
+    def test_small_unscaled_cap_never_permits_a_lone_sale(self):
+        # At these prices 1.83 FIRO clears 1 USDT on the ask only. Even
+        # above target, the cap alone is enough to rule out a bid.
+        for venue in ("MEXC", "NonKYC", "Biconomy"):
+            plan = replace(PAIR, venue=venue, target_firo=D(100), one_sided=True, clip=D("1.83"))
+            for held in (99, 100, 101, 116):
+                with self.subTest(venue=venue, held=held):
+                    book = replace(BOOK, total_firo=D(held), firo=D(held))
+                    self.assertEqual(plan.quotes(book, EMPTY, 0), ())
+            # One more step makes the full bid tradable. Inventory sizing
+            # alone can now remove it above target.
+            enough = replace(plan, clip=D("1.84"))
+            self.assertEqual(len(enough.quotes(BOOK, EMPTY, 0)), 2)
+            high = replace(BOOK, total_firo=D(116), firo=D(116))
+            self.assertEqual([t.side for t in enough.quotes(high, EMPTY, 0)], ["sell"])
+
+    def test_wait_reason_ignores_the_side_omitted_for_inventory(self):
+        plan = replace(PAIR, target_firo=D(80), one_sided=True)
+        book = replace(BOOK, total_firo=D(116), firo=D(116), ask_qty=D(5))
+        self.assertIn("ask depth", trading._wait_reason(plan, book, EMPTY, 0))
+        with self.assertRaises(TradingError) as error:
+            preview(plan, book)
+        self.assertIn("sell at", str(error.exception))
+        self.assertNotIn("buy at", str(error.exception))
+
     def test_inventory_size_floors_only_after_scaling_in_whole_steps(self):
         # At either boundary 22.08 * 2 / 24 is exactly 184 steps. Rounding
         # the ratio first can lose a step and put the bid below 1 USDT.
@@ -293,6 +318,24 @@ class MaintenanceTests(unittest.TestCase):
         )
         self.assertIsNone(pending(self.profile))
         self.private.assert_not_called()
+
+    def test_undersized_bid_cannot_submit_a_sell_below_target(self):
+        self.client.preflight.return_value = replace(BOOK, total_firo=D(99), firo=D(99))
+        plan = replace(PAIR, target_firo=D(100), one_sided=True, clip=D("1.83"))
+        with self.assertRaisesRegex(TradingError, "buy at"):
+            self.session(plan).run()
+        self.client.submit.assert_not_called()
+        self.assertIsNone(pending(self.profile))
+
+    def test_mexc_diagnostic_tests_the_lone_sell(self):
+        self.client.preflight.return_value = replace(BOOK, total_firo=D(116), firo=D(116))
+        plan = replace(PAIR, target_firo=D(80), one_sided=True)
+        result = trading.diagnose(self.entry, self.stop, plan)
+        self.client.test_order.assert_called_once()
+        self.assertEqual(self.client.test_order.call_args.args[0].side, "sell")
+        self.assertIn("Test accepted for sell", result)
+        self.assertNotIn("Only the bid", result)
+        self.client.submit.assert_not_called()
 
     def test_a_lone_quote_rests_like_a_slice_and_is_replaced_each_cycle(self):
         held = replace(BOOK, total_firo=D(116), firo=D(116))

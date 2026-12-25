@@ -159,7 +159,7 @@ class TradeSetup(QFrame):
         self.one_sided = QCheckBox("Quote one side alone\nat an inventory limit")
         self.one_sided.setToolTip(
             "Needs a target. When inventory sizing leaves even a full-size buy or sell too small, "
-            "place only the other order, which moves holdings back toward the target. "
+            "buy below target or sell above it. A fill can take holdings past the target. "
             "Unchecked, the bot waits until both orders fit."
         )
         form.addRow(self.one_sided)

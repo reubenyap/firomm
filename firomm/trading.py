@@ -216,6 +216,18 @@ class Plan:
         room, span = self._inventory_scale(market, side)
         return (min(remaining * span, cap * room) // (step * span)) * step
 
+    def _omit_for_inventory(self, market, side, price):
+        """Only inventory sizing may turn a tradable full order into an omitted leg."""
+        if not self.one_sided:
+            return False
+        minimum = _minimum(market.rules, price)
+        if self.clip < minimum:
+            return False
+        room, span = self._inventory_scale(market, side)
+        # The minimum is already rounded up to a whole step. Compare before
+        # division so an exact boundary cannot be lost to decimal rounding.
+        return room < span and self.clip * room < minimum * span
+
     def _lean(self, market):
         """Share of the room between target and limit in use. Positive above target."""
         if not self.skew_bp:
@@ -257,16 +269,9 @@ class Plan:
             if not self.manual:
                 qty = self._slice_size(market, side, self._released(elapsed) - filled[side])
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
-                    if not self.one_sided:
-                        return ()
-                    # Drop a side only when inventory sizing leaves even the full
-                    # order cap too small. Depth and pacing still wait for both.
-                    # The side dropped adds to the imbalance, so the other reduces it.
-                    room, span = self._inventory_scale(market, side)
-                    most = (self.clip * room // (rules.step * span)) * rules.step
-                    if most > 0 and most >= rules.min_qty and price * most >= rules.min_value:
-                        return ()
-                    continue
+                    if self._omit_for_inventory(market, side, price):
+                        continue
+                    return ()
             ticket = Ticket(
                 self.venue, side, price, qty, new_id(), self.venue == "MEXC" and not self.manual
             )
@@ -427,7 +432,7 @@ def _slice_errors(plan, market, filled):
         minimum = _minimum(rules, price)
         remaining = plan.total - filled[side]
         qty = plan._slice_size(market, side, remaining)
-        if qty >= minimum:
+        if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
         detail = (
             f"{plan.venue} {side} at {price:f} USDT would be {qty:f} FIRO, "
@@ -474,7 +479,7 @@ def _wait_reason(plan, market, filled, elapsed):
         )
         minimum = _minimum(market.rules, price)
         qty = plan._slice_size(market, side, plan._released(elapsed) - filled[side])
-        if qty >= minimum:
+        if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
         remaining = plan.total - filled[side]
         if remaining < minimum:
