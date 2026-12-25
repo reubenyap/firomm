@@ -158,7 +158,7 @@ class TradeSetup(QFrame):
         form.addRow(self.private_updates)
         self.one_sided = QCheckBox("Quote one side alone\nat an inventory limit")
         self.one_sided.setToolTip(
-            "Needs a target. When inventory sizing leaves the buy or the sell too small, "
+            "Needs a target. When inventory sizing leaves even a full-size buy or sell too small, "
             "place only the other order, which moves holdings back toward the target. "
             "Unchecked, the bot waits until both orders fit."
         )
@@ -297,7 +297,7 @@ class TradeSetup(QFrame):
                     else "No inventory target",
                 ]
             )
-            if data["skew_bp"]:
+            if Decimal(data["skew_bp"] or 0):
                 parts.append(f"Price skew up to {data['skew_bp']} bp")
             if self.one_sided.isChecked():
                 parts.append("One side alone at an inventory limit")

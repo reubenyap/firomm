@@ -43,7 +43,7 @@ from .model import TRADING_VENUES
 from .reads import ReadError
 from .trade_dashboard import TradeDashboard
 from .trade_form import LIMITS as _LIMITS
-from .trade_form import FieldError, field_names, plan_values
+from .trade_form import FieldError, field_names, plan_values, strategy_values
 from .trade_setup import _QUOTE_OPTIONS, TradeSetup, label
 from .trading import (
     CLIENTS,
@@ -497,6 +497,13 @@ class TradeDialog(QDialog):
             text = str(value) if isinstance(value, int) else format(value, "f")
             field.setText(text)
             self._suggested[name] = text
+        try:
+            strategy_values(draft.mode, self.setup.values())
+        except FieldError as exc:
+            # The draft sized the skew for its own width and fee, not ones you kept.
+            if exc.field == "skew_bp" and "skew_bp" in self._suggested:
+                self.fields["skew_bp"].clear()
+                del self._suggested["skew_bp"]
         self.reset(
             f"{summary} Filled {len(self._suggested)} fields. Kept your entries and saved limits. "
             "Review the values, then unlock again to preview."

@@ -49,6 +49,13 @@ class QuoteTests(unittest.TestCase):
                 pair = plan.quotes(book, EMPTY, 0)
                 self.assertEqual(tuple(t.price for t in pair), tuple(map(D, expected)))
                 self.assertTrue(plan.retain(book, EMPTY, pair))
+        # The shift stops at a range bound that the unshifted quote fits.
+        long = replace(BOOK, total_firo=D(100))
+        self.assertEqual(replace(plan, lower=D("0.5440"))._prices(long), (D("0.5440"), D("0.5544")))
+        short = replace(BOOK, total_firo=D(40))
+        self.assertEqual(replace(plan, upper=D("0.5560"))._prices(short), (D("0.5455"), D("0.5560")))
+        with self.assertRaisesRegex(TradingError, "inside the confirmed range"):
+            replace(plan, lower=D("0.5446"))._prices(long)
         # A shifted quote stays at or behind the best price.
         wide = replace(BOOK, bid=D("0.54"), ask=D("0.56"))
         self.assertEqual(plan._prices(wide), (D("0.5400"), D("0.5600")))
@@ -77,14 +84,19 @@ class QuoteTests(unittest.TestCase):
                 self.assertEqual([(t.side, t.qty, t.price) for t in pair], expected)
                 if len(pair) == 1:
                     self.assertEqual(replace(plan, one_sided=False).quotes(book, EMPTY, 0), ())
-        # Thin depth is no reason to quote alone, even above target.
-        long = replace(BOOK, total_firo=D(100), bid_qty=D(5))
-        self.assertEqual(plan.quotes(long, EMPTY, 0), ())
+        # Nor is a side with nothing left on a venue without minimums.
+        free = replace(BOOK, rules=replace(BOOK.rules, min_qty=D(0), min_value=D(0)), total_firo=D(100))
+        self.assertEqual(plan.quotes(free, {"buy": plan.total, "sell": D(0)}, 0), ())
+        # Thin depth is no reason to quote alone, even combined with a partly used cap.
+        for depth in (5, 25, 30):
+            with self.subTest(depth=depth):
+                long = replace(BOOK, total_firo=D(100), bid_qty=D(depth))
+                self.assertEqual(plan.quotes(long, EMPTY, 0), ())
         # A resting pair is canceled, never compared, once the plan is one order.
-        short = replace(BOOK, total_firo=D(70), firo=D(70))
-        pair = plan.quotes(short, EMPTY, 0)
-        self.assertEqual(len(pair), 2)
-        self.assertFalse(plan.retain(replace(short, ask_qty=D(30)), EMPTY, pair))
+        flat = replace(plan, skew_bp=D(0))
+        pair = flat.quotes(replace(BOOK, total_firo=D(70), firo=D(70)), EMPTY, 0)
+        self.assertEqual([t.qty for t in pair], [4, 2])
+        self.assertFalse(flat.retain(replace(BOOK, total_firo=D(62), firo=D(62)), EMPTY, pair))
         self.assertIn("one side alone", preview(replace(plan, venue="NonKYC"), BOOK))
         for change in ({"target_firo": None, "skew_bp": D(0)}, {"one_sided": 1}):
             with self.subTest(change=change), self.assertRaises(TradingError):
@@ -303,6 +315,38 @@ class MaintenanceTests(unittest.TestCase):
         self.now = 0
         self.session(replace(PAIR, target_firo=D(80), one_sided=True, minutes=1)).run()
         self.assertEqual(self.client.submit.call_args_list[0].args[0].side, "sell")
+        self.assertIsNone(pending(self.profile))
+
+    def test_a_lone_quote_retires_on_a_partial_fill_and_wakes_on_private_updates(self):
+        held = replace(BOOK, total_firo=D(116), firo=D(116))
+        after = replace(
+            held, total_firo=D(115), firo=D(115), total_usdt=D("100.5555"), usdt=D("100.5555")
+        )
+        plan = replace(PAIR, target_firo=D(80), one_sided=True, minutes=1)
+        canceled = []
+
+        def cancel(ticket):
+            canceled.append(self.now)
+            self.stop.set()
+            return report(ticket, 1, terminal=True)
+
+        self.client.preflight.side_effect = [held] + [after] * 9
+        self.client.query.side_effect = lambda t: report(t, 1)
+        self.client.cancel.side_effect = cancel
+        self.session(plan).run()
+        self.assertEqual(canceled, [12])  # The first status check, not the end of the slice.
+        self.assertIsNone(pending(self.profile))
+
+        checked = []
+        self.now = 0
+        self.stop.clear()
+        self.hint.set()
+        self.client.preflight.side_effect = None
+        self.client.preflight.return_value = after
+        self.client.query.side_effect = lambda t: (checked.append(self.now), report(t))[1]
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+        self.session(replace(plan, private_updates=True)).run()
+        self.assertEqual(checked[:2], [0, 12])
         self.assertIsNone(pending(self.profile))
 
     def test_age_during_status_check_cleans_up_and_requotes(self):

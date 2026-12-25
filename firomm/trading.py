@@ -50,6 +50,10 @@ def _range_prices(market, lower, upper, width, fee_pct, lean=ZERO, skew=ZERO):
     # Like a reservation price, a long position moves both quotes down and a short one up.
     # ponytail: fixed maximum shift. Scale it by measured volatility once widths adapt.
     bid, ask, _, _ = prices(mid, lean, skew, width, tick)
+    if skew:
+        # The shift alone never carries a quote outside the range. Stop at the bound.
+        flat_bid, flat_ask, _, _ = prices(mid, ZERO, ZERO, width, tick)
+        bid, ask = max(bid, min(flat_bid, lower)), min(ask, max(flat_ask, upper))
     bid, ask = min(bid, market.bid), max(ask, market.ask)
     # An ask paying fees in USDT must net strictly above the midpoint.
     net_tick = tick * (1 - fee_pct / 100)
@@ -201,11 +205,11 @@ class Plan:
             span = self.target_firo - self.limits.min_firo
         return max(ZERO, min(room, span)), span
 
-    def _slice_size(self, market, side, remaining, *, scaled=True):
+    def _slice_size(self, market, side, remaining):
         step = market.rules.step
         depth = market.bid_qty if side == "buy" else market.ask_qty
         cap = min(self.clip, depth * self.participation / 100)
-        if self.target_firo is None or not scaled:
+        if self.target_firo is None:
             return down(min(remaining, cap), step)
         # Floor once in whole steps so a repeating room/span ratio cannot
         # lose a step at an exact exchange boundary.
@@ -251,13 +255,16 @@ class Plan:
             price = bid if side == "buy" else ask
             qty = self.total
             if not self.manual:
-                remaining = self._released(elapsed) - filled[side]
-                qty = self._slice_size(market, side, remaining)
+                qty = self._slice_size(market, side, self._released(elapsed) - filled[side])
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
-                    # Only inventory sizing may drop a side. It shrinks the side that
-                    # adds to the imbalance, so the lone quote moves holdings back.
-                    full = self._slice_size(market, side, remaining, scaled=False)
-                    if not self.one_sided or full < rules.min_qty or price * full < rules.min_value:
+                    if not self.one_sided:
+                        return ()
+                    # Drop a side only when inventory sizing leaves even the full
+                    # order cap too small. Depth and pacing still wait for both.
+                    # The side dropped adds to the imbalance, so the other reduces it.
+                    room, span = self._inventory_scale(market, side)
+                    most = (self.clip * room // (rules.step * span)) * rules.step
+                    if most > 0 and most >= rules.min_qty and price * most >= rules.min_value:
                         return ()
                     continue
             ticket = Ticket(
@@ -800,7 +807,9 @@ class Session:
             until = min(until, self.quote_until)
         # Coalesce bursts into at most one extra status pass. A stream cannot
         # postpone normal polling, spend cancellation capacity or skip cooldown.
-        watch = self.stream and len(self.active) == len(self.plan.sides)
+        watch = self.stream and (
+            len(self.active) == len(self.plan.sides) or (self.active and self.quote_until is None)
+        )
         while watch and not self.is_set() and now < until:
             if self.stream.changed.is_set() and can_poll_orders(len(self.active)):
                 if not self._early_check():
@@ -903,7 +912,7 @@ class Session:
                 client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
-                if report.filled and (self.quote_until is not None or report.fee):
+                if report.filled and (self.plan.paired or report.fee):
                     return  # Retire range quotes and fee-bearing remainders before trade history.
                 if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
@@ -1049,7 +1058,7 @@ class Session:
                     mark_unsent(self.profile, ticket)
                 raise
             self._observe(ticket, result)
-            if self.active and result.filled and (self.quote_until is not None or result.fee):
+            if self.active and result.filled and (self.plan.paired or result.fee):
                 # Cancel remaining size before waiting or fetching history.
                 # A fully filled first bid has no live remainder to cancel.
                 return
