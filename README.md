@@ -21,11 +21,13 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.9.0.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
+**Session setup.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
 
 **Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
-**Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. An optional price skew also moves both quotes down above the target and up below it. At an inventory limit the desk can optionally quote only the side that moves holdings back. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
+**Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it.
+
+**New in 0.10.0.** An optional price skew moves both range quotes down above the target and up below it. Near an inventory limit, you can allow a single order that moves holdings toward the target. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
 
 For earlier fill checks, open **Advanced** and enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue during ordinary disconnects. If MEXC imposes a cooldown, even cancellations may be blocked. Check open orders directly on MEXC.
 
@@ -95,7 +97,7 @@ To uninstall, quit the desk and delete the extracted Windows folder or Mac app. 
 
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.9.0` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+After the intended commit passes on `main`, push a version tag such as `v0.10.0` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
 
 With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. Only the maintainer can create version tags. They cannot be moved or deleted. Future releases are immutable after publication. Correct a published binary by releasing a new version.
 

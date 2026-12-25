@@ -56,7 +56,7 @@ The app opens **Real trading** with MEXC selected and no active session. Use the
 
 ### Set up and review a session
 
-In version 0.9.0, **Simple** opens by default. **Advanced** shows all fields for the selected strategy on one form. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Changing exchanges clears the draft and consent and loads that venue's saved limits, if any.
+**Simple** opens by default. **Advanced** shows all fields for the selected strategy on one form. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Changing exchanges clears the draft and consent and loads that venue's saved limits, if any.
 
 1. **Strategy.** Choose an order type. Set total FIRO, duration, prices and maximum fee. For automated strategies, also set maximum FIRO per order. Check the estimated buy budget including fees or the gross sale value at your floor. To start with an editable draft, use [Suggest from balances](#suggested-settings).
 2. **Limits.** Choose **Next · Set limits** in Simple. Review minimum and maximum FIRO held, daily order value and daily loss stop. Both views require a fee ceiling and all [four limits](#mexc-diagnostics-and-daily-limits). Use **Back to strategy** to revise your order.
