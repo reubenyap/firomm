@@ -10,6 +10,8 @@ build/
 *.jsonl
 *.csv
 *.firovault
+real-drafts.json
+.firomm-drafts-*.tmp
 .firomm-vault-*.tmp
 backup.tmp
 writer.lock*

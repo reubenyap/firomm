@@ -56,11 +56,11 @@ The app opens **Real trading** with MEXC selected and no active session. Use the
 
 ### Set up and review a session
 
-In version 0.9.0, **Simple** opens by default. **Advanced** shows all fields for the selected strategy on one form. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Changing exchanges clears the draft and consent and loads that venue's saved limits, if any.
+In version 0.9.0, **Simple** opens by default. **Advanced** shows all fields for the selected strategy on one form. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Each exchange keeps [its own draft](#remembered-settings). Changing exchanges shows that venue's last settings and saved limits, if any, and asks for its permission check.
 
 1. **Strategy.** Choose an order type. Set total FIRO, duration, prices and maximum fee. For automated strategies, also set maximum FIRO per order. Check the estimated buy budget including fees or the gross sale value at your floor. To start with an editable draft, use [Suggest from balances](#suggested-settings).
 2. **Limits.** Choose **Next · Set limits** in Simple. Review minimum and maximum FIRO held, daily order value and daily loss stop. Both views require a fee ceiling and all [four limits](#mexc-diagnostics-and-daily-limits). Use **Back to strategy** to revise your order.
-3. **Preview real orders.** Confirm eligibility and key permissions, enter the vault passphrase and request a preview. Correct any highlighted fields. Review the proposed orders, free and locked balances and cumulative caps. Preview sends no orders. To proceed, type the exact `TRADE` phrase shown for your exchange and select **Start real trading** before the 60-second countdown ends. If it expires, unlock and preview again.
+3. **Preview real orders.** Confirm eligibility and key permissions, [unlock your trading keys](#unlocked-trading-keys) if they are locked and request a preview. Correct any highlighted fields. Review the proposed orders, free and locked balances and cumulative caps. Preview sends no orders. To proceed, type the exact `TRADE` phrase shown for your exchange and select **Start real trading** before the 60-second countdown ends. If it expires, preview again.
 
 **One confirmation covers the whole session.** It can spend actual USDT or sell FIRO. The trading screen holds the selected credentials in memory through checks, trading and cancellation. Allow up to 12 seconds after preview for the request budget to clear. Pricing and available balances are checked again. Minimizing the window leaves a confirmed session running. An unconfirmed preview is canceled. Closing the window while busy requests a stop. Wait for the result before exiting.
 
@@ -86,9 +86,25 @@ The desk checks active orders about every 12 seconds and checks the range midpoi
 
 Review the **Session receipt** for quantities bought and sold, average fill prices and fees by asset when available. If an order remains unresolved, follow [recovery](#recover-actual-orders) first. After a restart, completing recovery shows the result of the order check. Select **Return to setup** to clear order fields and prepare a new draft with the saved limits. Trading never restarts automatically.
 
+### Unlocked trading keys
+
+Type the vault passphrase once and choose **Unlock**, or enter it and choose any action. FiroMM reads the trading keys from the vault and keeps them in memory. It discards the passphrase and contacts no exchange. Later checks, previews, sessions and recovery actions use the held keys without asking for the passphrase again.
+
+The keys lock after five minutes without a key press, click or scroll in the Real trading screen. The countdown appears beside **Lock now**. They also lock when you choose **Lock now**, open **Set up API keys**, press F12 with nothing running, minimize the window or return to Paper trading, and after the computer sleeps or its clock changes. A session that is already running keeps its own key and continues. Stopping a running action keeps the keys, so **Cancel pending** and **Check status** need no retyping. Lock the keys before leaving the computer unattended.
+
+The permission check is separate. Tick it once for each exchange you use. It clears when the keys lock. Starting a session always needs a fresh preview and the typed `TRADE` phrase.
+
+### Remembered settings
+
+The Real trading screen keeps your last strategy and entries for each exchange and strategy. They return when you switch strategies or exchanges, come back from Paper trading or restart the app. Values from **Suggest from balances** are remembered only after a session has started with them. Daily limits come from that exchange's saved limits when it has them. Before its first order, the limits you typed are remembered instead.
+
+FiroMM stores this draft as plain text in `real-drafts.json` in the profile, without API keys or the passphrase. It reveals intended sizes, prices and limits, so keep the profile private. The draft is only a reminder. **Preview real orders** checks every value again, and nothing is sent until you confirm. A missing or damaged file gives an empty form. Delete the file to clear it.
+
+Check remembered prices before previewing. The market may have moved since you entered them.
+
 ### Suggested settings
 
-Choose your strategy, verify the permissions, enter the vault passphrase and select **Suggest from balances**. FiroMM reads the selected trading account and the FIRO/USDT market. This fills blank fields across both steps, including advanced settings, and refreshes earlier suggestions. It keeps your edits and saved limits. Switching strategies clears generated values. Review the combined settings, confirm permissions and unlock again for **Preview real orders**. Preview checks current balances, the day's activity and any existing stops. A lookup cannot authorize an order.
+Choose your strategy, verify the permissions, unlock your trading keys and select **Suggest from balances**. FiroMM reads the selected trading account and the FIRO/USDT market. This fills blank fields across both steps, including advanced settings, and refreshes earlier suggestions. It keeps your edits and saved limits. Switching strategies or exchanges clears generated values you have not edited. Review the combined settings, then choose **Preview real orders**. Preview checks current balances, the day's activity and any existing stops. A lookup cannot authorize an order.
 
 The draft uses up to 5% of the free funds needed for each side, allowing for fees, and caps each order at 5% of the quantity at the best price on its side. A range must fund both sides independently. The fee ceiling rounds the reported fee up to a basis point, with a minimum of one basis point. Single orders use five minutes. Automated strategies use ten. A buy starts at the best bid and a sale at the best ask. Range suggestions use a bracket about 5% either side of the midpoint, a half-width of 100 bp or five bp above the fee ceiling, whichever is greater, and your current total FIRO as the target.
 
@@ -122,7 +138,7 @@ Repeated messages are combined. The desk can run one extra status pass per regul
 
 ### MEXC diagnostics and daily limits
 
-With your dedicated MEXC trading key saved, check the permission box and enter the vault passphrase for each action. You can use **Test MEXC** before filling in any order fields. It verifies credentials and FIRO/USDT trading eligibility, checks for conflicting orders and reports the tick, step, minimums, available balances and higher of the maker and taker fee rates. Both FIRO and USDT must appear in the account response. An explicit zero is valid. An omitted balance blocks trading.
+With your dedicated MEXC trading key saved, check the permission box and unlock your trading keys once. You can use **Test MEXC** before filling in any order fields. It verifies credentials and FIRO/USDT trading eligibility, checks for conflicting orders and reports the tick, step, minimums, available balances and higher of the maker and taker fee rates. Both FIRO and USDT must appear in the account response. An explicit zero is valid. An omitted balance blocks trading.
 
 **Test order (no trade)** needs strategy fields. If you entered a target FIRO balance, fill in the MEXC limits too so the desk can calculate the adjusted size. It sends one candidate to [MEXC's test endpoint](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/test-new-order). A range tests only its bid. A paced strategy needs a tradable first slice. The test cannot place a trade or predict actual fills. **Preview real orders** only reads from the exchange. Test and preview requests count toward the same request budget. Wait for the cooldown if a request is refused.
 
@@ -142,7 +158,7 @@ If you independently verified a transfer between sessions, **Preview real orders
 
 ### Recover actual orders
 
-The dashboard shows unresolved buys and sells separately. One side can be closed and waiting for fill details while the other can still trade. If either side may still be live, check that exchange immediately and use **Cancel pending** where available. **Check status** reads order and trade details without requesting cancellation. Confirm permissions and unlock the original key for each action. New sessions on every exchange remain blocked until all tracked orders are resolved.
+The dashboard shows unresolved buys and sells separately. One side can be closed and waiting for fill details while the other can still trade. If either side may still be live, check that exchange immediately and use **Cancel pending** where available. **Check status** reads order and trade details without requesting cancellation. Each action needs the permission check and the original key, unlocked once. New sessions on every exchange remain blocked until all tracked orders are resolved.
 
 The separate local file `real-orders.sqlite` records intent before submission, including venue, side, quantity, price, a random client ID, a key fingerprint and later order IDs and cumulative filled size. It is private financial history stored in plain SQLite. The vault protects the actual keys. Keep the original profile and vault together. The paper Orders tab, simulation checkpoints and CSV cannot reconcile this account.
 

@@ -5,7 +5,7 @@ from math import ceil
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import trade_drafts
 from .execution import (
     TradingError,
     can_verify,
@@ -59,6 +60,67 @@ from .trading import (
     suggest,
 )
 from .vault import Vault, VaultError, trading_slot
+
+KEY_IDLE = 300
+_INPUT = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel)
+
+
+class _Keys:
+    """Trading keys read from the vault once, then held until idle, locked or hidden.
+
+    Only complete trading entries leave the vault. The passphrase, the cipher and the
+    read-only entries are dropped as soon as the vault has been read. Consent to use an
+    exchange lasts no longer than the keys.
+    """
+
+    def __init__(self, clock=time.monotonic, wall=time.time):
+        self.clock, self.wall = clock, wall
+        self.lock()
+
+    def lock(self):
+        self._entries = None
+        self.consent = set()
+        self._seen = self._offset = 0.0
+
+    @property
+    def unlocked(self):
+        return self._entries is not None
+
+    def open(self, profile, phrase):
+        vault = Vault(profile)
+        try:
+            vault.unlock(phrase)
+            found = {venue: vault.get(trading_slot(venue)) for venue in TRADING_VENUES}
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, TradingError):
+                raise
+            raise TradingError("Cannot open this profile's vault.") from None
+        finally:
+            vault.lock()
+        self._entries = {venue: entry for venue, entry in found.items() if entry and entry.secret}
+        self.touch()
+
+    def get(self, venue):
+        return self._entries.get(venue) if self.unlocked else None
+
+    def touch(self):
+        self._seen = self.clock()
+        self._offset = self.wall() - self._seen
+
+    def stale(self):
+        """Why the keys must be dropped now, or nothing while they may stay."""
+        now = self.clock()
+        if not self.unlocked:
+            return ""
+        # A sleeping computer can stop one clock. Treat any disagreement as time away.
+        if abs(self.wall() - now - self._offset) > 3:
+            return "Trading keys locked because the computer slept or its clock changed."
+        if not 0 <= now - self._seen < KEY_IDLE:
+            return f"Trading keys locked after {KEY_IDLE // 60} minutes without input."
+        return ""
+
+    def remaining(self):
+        return max(0, KEY_IDLE - (self.clock() - self._seen)) if self.unlocked else 0
 
 
 class _Control:
@@ -164,7 +226,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
         control.events.put((stage, detail))
         while not control.is_set():
             if time.monotonic() >= control.deadline:
-                result = "Preview expired. Unlock and check again."
+                result = "Preview expired. Preview again to continue."
                 return
             if control.confirm.wait(0.2):
                 if time.monotonic() >= control.deadline or control.is_set():
@@ -182,9 +244,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
                         ids = control.external_ids if control.confirm_fills else ()
                         confirm_balances(profile, market, fresh, venue=venue, external_ids=ids)
                         reason = " for external fills" if ids else ""
-                        result = (
-                            f"{venue} balances confirmed{reason}. Unlock and preview again to trade."
-                        )
+                        result = f"{venue} balances confirmed{reason}. Preview again to trade."
                     return
                 control.session_cursor = order_cursor(profile)
                 control.session_error = True
@@ -218,6 +278,12 @@ class TradeDialog(QDialog):
         self.invalidated = False
         self._showing_result = False
         self._suggested = {}
+        self.held = _Keys()
+        # Text for the form only. Preview parses every value again before any request.
+        self.drafts = trade_drafts.load(profile)
+        self._stored = trade_drafts.clean(self.drafts)
+        self._limits_seen = {}
+        self._limits_loaded = self._restored = False
         self.control = None
         self.order = None
         self.session_cursor = None
@@ -239,7 +305,8 @@ class TradeDialog(QDialog):
         self.exchange = QComboBox()
         self.exchange.setAccessibleName("Trading exchange")
         self.exchange.setToolTip(
-            "Choose the exchange for balances, orders and daily limits. Switching clears the form."
+            "Choose the exchange for balances, orders and daily limits. Each exchange keeps its own "
+            "settings and asks you to confirm permissions once per unlock."
         )
         self.exchange.addItems(TRADING_VENUES)
         self.exchange.setCurrentText(venue)
@@ -271,6 +338,7 @@ class TradeDialog(QDialog):
         self.limit_box = self.setup.limit_box
         self.hint = self.setup.hint
         self.private_updates = self.setup.private_updates
+        self._mode = self.mode.currentText()
         self.mode.currentIndexChanged.connect(self._select)
         for field in self.fields.values():
             field.textChanged.connect(self._clear_result)
@@ -307,7 +375,8 @@ class TradeDialog(QDialog):
         access = QVBoxLayout(self.access)
         access.setContentsMargins(14, 12, 14, 12)
         access.setSpacing(9)
-        access.addWidget(label("Unlock for one action", "subhead"))
+        self.access_title = label("Unlock trading keys", "subhead")
+        access.addWidget(self.access_title)
         self.details = label(style="muted", wrap=True)
         access.addWidget(self.details)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
@@ -316,13 +385,41 @@ class TradeDialog(QDialog):
         self.permission.setToolTip(
             "Check your account eligibility, spot permissions and withdrawal restrictions on this exchange first."
         )
+        self.permission.toggled.connect(self._consent_changed)
         access.addWidget(self.permission)
+        self.locked_row = QWidget()
+        locked = QHBoxLayout(self.locked_row)
+        locked.setContentsMargins(0, 0, 0, 0)
         self.phrase = _field("Vault passphrase")
         self.phrase.setToolTip(
-            "Unlock this exchange’s trading key for one action. The passphrase stays on this device."
+            "Unlock your trading keys once. They lock again after five minutes without input, "
+            "or when you lock them, minimize the window or leave Real trading. "
+            "The passphrase stays on this device."
         )
         self.phrase.setPlaceholderText("Vault passphrase")
-        access.addWidget(self.phrase)
+        self.phrase.returnPressed.connect(self.open_keys)
+        locked.addWidget(self.phrase, 1)
+        self.unlock_button = QPushButton("Unlock")
+        self.unlock_button.setAutoDefault(False)
+        self.unlock_button.setToolTip(
+            "Read your trading keys from the local vault. This contacts no exchange and sends no order."
+        )
+        self.unlock_button.clicked.connect(self.open_keys)
+        locked.addWidget(self.unlock_button)
+        access.addWidget(self.locked_row)
+        self.held_row = QWidget()
+        held = QHBoxLayout(self.held_row)
+        held.setContentsMargins(0, 0, 0, 0)
+        self.lock_state = label(style="muted", wrap=True)
+        held.addWidget(self.lock_state, 1)
+        self.lock_now = QPushButton("Lock now")
+        self.lock_now.setAutoDefault(False)
+        self.lock_now.setToolTip(
+            "Forget the unlocked trading keys. A running session keeps its own key."
+        )
+        self.lock_now.clicked.connect(lambda: self.lock_keys("Trading keys locked."))
+        held.addWidget(self.lock_now)
+        access.addWidget(self.held_row)
         self.guide = QWidget()
         guide = QHBoxLayout(self.guide)
         guide.setContentsMargins(0, 0, 0, 0)
@@ -405,6 +502,8 @@ class TradeDialog(QDialog):
         self.timeout = QTimer(self, interval=60_000, singleShot=True)
         self.timeout.timeout.connect(self.phrase.clear)
         self.phrase.textEdited.connect(self.timeout.start)
+        self.key_timer = QTimer(self, interval=1000)
+        self.key_timer.timeout.connect(self.key_tick)
         self.exchange.currentTextChanged.connect(self.change_venue)
         self.change_venue(venue)
 
@@ -418,6 +517,8 @@ class TradeDialog(QDialog):
         if self.control or self.order or self.invalidated:
             self.exchange.setCurrentText(self.venue)
             return
+        self._clear_suggestions()
+        self._remember()
         self.venue = venue
         self.setWindowTitle(f"FiroMM   /   Real trading   /   {venue}   /   FIRO/USDT")
         permission = {
@@ -427,23 +528,66 @@ class TradeDialog(QDialog):
             + " Check fees on Biconomy. If a submission times out, verify the order there.",
         }[venue]
         self.details.setText(
-            f"Unlock {trading_slot(venue)}. {permission} Disable transfers and withdrawals. "
+            f"For {trading_slot(venue)}. {permission} Disable transfers and withdrawals. "
             "Confirm authorization for this account, location and strategy. "
             "Use one profile and no other orders or bots."
         )
+        # A typed passphrase is never carried to another exchange. Consent is per exchange.
+        self.phrase.clear()
+        self.permission.setChecked(venue in self.held.consent)
         for field in self.fields.values():
             field.clear()
+        remembered = self.drafts.get(venue, {}).get("mode")
+        if remembered in MODES:
+            blocked = self.mode.blockSignals(True)
+            self.mode.setCurrentText(remembered)
+            self.mode.blockSignals(blocked)
+        self._restored = True
+        self._limits_loaded = False
         self.session_cursor = None
-        self._select()
+        self._clear_result()
+        self._show_mode()
         self.reset()
         if not self.preview.isHidden():
+            self._restore_limits()
+
+    def _restore_limits(self):
+        """Prefer what was typed on this visit, then the saved daily limits, then the last draft."""
+        limits = self._limits_seen.get(self.venue)
+        if limits is None:
+            limits = self.drafts.get(self.venue, {}).get("limits", {})
             try:
-                limits = saved(self.profile, venue=venue)
-                if limits:
-                    for name in _LIMITS:
-                        self.fields[name].setText(format(getattr(limits, name), "f"))
+                policy = saved(self.profile, venue=self.venue)
             except TradingError as exc:
                 self.status.setText(str(exc))
+                return
+            if policy:
+                limits = {name: format(getattr(policy, name), "f") for name in _LIMITS}
+        for name in _LIMITS:
+            self.fields[name].setText(limits.get(name, ""))
+        self._limits_loaded = True
+
+    def _remember(self):
+        """Keep this exchange's strategy and entries for the next visit, without generated values."""
+        if not self._restored:
+            return
+
+        def typed(names):
+            return {
+                name: text
+                for name in names
+                if (text := self.fields[name].text().strip()) and self._suggested.get(name) != text
+            }
+
+        draft = self.drafts.setdefault(self.venue, trade_drafts.blank())
+        draft["mode"] = self._mode
+        draft["modes"][self._mode] = typed(field_names(self._mode))
+        if self._limits_loaded:
+            draft["limits"] = typed(_LIMITS)
+            self._limits_seen[self.venue] = dict(draft["limits"])
+        stored = trade_drafts.clean(self.drafts)
+        if stored != self._stored and trade_drafts.save(self.profile, stored):
+            self._stored = stored
 
     def _clear_result(self):
         if not self.control and not self.order and not self.setup.isHidden():
@@ -455,8 +599,7 @@ class TradeDialog(QDialog):
     def manage_keys(self):
         if self.control or self.invalidated:
             return
-        self.phrase.clear()
-        self.permission.setChecked(False)
+        self.lock_keys()
         self.private_updates.setChecked(False)
         self.confirm.clear()
         self._clear_result()
@@ -497,15 +640,24 @@ class TradeDialog(QDialog):
             self._suggested[name] = text
         self.reset(
             f"{summary} Filled {len(self._suggested)} fields. Kept your entries and saved limits. "
-            "Review the values, then unlock again to preview."
+            "Review the values, then preview."
         )
         self.setup.show_step(False)
 
     def _select(self):
         self._clear_result()
         self._clear_suggestions()
+        self._remember()
+        self._show_mode()
+
+    def _show_mode(self):
+        """Show the chosen strategy with this exchange's last entries for it."""
         self.private_updates.setChecked(False)
-        mode = self.mode.currentText()
+        mode = self._mode = self.mode.currentText()
+        remembered = self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
+        if remembered is not None:
+            for name in field_names(mode):
+                self.fields[name].setText(remembered.get(name, ""))
         paired = mode == "Two-sided range"
         if not paired:
             for name in _QUOTE_OPTIONS:
@@ -583,7 +735,8 @@ class TradeDialog(QDialog):
             self.reject()
             return
         self.phrase.clear()
-        self.permission.setChecked(False)
+        self.permission.setChecked(self.venue in self.held.consent)
+        self.show_keys()
         self.confirm.clear()
         self.confirm.hide()
         self.confirm.setAccessibleName("Confirm real trading")
@@ -645,6 +798,7 @@ class TradeDialog(QDialog):
             self.dashboard.reset("Check the exchange directly")
             self.setup.hide()
             self.access.hide()
+            self.lock_keys()
             self.log.clear()
             self.log_title.hide()
             self.alert_operator()
@@ -670,8 +824,8 @@ class TradeDialog(QDialog):
         self.external.setVisible(manual or bool(self.fee_detail))
         self.query.setVisible(lookup)
         self.cancel.setVisible(lookup and not awaiting)
-        self.permission.setEnabled(True)
-        self.phrase.setEnabled(True)
+        for widget in (self.permission, self.phrase, self.unlock_button):
+            widget.setEnabled(True)
         if self.order:
             if self.fee_detail:
                 message = (
@@ -728,23 +882,104 @@ class TradeDialog(QDialog):
             )
         )
 
+    def _consent_changed(self, checked):
+        # Consent given before unlocking is recorded when the keys are read.
+        if checked and self.held.unlocked:
+            self.held.consent.add(self.venue)
+        elif not checked:
+            self.held.consent.discard(self.venue)
+
+    def show_keys(self):
+        unlocked = self.held.unlocked
+        self.access_title.setText("Trading keys unlocked" if unlocked else "Unlock trading keys")
+        self.locked_row.setVisible(not unlocked)
+        self.held_row.setVisible(unlocked)
+        if unlocked:
+            left = ceil(self.held.remaining())
+            self.lock_state.setText(f"Locks in {left // 60}:{left % 60:02} without input.")
+
+    def _read_keys(self):
+        """Read the vault once. The passphrase is never kept."""
+        try:
+            if not self.phrase.text():
+                raise TradingError(
+                    "Enter the vault passphrase to unlock your trading keys. "
+                    "Use Set up API keys first if you have not saved one."
+                )
+            self.held.open(self.profile, self.phrase.text())
+        finally:
+            self.phrase.clear()
+        if self.permission.isChecked():
+            self.held.consent.add(self.venue)
+        QApplication.instance().installEventFilter(self)
+        self.key_timer.start()
+        self.show_keys()
+
+    def open_keys(self):
+        """Unlock without starting an action. No exchange is contacted."""
+        if self.invalidated or self.control or self.held.unlocked:
+            return
+        self._clear_result()
+        try:
+            self._read_keys()
+        except (TradingError, VaultError) as exc:
+            self.status.setText(str(exc))
+        else:
+            self.status.setText(
+                f"Trading keys unlocked. They lock after {KEY_IDLE // 60} minutes without input."
+            )
+        self._showing_result = True
+        QTimer.singleShot(0, self, self.reveal_status)
+
+    def lock_keys(self, message=""):
+        """Forget the held keys and every consent given with them. A running action keeps its own key."""
+        held = self.held.unlocked
+        self.held.lock()
+        self.key_timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        self.phrase.clear()
+        self.permission.setChecked(False)
+        self.show_keys()
+        if message and held and not self.control:
+            self.status.setText(message)
+            self._showing_result = True
+            QTimer.singleShot(0, self, self.reveal_status)
+
+    def key_tick(self):
+        if reason := self.held.stale():
+            self.lock_keys(reason)
+        else:
+            self.show_keys()
+
+    def eventFilter(self, obj, event):
+        # Only input inside this screen keeps the keys unlocked.
+        if (
+            event.type() in _INPUT
+            and self.held.unlocked
+            and isinstance(obj, QWidget)
+            and (obj is self or self.isAncestorOf(obj))
+        ):
+            self.held.touch()
+        return super().eventFilter(obj, event)
+
     def unlock(self):
-        vault = Vault(self.profile)
+        """Return this exchange's trading key, reading the vault only when no keys are held."""
         try:
             if not self.permission.isChecked():
                 raise TradingError("Check your account and key permissions first.")
-            vault.unlock(self.phrase.text())
-            entry = vault.get(trading_slot(self.venue))
-            if not entry or not entry.secret:
+            if reason := self.held.stale():
+                self.lock_keys()
+                raise TradingError(reason)
+            if not self.held.unlocked:
+                self._read_keys()
+            entry = self.held.get(self.venue)
+            if entry is None:
                 raise TradingError(f"Save a dedicated {self.venue} trading entry under API keys.")
+            self.held.consent.add(self.venue)
+            self.held.touch()
             return entry
-        except (OSError, ValueError) as exc:
-            if isinstance(exc, TradingError):
-                raise
-            raise TradingError("Cannot open this profile's vault.") from None
         finally:
             self.phrase.clear()
-            vault.lock()
 
     def manual_verify(self):
         if self.invalidated or self.control or not self.order or self.external.isHidden():
@@ -798,11 +1033,11 @@ class TradeDialog(QDialog):
         try:
             plan = None
             if action == "suggest":
-                if not self.permission.isChecked() or not self.phrase.text():
+                if not self.permission.isChecked() or not (self.held.unlocked or self.phrase.text()):
                     field = self.phrase if self.permission.isChecked() else self.permission
                     field.setFocus()
                     raise TradingError(
-                        "Confirm permissions and enter the vault passphrase below, then choose Suggest from balances. Use Set up API keys first if needed."
+                        "Confirm permissions and unlock your trading keys below, then choose Suggest from balances. Use Set up API keys first if needed."
                     )
                 plan = self.mode.currentText()
             if action in ("preview", "test_order"):
@@ -829,8 +1064,8 @@ class TradeDialog(QDialog):
         self.return_button.hide()
         self.consent.hide()
         self.stage.setText("Checking")
-        self.permission.setEnabled(False)
-        self.phrase.setEnabled(False)
+        for widget in (self.permission, self.phrase, self.unlock_button):
+            widget.setEnabled(False)
         for widget in (*self._idle_actions, self.confirm):
             widget.hide()
         self.stop.setText(
@@ -872,6 +1107,9 @@ class TradeDialog(QDialog):
         self.consent.hide()
         self.clock.clear()
         if self.control.confirm_phrase == f"TRADE {self.venue}":
+            # The session runs with these values, generated or typed. Keep them for next time.
+            self._suggested.clear()
+            self._remember()
             self.monitoring = True
             self.stop.setText("Stop and cancel")
             self.dashboard.reset("Rechecking the market and balances")
@@ -959,14 +1197,18 @@ class TradeDialog(QDialog):
     def invalidate(self):
         """Do not allow another preview after the profile worker fails."""
         self.invalidated = True
+        self.lock_keys()
         self.reject()
 
     def halt(self):
         self.phrase.clear()
         self.confirm.clear()
-        self.permission.setChecked(False)
         self.private_updates.setChecked(False)
-        if self.control:
+        if not self.control:
+            # Nothing is running, so F12 or a stop request also forgets the keys.
+            self.lock_keys()
+        else:
+            # Keep the keys while stopping, so Cancel pending and Check status need no retyping.
             self.control.abort.set()
             self.stage.setText("Stopping")
             self.clock.clear()
@@ -987,14 +1229,18 @@ class TradeDialog(QDialog):
         super().reject()
 
     def hideEvent(self, event):
+        self._remember()
         if self.window().isMinimized():
             # Keep an armed session and its order history visible on restore.
             # The heartbeat and deadline still apply while minimized.
             if not self.control or not self.control.confirm.is_set():
                 self.halt()
+            # A hidden screen never keeps keys. A running session holds its own.
+            self.lock_keys()
             super().hideEvent(event)
             return
         self.halt()
+        self.lock_keys()
         self.log.clear()
         self.status.clear()
         super().hideEvent(event)
