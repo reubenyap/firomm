@@ -75,7 +75,7 @@ class TradeSetup(QFrame):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         row = QHBoxLayout()
-        self.heading = label(style="subhead")
+        self.heading = label(style="subhead", wrap=True)
         row.addWidget(self.heading, 1)
         self.views = QButtonGroup(self)
         self.simple = button("Simple", lambda: self.show_step(False))
@@ -95,6 +95,7 @@ class TradeSetup(QFrame):
         form.setContentsMargins(0, 0, 6, 0)
         form.setSpacing(8)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setSizeConstraint(QFormLayout.SetMinimumSize)
         self.mode = QComboBox()
         self.mode.setToolTip(
@@ -110,7 +111,8 @@ class TradeSetup(QFrame):
         limits.setContentsMargins(0, 0, 0, 0)
         limits.setSpacing(9)
         limits.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        limits.addRow(label("Inventory & daily limits", "value"))
+        limits.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        limits.addRow(label("Inventory & daily limits", "value", wrap=True))
         limits.addRow(
             label(
                 "Include locked FIRO. Buys and sells both count toward the daily order value. "
@@ -133,6 +135,7 @@ class TradeSetup(QFrame):
                 field.setPlaceholderText(_QUOTE_OPTIONS[name])
             target = limits if name in LIMITS else form
             target.addRow(title, field)
+            target.labelForField(field).setWordWrap(True)
             target.labelForField(field).setToolTip(_TIPS[name])
             field.textChanged.connect(self.clear_error)
             field.editingFinished.connect(lambda key=name: self.validate_edit(key))
@@ -145,6 +148,8 @@ class TradeSetup(QFrame):
         )
         form.addRow(self.limit_box)
         self.private_updates = QCheckBox("Stream private orders and trades\nREST checks continue.")
+        if self.private_updates.sizeHint().width() > 350:
+            self.private_updates.setText("Stream private orders\nand trades\nREST checks continue.")
         self.private_updates.setToolTip(
             "Enable private updates for this session only. Tests, previews and recovery use REST."
         )
@@ -184,7 +189,7 @@ class TradeSetup(QFrame):
         simple = self.simple.isChecked()
         self.limits_page = simple and limits
         self.heading.setText(
-            "2 / 3   Limits" if self.limits_page else "1 / 3   Strategy" if simple else "Order settings"
+            "2 / 3   Limits" if self.limits_page else "1 / 3   Strategy" if simple else "Settings"
         )
         form = self.form.layout()
         mode = self.mode.currentText()

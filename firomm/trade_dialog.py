@@ -229,7 +229,7 @@ class TradeDialog(QDialog):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(12)
         header = QHBoxLayout()
-        header.addWidget(label("FiroMM   /   FIRO/USDT", "title"))
+        header.addWidget(label("FiroMM / FIRO/USDT", "title"))
         header.addWidget(label("REAL", "realMode"))
         self.stage = label("Setup", "state")
         header.addWidget(self.stage)
@@ -311,6 +311,8 @@ class TradeDialog(QDialog):
         self.details = label(style="muted", wrap=True)
         access.addWidget(self.details)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
+        if self.permission.sizeHint().width() > 450:
+            self.permission.setText("I verified eligibility and\nkey permissions.")
         self.permission.setToolTip(
             "Check your account eligibility, spot permissions and withdrawal restrictions on this exchange first."
         )
@@ -652,6 +654,7 @@ class TradeDialog(QDialog):
         ready = not self.order and not recovery and self.session_cursor is None
         self.exchange.setEnabled(ready)
         self.keys.setEnabled(ready or bool(self.order))
+        self.keys.setVisible(self.keys.isEnabled())
         self.log.setPlainText(log)
         self.log.setMaximumHeight(105 if self.order or ready else 175)
         self.log.setVisible(bool(log))
@@ -819,6 +822,7 @@ class TradeDialog(QDialog):
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
+        self.keys.hide()
         self.guide.hide()
         self.setup.setEnabled(False)
         self.setup.clear_error()
