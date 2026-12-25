@@ -1,0 +1,172 @@
+"""Dashboard snapshots use the existing signed checks and journal, never another feed."""
+
+import unittest
+from dataclasses import FrozenInstanceError, replace
+from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock, patch
+
+from firomm import live_limits, trading
+from firomm.execution import TradingError, outstanding
+from firomm.vault import Entry
+from tests.test_trading import BOOK, MANUAL, RANGE, fills, report
+
+
+class SessionProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = Path(self.enterContext(TemporaryDirectory()))
+        self.entry = Entry("fixture-key", "fixture-secret")
+        self.stop = Event()
+        self.updates = []
+        self.messages = []
+        self.now = 10
+        self.enterContext(patch.object(trading, "time")).monotonic.side_effect = lambda: self.now
+        self.enterContext(patch.object(self.stop, "wait", side_effect=self.wait))
+        self.client = Mock()
+        self.enterContext(patch.dict(trading.CLIENTS, {"MEXC": lambda *args: self.client}, clear=True))
+        self.client.preflight.return_value = BOOK
+        self.client.submit.side_effect = self.client.query.side_effect = report
+        self.client.fills.side_effect = fills
+        self.client.prices.return_value = BOOK.bid, BOOK.ask
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+
+    def wait(self, seconds):
+        self.now += seconds
+        return self.stop.is_set()
+
+    def run_plan(self, plan, update=None):
+        return trading.Session(
+            self.profile,
+            self.entry,
+            plan,
+            self.stop,
+            self.messages.append,
+            on_update=update or self.updates.append,
+        ).run()
+
+    def test_preview_details_and_text_share_one_assessment_without_reservations(self):
+        with patch.object(live_limits, "assess", wraps=live_limits.assess) as assess:
+            text, pair, risk = trading.preview_details(RANGE, BOOK, self.profile)
+            assess.assert_called_once()
+        self.assertEqual(text, trading.preview(RANGE, BOOK, self.profile))
+        self.assertEqual(risk.orders, pair)
+        self.assertEqual(tuple(t.side for t in pair), RANGE.sides)
+        for t in pair:
+            self.assertIn(f"{t.side} {t.qty:f} at {t.price:f}", text)
+        self.assertFalse(list(self.profile.iterdir()))
+
+    def test_progress_includes_partials_once_and_keeps_original_reservation_until_closed(self):
+        self.client.query.side_effect = lambda t: report(t, 1)
+        self.client.cancel.side_effect = lambda t: report(t, 1, terminal=True)
+        self.run_plan(MANUAL)
+        first = self.updates[0]
+        self.assertEqual(first.started, 10)
+        self.assertIsNone(first.checked_at)
+        self.assertIsNone(first.market)
+        self.assertIsNone(first.turnover)
+        self.client.preflight.assert_called_once_with()
+        self.assertEqual(self.client.query.call_count, 4)
+        self.assertEqual(self.now, 70)
+        working = [u for u in self.updates if u.active]
+        self.assertEqual(working[0].active_reports, (None,))
+        self.assertTrue(any(u.active_reports[0] and u.active_reports[0].filled for u in working))
+        self.assertEqual({u.bought for u in working}, {0, 1})
+        self.assertEqual({u.turnover for u in working}, {MANUAL.total * MANUAL.limit})
+        self.assertTrue(any(u.exposure.used == MANUAL.limit for u in working))
+        last = self.updates[-1]
+        self.assertEqual(last.checked_at, 10)
+        self.assertEqual(last.market, BOOK)
+        self.assertEqual((last.active, last.active_reports), ((), ()))
+        self.assertEqual((last.bought, last.sold, last.turnover), (1, 0, MANUAL.limit))
+        self.assertNotIn(self.entry.key, repr(self.updates))
+        self.assertNotIn(self.entry.secret, repr(self.updates))
+        with self.assertRaises(FrozenInstanceError):
+            first.started = 0
+
+    def test_daily_turnover_includes_prior_sessions_but_quantities_start_over(self):
+        self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        self.run_plan(MANUAL)
+        self.updates.clear()
+        held = BOOK.total_firo + MANUAL.total
+        cost = MANUAL.total * MANUAL.limit
+        cash = BOOK.total_usdt - cost
+        self.client.preflight.return_value = replace(
+            BOOK, firo=held, total_firo=held, usdt=cash, total_usdt=cash
+        )
+        self.run_plan(replace(MANUAL, mode="Limit sell"))
+        self.assertEqual(next(u.turnover for u in self.updates if u.exposure), cost)
+        last = self.updates[-1]
+        self.assertEqual((last.bought, last.sold, last.turnover), (0, MANUAL.total, 2 * cost))
+
+    def test_session_countdown_respects_exchange_midnight(self):
+        self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms - 5000)
+        self.run_plan(MANUAL)
+        self.assertEqual(self.updates[0].deadline, 70)
+        self.assertEqual(self.updates[-1].deadline, 15)
+        self.assertEqual(self.now, 15)
+        self.client.query.assert_not_called()
+        self.client.cancel.assert_called_once()
+
+    def test_pair_tracks_both_sides_and_retains_unknown_submission_when_cancel_fails(self):
+        def submit(ticket):
+            if ticket.side == "sell":
+                raise TimeoutError
+            return report(ticket)
+
+        def cancel(ticket):
+            if ticket.side == "sell":
+                raise TimeoutError
+            return report(ticket, 1, terminal=True)
+
+        self.client.submit.side_effect = submit
+        self.client.cancel.side_effect = cancel
+        with self.assertRaisesRegex(TradingError, "may still be live"):
+            self.run_plan(replace(RANGE, venue="MEXC"))
+        bid, ask = [c.args[0] for c in self.client.submit.call_args_list]
+        pair = next(u for u in self.updates if len(u.active) == 2)
+        self.assertEqual(pair.active, (bid, ask))
+        self.assertEqual(pair.active_reports, (report(bid), None))
+        self.assertEqual(pair.turnover, bid.qty * bid.price + ask.qty * ask.price)
+        last = self.updates[-1]
+        self.assertEqual(last.active, (ask,))
+        self.assertEqual(last.active_reports, (None,))
+        self.assertEqual(last.turnover, bid.price + ask.qty * ask.price)
+        self.assertEqual(last.bought, 1)
+        self.assertEqual(outstanding(self.profile), (ask,))
+        self.assertEqual(self.client.cancel.call_args_list, self.client.submit.call_args_list)
+
+    def test_progress_failure_stops_new_orders_and_cannot_skip_cancellation(self):
+        def broken(update):
+            if update.active_reports and update.active_reports[0]:
+                raise RuntimeError("internal details")
+
+        self.run_plan(replace(RANGE, venue="MEXC"), broken)
+        self.assertTrue(self.stop.is_set())
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once_with(self.client.submit.call_args.args[0])
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("monitoring failed", " ".join(self.messages))
+        self.assertNotIn("internal details", " ".join(self.messages))
+
+    def test_paced_wait_distinguishes_time_from_insufficient_depth(self):
+        plan = replace(MANUAL, mode="Buyback", minutes=3, clip=D(3), participation=D(5))
+        text, orders, risk = trading.preview_details(plan, BOOK, self.profile)
+        self.assertEqual(orders, ())
+        self.assertEqual(risk.orders, ())
+        self.assertIn("Waiting for the buy schedule", text)
+        self.assertIn("1.0 FIRO, minimum 1.82 FIRO", text)
+        self.client.preflight.side_effect = [BOOK, replace(BOOK, bid_qty=D(10))]
+        with patch.object(trading.Session, "_wait", side_effect=[True, False]):
+            self.run_plan(plan)
+        self.assertIn("Waiting for the buy schedule", self.messages[0])
+        self.assertIn("Next check in about 12 seconds", self.messages[0])
+        self.assertIn("Waiting for more bid depth", self.messages[1])
+        self.assertIn("0.5 FIRO, minimum 1.82 FIRO", self.messages[1])
+        self.client.submit.assert_not_called()
+        self.assertIsNone(live_limits.saved(self.profile))
+
+
+if __name__ == "__main__":
+    unittest.main()

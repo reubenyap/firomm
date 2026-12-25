@@ -10,6 +10,8 @@ from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
 from .execution import (
     BookRejected,
     Ledger,
+    Market,
+    Report,
     Ticket,
     TradingError,
     amount,
@@ -203,6 +205,11 @@ class Plan:
             return self.limit, self.limit
         return min(market.bid, self.limit), max(market.ask, self.limit)
 
+    def _released(self, elapsed):
+        if self.paired:
+            return self.total
+        return self.total * min(D(1), D(int(elapsed) + CYCLE) / (60 * self.minutes))
+
     @accounting_precision
     def quotes(self, market, filled, elapsed):
         """Use a book excluding our quotes and balances before our own reservations."""
@@ -215,10 +222,7 @@ class Plan:
             price = bid if side == "buy" else ask
             qty = self.total
             if not self.manual:
-                due = self.total
-                if not self.paired:
-                    due *= min(D(1), D(int(elapsed) + CYCLE) / (60 * self.minutes))
-                qty = self._slice_size(market, side, due - filled[side])
+                qty = self._slice_size(market, side, self._released(elapsed) - filled[side])
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
                     return ()
             ticket = Ticket(
@@ -418,6 +422,32 @@ def _slice_errors(plan, market, filled):
         yield detail
 
 
+def _wait_reason(plan, market, filled, elapsed):
+    """Explain a skipped cycle using the same book and clock as the order decision."""
+    bid, ask = plan._prices(market)
+    for side in plan.sides:
+        price, level, depth = (
+            (bid, "bid", market.bid_qty) if side == "buy" else (ask, "ask", market.ask_qty)
+        )
+        minimum = _minimum(market.rules, price)
+        qty = plan._slice_size(market, side, plan._released(elapsed) - filled[side])
+        if qty >= minimum:
+            continue
+        remaining = plan.total - filled[side]
+        if remaining < minimum:
+            reason = f"Only {remaining:f} FIRO left on the {side} side."
+        elif plan._slice_size(market, side, remaining) >= minimum:
+            reason = f"Waiting for the {side} schedule to release more FIRO."
+        elif plan.clip < minimum:
+            reason = f"The {side} order cap is {plan.clip:f} FIRO."
+        elif depth * plan.participation / 100 < minimum:
+            reason = f"Waiting for more {level} depth at the {plan.participation:f}% share."
+        else:
+            reason = f"Inventory sizing reduced the {side} with {market.total_firo:f} FIRO held."
+        return f"{reason} Current {side} size {qty:f} FIRO, minimum {minimum:f} FIRO at {price:f} USDT."
+    return "Waiting for a tradable order within the confirmed limits."
+
+
 def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, initial=True):
     check_limits = profile is not None
     try:
@@ -455,8 +485,13 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, ini
     return orders, risk
 
 
-@accounting_precision
 def preview(plan, market, profile=None):
+    return preview_details(plan, market, profile)[0]
+
+
+@accounting_precision
+def preview_details(plan, market, profile=None, *, dashboard=False):
+    """Build the text and dashboard from one quote calculation and daily limit check."""
     orders, risk = _checked_quotes(plan, market, _zero(), 0, profile)
     limits = []
     if "buy" in plan.sides:
@@ -478,14 +513,21 @@ def preview(plan, market, profile=None):
     if plan.private_updates:
         limits.append("Private MEXC updates enabled for this session. REST checks continue.")
     quotes = "  /  ".join(f"{t.side} {t.qty:f} at {t.price:f}" for t in orders)
-    return (
+    # The desktop already has separate order and balance cards. Keep every
+    # session cap, risk warning and skipped-order explanation in both views.
+    text = (
         f"{plan.venue}   /   {plan.mode}   /   {plan.minutes} min\n"
-        f"Free {market.firo:f} FIRO, {market.usdt:f} USDT   /   Fee {market.fee * 100:f}%\n"
-        f"Bid {market.bid:f}   Ask {market.ask:f}   /   "
-        + (quotes or "Waiting for a tradable slice")
+        + ("" if dashboard else f"Free {market.firo:f} FIRO, {market.usdt:f} USDT   /   ")
+        + f"Fee {market.fee * 100:f}%   /   Bid {market.bid:f}   Ask {market.ask:f}"
+        + (
+            ""
+            if dashboard and orders
+            else "   /   " + (quotes or _wait_reason(plan, market, _zero(), 0))
+        )
         + "\n"
         + "\n".join(limits)
     )
+    return text, orders, risk
 
 
 def check_key(venue, entry, cancelled, *, trading):
@@ -604,12 +646,37 @@ def resolve(profile, entry, venue, *, cancel):
         raise TradingError("Order still open or unknown. Check the exchange and reconcile again.")
 
 
+@dataclass(frozen=True)
+class SessionUpdate:
+    """Read-only progress for display. Order reports can precede trade and fee reconciliation.
+
+    Times use the monotonic clock. Market and exposure are the last successful
+    preflight and risk assessment, not a fresh account read. Reports line up with
+    active tickets, with None until a verified response. Turnover includes open
+    reservations at their limits. Bought and sold include reported partial fills.
+    """
+
+    started: float | None
+    checked_at: float | None
+    market: Market | None
+    exposure: live_limits.Exposure | None
+    bought: D
+    sold: D
+    active: tuple[Ticket, ...]
+    active_reports: tuple[Report | None, ...] = ()
+    turnover: D | None = None
+    deadline: float | None = None
+
+
 class Session:
     """Single-use real order loop. Stop requests interrupt reads, never cleanup."""
 
-    def __init__(self, profile, entry, plan, stop, notify, *, preview_ms=None):
+    def __init__(self, profile, entry, plan, stop, notify, *, preview_ms=None, on_update=None):
         self.profile, self.entry, self.plan = profile, entry, plan
         self.stop, self.notify = stop, notify
+        self.on_update = on_update
+        self._market = self._checked_at = self._closed_turnover = None
+        self._open_reports = {}
         self.filled = _zero()
         self.active = {}
         self.reports = []
@@ -622,6 +689,44 @@ class Session:
         self.deferred_bid = None
         self.rules = None
         self.stream = None
+
+    def _session_deadline(self):
+        until = self.started + self.plan.minutes * 60
+        return min(until, self.midnight) if self.midnight is not None else until
+
+    def _publish(self, reserved=None):
+        if self.on_update is None:
+            return
+        active = tuple(self.active.values())
+        if reserved is not None:
+            active += (reserved,)
+        reports = tuple(self._open_reports.get(t.client_id) for t in active)
+        totals = self.filled.copy()
+        turnover = self._closed_turnover
+        for ticket, report in zip(active, reports, strict=True):
+            if report is not None:
+                totals[ticket.side] += report.filled
+            # Count the original size once, even if part is already in fill history.
+            if turnover is not None:
+                turnover += ticket.qty * ticket.price
+        update = SessionUpdate(
+            self.started,
+            self._checked_at,
+            self._market,
+            self.exposure,
+            totals["buy"],
+            totals["sell"],
+            active,
+            reports,
+            turnover,
+            self._session_deadline(),
+        )
+        try:
+            self.on_update(update)
+        except Exception:  # noqa: BLE001 - never interrupt cancellation or mask a failed settlement
+            self.on_update = None
+            self.stop.set()
+            self.notify("Session monitoring failed. Stopping and checking outstanding orders.")
 
     def _client(self, stop):
         return _client(self.plan.venue, self.entry, stop, self.profile)
@@ -650,9 +755,7 @@ class Session:
         if self.is_set():
             return False
         now = time.monotonic()
-        until = min(now + seconds, self.started + self.plan.minutes * 60)
-        if self.midnight is not None:
-            until = min(until, self.midnight)
+        until = min(now + seconds, self._session_deadline())
         if self.quote_until is not None:
             until = min(until, self.quote_until)
         # Coalesce bursts into at most one extra status pass. A stream cannot
@@ -677,9 +780,15 @@ class Session:
         reconcile(self.profile, ticket, report)
         if report.terminal:
             del self.active[ticket.client_id]
+            self._open_reports.pop(ticket.client_id, None)
+            if self._closed_turnover is not None:
+                self._closed_turnover += ticket.price * report.filled
             if report.filled:
                 self.reports.append((ticket, report))
             self.filled[ticket.side] += report.filled
+        elif self.on_update is not None:
+            self._open_reports[ticket.client_id] = report
+        self._publish()
         self.notify(
             f"{ticket.side} {ticket.qty:f} at {ticket.price:f}   /   {report.status}   /   "
             f"Filled {report.filled:f} FIRO"
@@ -689,6 +798,8 @@ class Session:
         reports, self.reports = self.reports, []
         fills = _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
         self.plan.check_fees(fills)
+        if reports:
+            self._publish()
         return reports
 
     def _cleanup(self):
@@ -761,6 +872,7 @@ class Session:
                 self.plan.check_fees(fills)
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
+                self._publish()
             if self.exposure and self.active and not self.is_set():
                 if self.quote_until is not None:
                     if not self._retain_pair():
@@ -796,6 +908,10 @@ class Session:
             raise TradingError(
                 f"{self.plan.venue} balances changed while quoting. Check fills and transfers."
             )
+        if self.on_update is not None:
+            self._market = market
+            self._checked_at = time.monotonic()
+            self._publish()
         return market
 
     def _cycle(self):
@@ -803,17 +919,26 @@ class Session:
         market = self._preflight(client)
         if self.is_set():
             return
+        now = time.monotonic()
+        elapsed = now - self.started
         orders, self.exposure = _checked_quotes(
             self.plan,
             market,
             self.filled,
-            time.monotonic() - self.started,
+            elapsed,
             self.profile,
             commit=True,
             initial=self.exposure is None,
         )
+        if self.on_update is not None and self.exposure is not None:
+            self._closed_turnover = self.exposure.used
+        self._publish()
         if not orders:
-            self.notify("Waiting for a tradable slice within the confirmed limits.")
+            reason = _wait_reason(self.plan, market, self.filled, elapsed)
+            message = f"{reason} No order sent this cycle."
+            if now + INTERVAL < self._session_deadline():
+                message += f" Next check in about {INTERVAL} seconds."
+            self.notify(message)
             return
         for index, ticket in enumerate(orders):
             if self.is_set():
@@ -844,6 +969,7 @@ class Session:
                             venue=self.plan.venue,
                         )
                         self.plan.check(market)
+                        self._publish()
                         self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
                         return
                     self._check_exposure(market.bid)
@@ -855,6 +981,7 @@ class Session:
             if self.is_set():
                 return
             reserve(self.profile, ticket, self.entry.key, allow)
+            self._publish(reserved=ticket)
             if self.is_set():
                 mark_unsent(self.profile, ticket)
                 return
@@ -887,6 +1014,13 @@ class Session:
         if not isinstance(self.plan.limits, live_limits.Limits):
             raise TradingError(f"Set daily and inventory limits for {self.plan.venue}.")
         self.started = time.monotonic()
+        self._publish()
+        try:
+            return self._run_session()
+        finally:
+            self._publish()
+
+    def _run_session(self):
         if not self.plan.private_updates or self.is_set():
             return self._run()
         self.stream = PrivateStream(self.entry, self.stop, self.notify)
@@ -946,6 +1080,7 @@ class Session:
                 # Both cancellations and all fills are final. Revalue the
                 # settled balances without subtracting either closed order.
                 self.exposure = self.exposure.after_fills(self.profile)
+                self._publish()
                 delay = 0
                 if self.plan.venue == "MEXC":
                     delay = depth_delay()

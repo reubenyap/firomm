@@ -1,6 +1,6 @@
 # FIRO/USDT venue capabilities
 
-Version 0.8.1. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
+Version 0.9.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
@@ -41,6 +41,8 @@ The separate NonKYC account reader signs fixed GETs for balances, trading fees, 
 Feed clocks track confirmations in monotonic seconds. The MEXC reader withholds the first book until a depth update covers the next version. A delayed update expires two seconds after its estimated source time at the latest. A heartbeat cannot extend this deadline. A quiet trade tape does not stale a fresh book. Each venue shares its own rate-limit cooldown across public and private reads. The desk caps each Retry-After instruction at 24 hours, including HTTP dates and WebSocket handshake refusals. Event timestamps use UTC milliseconds. Replays use advancing simulation time for freshness.
 
 ## Real order updates
+
+**Simple** and **Advanced** share one real-order draft and use the same venue permissions, strategy checks and limits. The [session monitor](operator.md#session-monitor) displays information from the client's existing market, account and order checks and the local journal. It makes no extra polling requests. Balances can lag order reports. Generic desktop alerts are local and depend on system support and settings. Use the exchange to verify closure and fills.
 
 The optional MEXC [user data stream](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams) uses a session-specific [listen key](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/listen-key). The client requests one key, renews it every 30 minutes and attempts to delete it after order cleanup. Unrenewed keys expire after 60 minutes. The reader subscribes to [private orders](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-orders) and [private trades](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-deals). A change or connection gap can prompt an early REST check. Order identity, finality and execution quantities come from signed lookups. The stream is independent of public price feeds and the read-only account snapshot.
 

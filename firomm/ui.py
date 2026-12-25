@@ -47,6 +47,10 @@ QMainWindow, QDialog, QMessageBox { background: #10151b; }
 QWidget { color: #edf2f8; font-size: 13px; }
 QFrame#card, QFrame#setup { background: #19212b; border-radius: 10px; }
 QFrame#setup { border: 1px solid #344150; }
+QLabel#realMode { background: #572834; color: #ffb3be; padding: 5px 11px; border-radius: 5px; font-weight: 700; }
+QLabel#buy { color: #7ae3cf; font-weight: 600; }
+QLabel#sell { color: #ff98ab; font-weight: 600; }
+QPushButton:checked { background: #1c3a38; border-color: #71d9c3; color: #8ff4d7; }
 QLabel#title { font-size: 20px; font-weight: 700; }
 QLabel#value { font-size: 18px; font-weight: 600; }
 QLabel#muted { color: #b2c0d1; }
@@ -65,7 +69,7 @@ QPushButton#primary { background: #80e6ca; color: #0c2824; border-color: #80e6ca
 QPushButton#primary:hover { background: #a3f2dc; }
 QPushButton#danger { background: #682633; color: #fff0f3; border-color: #bd4e61; }
 QPushButton#danger:hover { background: #962c42; }
-QPushButton:disabled, QPushButton#primary:disabled { background: #202935; color: #8290a5; border-color: #2b3746; }
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled { background: #202935; color: #8290a5; border-color: #2b3746; }
 QRadioButton { spacing: 10px; padding: 4px 7px; }
 QRadioButton:checked { background: #1c3a38; border-color: #71d9c3; }
 QComboBox QAbstractItemView, QLineEdit, QTextEdit { background: #10171e; selection-background-color: #326359; }
@@ -984,7 +988,7 @@ class Window(QMainWindow):
             self.real_page, self.worker.profile, venue, self.worker.failed
         )
         dialog.setWindowFlags(Qt.Widget)
-        dialog.setMaximumWidth(850)
+        dialog.setMaximumWidth(1390)
         self.real_layout.addWidget(dialog)
         dialog.finished.connect(self.paper_trading)
         self.pages.setCurrentWidget(self.real_page)

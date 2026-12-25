@@ -800,6 +800,16 @@ def _has_table(db, name):
     )
 
 
+def _fill_totals(fills):
+    fees = {}
+    qty = quote = D(0)
+    for fill in fills.values():
+        qty += fill.qty
+        quote += fill.quote
+        fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
+    return qty, quote, tuple(sorted(fees.items()))
+
+
 @accounting_precision
 def _settlement(db, row):
     ledger = Ledger(row["venue"])
@@ -808,14 +818,111 @@ def _settlement(db, row):
     fills = _fills(db, ledger, row["client_id"])
     if not fills:
         return ""
-    fees = {}
-    qty = quote = D(0)
-    for fill in fills.values():
-        qty += fill.qty
-        quote += fill.quote
-        fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
-    paid = ", ".join(f"{value:f} {asset}" for asset, value in sorted(fees.items()))
-    return f"\n    {len(fills)} fills, average {quote / qty:.12f}, {quote:f} USDT gross, fees {paid}"
+    qty, quote, fees = _fill_totals(fills)
+    paid = ", ".join(f"{value:f} {asset}" for asset, value in fees)
+    count = "1 fill" if len(fills) == 1 else f"{len(fills)} fills"
+    average = f"{quote / qty:.12f}".rstrip("0").rstrip(".")
+    return f"\n    {count}, average {average}, {quote:f} USDT gross, fees {paid}"
+
+
+@dataclass(frozen=True)
+class OrderRow:
+    """Journal state for display only. Terminal means reconciliation is complete."""
+
+    rowid: int
+    venue: str
+    side: str
+    price: D
+    qty: D
+    filled: D | None
+    status: str
+    terminal: bool
+    client_id: str
+    order_id: str
+    fees: tuple[tuple[str, D], ...]
+    gross: D | None
+
+    @property
+    def awaiting_settlement(self):
+        return self.status in _SETTLING
+
+    @property
+    def possibly_live(self):
+        return not self.terminal and not self.awaiting_settlement
+
+
+def order_cursor(profile) -> int:
+    """Capture a session boundary in the append-only order list."""
+    with _journal(profile) as db:
+        if db is None:
+            return 0
+        return db.execute("SELECT COALESCE(MAX(rowid),0) FROM orders").fetchone()[0]
+
+
+def _dashboard_row(db, ledger, row):
+    ticket = _ticket(row)
+    status, terminal, filled = row["status"], row["terminal"], D(row["filled"])
+    if (
+        terminal not in (0, 1)
+        or not filled.is_finite()
+        or not 0 <= filled <= ticket.qty
+        or (status in _SETTLING and (terminal or not filled))
+    ):
+        raise TradingError("Invalid real order state. Check the exchange.")
+    fees, gross = (), None
+    if status == "Operator verified closed":
+        filled = None
+    elif terminal and not filled:
+        gross = D(0)
+    elif terminal and ledger is not None:
+        # Older orders may have no trades. Never estimate proceeds from the limit
+        # price or use a partial trade list as the final value for a receipt.
+        fills = _fills(db, ledger, ticket.client_id)
+        if fills:
+            qty, quote, paid = _fill_totals(fills)
+            if qty == filled:
+                gross = quote
+                fees = tuple((asset, value) for asset, value in paid if value)
+    return OrderRow(
+        row["rowid"],
+        ticket.venue,
+        ticket.side,
+        ticket.price,
+        ticket.qty,
+        filled,
+        status,
+        bool(terminal),
+        ticket.client_id,
+        row["order_id"],
+        fees,
+        gross,
+    )
+
+
+@accounting_precision
+def dashboard_orders(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
+    """Show pending orders plus ten recent closures, or every order after a session cursor."""
+    ledger = Ledger(venue)
+    with _journal(profile) as db:
+        if db is None:
+            return ()
+        # Keep reports and fills in the same snapshot while the trading thread reconciles.
+        db.execute("BEGIN")
+        has_fills = _has_table(db, ledger.fills)
+        if since is None:
+            rows = db.execute(
+                """SELECT rowid,* FROM orders WHERE venue=? AND (
+                   terminal IS NOT 1 OR rowid IN (
+                     SELECT rowid FROM orders WHERE venue=? AND terminal=1 ORDER BY rowid DESC LIMIT 10
+                   )) ORDER BY rowid DESC""",
+                (venue, venue),
+            )
+        else:
+            rows = db.execute(
+                "SELECT rowid,* FROM orders WHERE venue=? AND rowid>? ORDER BY rowid DESC",
+                (venue, since),
+            )
+        return tuple(_dashboard_row(db, ledger if has_fills else None, row) for row in rows)
 
 
 def history(profile):
