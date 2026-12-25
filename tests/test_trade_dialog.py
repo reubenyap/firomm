@@ -36,6 +36,7 @@ from firomm.trade_dialog import TradeDialog
 from firomm.ui import STYLE, Window
 from firomm.vault import Entry, Vault, trading_slot
 from firomm.worker import Worker
+from tests import delete_widgets
 from tests.test_vault import sample
 
 
@@ -67,6 +68,7 @@ class TradeDialogTests(unittest.TestCase):
         self.socket = self.enterContext(patch("socket.socket", side_effect=PermissionError))
         self.dns = self.enterContext(patch("socket.getaddrinfo", side_effect=PermissionError))
         self.addCleanup(self.check_guards)
+        self.addCleanup(delete_widgets)
         self.clients = {venue: Mock() for venue in self.entries}
         for factory in self.clients.values():
             client = factory.return_value

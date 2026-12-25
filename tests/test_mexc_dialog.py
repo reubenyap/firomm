@@ -19,12 +19,14 @@ from firomm.mexc_dialog import AccountDialog
 from firomm.model import EPOCH
 from firomm.reads import AccountSnapshot
 from firomm.vault import Vault
+from tests import delete_widgets
 from tests.test_mexc_http import fixtures, sample
 
 
 class AccountDialogTests(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
+        self.addCleanup(delete_widgets)
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         self.entry = sample()
         self.phrase = os.urandom(24).hex()
