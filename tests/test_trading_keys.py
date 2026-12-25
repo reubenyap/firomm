@@ -19,11 +19,13 @@ from firomm.mexc_dialog import AccountDialog
 from firomm.model import TRADING_VENUES
 from firomm.reads import ReadError
 from firomm.vault import Entry, Vault, VaultError, trading_slot
+from tests import delete_widgets
 from tests.test_vault import sample
 
 
 class TradingKeyTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(delete_widgets)
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         self.phrase = sample()
         self.vault = Vault(self.profile)

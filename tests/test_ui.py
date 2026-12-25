@@ -494,6 +494,9 @@ class DesktopTests(unittest.TestCase):
         w = self.window
         offline = w.view
         self.connect_market()
+        # The real worker keeps publishing healthy views. A timer poll inside the
+        # modal loop would re-enable the button before the injected view is checked.
+        w.timer.stop()
 
         def lose_connection(update):
             dialog = self.app.activeModalWidget()
