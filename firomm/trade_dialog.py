@@ -126,8 +126,9 @@ class _Keys:
 class _Control:
     """A stalled or sleeping desktop must not leave an unattended submission loop."""
 
-    def __init__(self, worker_failed):
+    def __init__(self, worker_failed, *, preview=False):
         self.worker_failed = worker_failed
+        self.preview = preview
         self._clock_lock = Lock()
         self.abort = Event()
         self.confirm = Event()
@@ -416,7 +417,7 @@ class TradeDialog(QDialog):
         self.lock_now = QPushButton("Lock now")
         self.lock_now.setAutoDefault(False)
         self.lock_now.setToolTip(
-            "Forget the unlocked trading keys. A running session keeps its own key."
+            "Lock trading keys and discard any unconfirmed preview. A running session keeps its own key."
         )
         self.lock_now.clicked.connect(lambda: self.lock_keys("Trading keys locked."))
         held.addWidget(self.lock_now)
@@ -942,9 +943,12 @@ class TradeDialog(QDialog):
         QTimer.singleShot(0, self, self.reveal_status)
 
     def lock_keys(self, message=""):
-        """Forget the held keys and every consent given with them. A running action keeps its own key."""
+        """Discard unconfirmed previews without interrupting trading or order recovery."""
         held = self.held.unlocked
         self.held.lock()
+        if self.control and self.control.preview and not self.control.confirm.is_set():
+            # The worker may still be checking balances or have queued a preview.
+            self.halt()
         self.key_timer.stop()
         QApplication.instance().removeEventFilter(self)
         self.phrase.clear()
@@ -962,14 +966,17 @@ class TradeDialog(QDialog):
             self.show_keys()
 
     def eventFilter(self, obj, event):
-        # Only input inside this screen keeps the keys unlocked.
+        # Input can arrive before the first timer tick after waking.
         if (
             event.type() in _INPUT
             and self.held.unlocked
             and isinstance(obj, QWidget)
             and (obj is self or self.isAncestorOf(obj))
         ):
-            self.held.touch()
+            if reason := self.held.stale():
+                self.lock_keys(reason)
+            else:
+                self.held.touch()
         return super().eventFilter(obj, event)
 
     def unlock(self):
@@ -1062,7 +1069,7 @@ class TradeDialog(QDialog):
             QTimer.singleShot(0, self, self.reveal_status)
             return
         self._showing_result = testing or action == "suggest"
-        self.control = _Control(self.worker_failed)
+        self.control = _Control(self.worker_failed, preview=action == "preview")
         self.scroll.verticalScrollBar().setValue(0)
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
@@ -1105,6 +1112,13 @@ class TradeDialog(QDialog):
 
     def arm(self):
         if not self.control or self.start.isHidden() or self.control.is_set():
+            return
+        if (
+            self.held.stale()
+            or self.held.get(self.venue) is None
+            or self.venue not in self.held.consent
+        ):
+            self.lock_keys()
             return
         if self.control.external_ids and self.confirm.text() == f"FILLS {self.venue}":
             self.control.confirm_fills = True

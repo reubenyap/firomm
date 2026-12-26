@@ -1464,6 +1464,66 @@ class TradeDialogTests(unittest.TestCase):
         for factory in self.clients.values():
             factory.assert_not_called()
 
+    def test_input_before_the_next_timer_tick_cannot_revive_expired_keys(self):
+        d = self.dialog()
+        self.configure(d)
+        self.open_keys(d)
+        d.key_timer.stop()
+        d.held._seen -= trade_dialog.KEY_IDLE
+        QTest.mouseClick(d.preview, Qt.LeftButton)
+        self.assertFalse(d.held.unlocked or d.permission.isChecked() or d.control)
+        self.clients["MEXC"].assert_not_called()
+
+        self.open_keys(d)
+        d.key_timer.stop()
+        d.held._offset += 10
+        QTest.keyClick(d.fields["total"], Qt.Key_1)
+        self.assertFalse(d.held.unlocked or d.permission.isChecked() or d.held.consent)
+
+    def test_lock_during_preflight_discards_the_late_preview(self):
+        d = self.dialog()
+        self.configure(d)
+        self.open_keys(d)
+        client = self.clients["MEXC"].return_value
+        checking, resume = Event(), Event()
+
+        def delayed_market():
+            checking.set()
+            resume.wait(5)
+            return client.preflight.return_value
+
+        client.preflight.side_effect = delayed_market
+        d.preview.click()
+        control = d.control
+        try:
+            self.wait(checking.is_set)
+            self.assertTrue(d.lock_now.isVisible() and d.lock_now.isEnabled())
+            QTest.mouseClick(d.lock_now, Qt.LeftButton)
+            self.assertFalse(d.held.unlocked or d.permission.isChecked())
+        finally:
+            resume.set()
+        self.wait(lambda: d.control is None or d.start.isVisible())
+        self.assertIsNone(d.control)
+        self.assertFalse(d.start.isVisible() or d.confirm.isVisible() or control.confirm.is_set())
+        client.submit.assert_not_called()
+
+    def test_confirmation_rechecks_keys_before_authorizing_balance_changes(self):
+        d, client, transfer = self.balance_transfer()
+        client.preflight.return_value = transfer
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        d.confirm.setText("BALANCES MEXC")
+        self.assertTrue(d.start.isEnabled())
+        control = d.control
+        d.key_timer.stop()
+        d.held._offset += 10
+        # Programmatic activation bypasses both the input filter and the timer.
+        d.start.click()
+        self.assertFalse(control.confirm.is_set() or d.held.unlocked or d.permission.isChecked())
+        self.wait(lambda: d.control is None)
+        client.preflight.assert_called_once()
+        client.submit.assert_not_called()
+
     def test_consent_is_asked_once_per_exchange_and_ends_with_the_unlock(self):
         d = self.dialog()
         self.unlock(d, d.test_mexc)
@@ -1492,6 +1552,21 @@ class TradeDialogTests(unittest.TestCase):
         d.exchange.setCurrentText("NonKYC")
         self.assertFalse(d.permission.isChecked() or d.held.consent)
         self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_range_settings_restore_without_enabling_optional_order_behavior(self):
+        d = self.dialog()
+        self.configure(d, "Two-sided range")
+        d.fields["target_firo"].setText("35")
+        d.fields["skew_bp"].setText("20")
+        d.setup.one_sided.setChecked(True)
+        d.private_updates.setChecked(True)
+        d.exchange.setCurrentText("NonKYC")
+        self.assertFalse(d.setup.one_sided.isChecked() or d.private_updates.isChecked())
+        self.assertFalse(d.fields["skew_bp"].text() or d.fields["target_firo"].text())
+        d.exchange.setCurrentText("MEXC")
+        plan = d.read_plan()
+        self.assertEqual((plan.target_firo, plan.skew_bp), (35, 20))
+        self.assertFalse(plan.one_sided or plan.private_updates)
 
     def test_settings_are_remembered_for_each_exchange_and_strategy(self):
         d = self.dialog()
