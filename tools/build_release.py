@@ -34,7 +34,7 @@ if sys.platform == "win32":
     skip = ("qtuiotouchplugin.dll", "qt6network.dll")
     a.binaries = [row for row in a.binaries if not row[0].lower().endswith(skip)]
 
-    # SignPath checks the product name and version on the executable itself.
+    # Embed the product name and version for the post-extraction metadata check.
     parts = tuple(map(int, version.split(".")))
     if len(parts) != 3 or not all(0 <= part <= 65535 for part in parts):
         raise ValueError("Windows builds require three 16-bit version components.")
