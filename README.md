@@ -21,13 +21,15 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
+**New in 0.11.0.** [Unlock your trading keys once](docs/operator.md#unlocked-trading-keys) for checks, previews and recovery. FiroMM [remembers your settings](docs/operator.md#remembered-settings) for each exchange and strategy. Review restored prices and limits before confirming a new session.
+
 **Session setup.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
 
 **Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
 **Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it.
 
-**New in 0.10.0.** An optional price skew moves both range quotes down above the target and up below it. Near an inventory limit, you can allow a single order that moves holdings toward the target. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
+An optional price skew moves both range quotes down above the target and up below it. Near an inventory limit, you can allow a single order that moves holdings toward the target. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
 
 For earlier fill checks, open **Advanced** and enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue during ordinary disconnects. If MEXC imposes a cooldown, even cancellations may be blocked. Check open orders directly on MEXC.
 
