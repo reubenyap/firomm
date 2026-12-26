@@ -193,15 +193,10 @@ jobs:
       - name: Verify and attach the tested builds
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNED: ${{ needs.sign.result == 'success' }}
         run: |
           sha256sum --check --strict SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          windows="The Windows build is unsigned."
-          if [[ "$SIGNED" == true ]]; then
-            windows="SignPath Foundation signed FiroMM.exe for Windows."
-          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Firo Market Maker $GITHUB_REF_NAME" \
-            --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
+            --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. Built from $GITHUB_SHA. [Download and verify the desktop builds](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#desktop-builds)" \
             FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt SHA256SUMS
