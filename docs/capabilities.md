@@ -1,6 +1,6 @@
 # FIRO/USDT venue capabilities
 
-Version 0.9.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
+Version 0.10.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
@@ -46,7 +46,7 @@ Feed clocks track confirmations in monotonic seconds. The MEXC reader withholds 
 
 The optional MEXC [user data stream](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams) uses a session-specific [listen key](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/listen-key). The client requests one key, renews it every 30 minutes and attempts to delete it after order cleanup. Unrenewed keys expire after 60 minutes. The reader subscribes to [private orders](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-orders) and [private trades](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-deals). A change or connection gap can prompt an early REST check. Order identity, finality and execution quantities come from signed lookups. The stream is independent of public price feeds and the read-only account snapshot.
 
-The range controls adapt Hummingbot’s [order refresh tolerance](https://hummingbot.org/strategies/v1-strategies/strategy-configs/order-refresh-tolerance/) and [inventory skew](https://hummingbot.org/strategies/v1-strategies/strategy-configs/inventory-skew/). FiroMM uses an absolute FIRO target within the user’s limits and only reduces sizes. It manages a single pair and never intentionally keeps a lone quote after a confirmed fill. No Hummingbot runtime is required.
+The range controls adapt Hummingbot’s [order refresh tolerance](https://hummingbot.org/strategies/v1-strategies/strategy-configs/order-refresh-tolerance/) and [inventory skew](https://hummingbot.org/strategies/v1-strategies/strategy-configs/inventory-skew/). FiroMM uses an absolute FIRO target within the user’s limits and only reduces sizes. The optional price skew follows the reservation price in Hummingbot’s [Avellaneda strategy](https://github.com/hummingbot/hummingbot/blob/master/hummingbot/strategy/avellaneda_market_making/avellaneda_market_making.pyx): quotes center on a price moved against the inventory imbalance, and a minimum distance from the midpoint still applies. FiroMM uses a fixed maximum shift where Hummingbot scales the shift by volatility. It manages a single pair and never intentionally keeps a lone quote after a confirmed fill. At its range limit Hummingbot’s skew removes one side and doubles the other. The optional lone quote likewise places only the side that restores the target, at its normal size. No Hummingbot runtime is required.
 
 ## Local replay format v1
 

@@ -37,6 +37,96 @@ class QuoteTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "balance"):
             plan.quotes(replace(BOOK, total_firo=None), EMPTY, 0)
 
+    def test_price_skew_moves_both_quotes_toward_the_target(self):
+        plan = replace(PAIR, target_firo=D(80), skew_bp=D(40))
+        for held, expected in (
+            (40, ("0.5455", "0.5567")),
+            (80, ("0.5445", "0.5555")),
+            (100, ("0.5434", "0.5544")),
+        ):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual(tuple(t.price for t in pair), tuple(map(D, expected)))
+                self.assertTrue(plan.retain(book, EMPTY, pair))
+        # The shift stops at a range bound that the unshifted quote fits.
+        long = replace(BOOK, total_firo=D(100))
+        self.assertEqual(replace(plan, lower=D("0.5440"))._prices(long), (D("0.5440"), D("0.5544")))
+        short = replace(BOOK, total_firo=D(40))
+        self.assertEqual(replace(plan, upper=D("0.5560"))._prices(short), (D("0.5455"), D("0.5560")))
+        with self.assertRaisesRegex(TradingError, "inside the confirmed range"):
+            replace(plan, lower=D("0.5446"))._prices(long)
+        # A shifted quote stays at or behind the best price.
+        wide = replace(BOOK, bid=D("0.54"), ask=D("0.56"))
+        self.assertEqual(plan._prices(wide), (D("0.5400"), D("0.5600")))
+        # The full shift applies at a limit. The nearer quote still clears the
+        # fee ceiling: 0.5511 would net below the 0.55 midpoint.
+        widest = replace(plan, skew_bp=D(80))
+        for held, expected in ((120, ("0.5401", "0.5512")), (0, ("0.5488", "0.5600"))):
+            with self.subTest(held=held):
+                bid, ask = widest._prices(replace(BOOK, total_firo=D(held)))
+                self.assertEqual((bid, ask), tuple(map(D, expected)))
+                self.assertLess(bid, D("0.55") * D("0.998"))
+                self.assertGreater(ask * D("0.998"), D("0.55"))
+
+    def test_one_side_quotes_alone_only_when_inventory_sizing_drops_the_other(self):
+        limits = replace(LIMITS, min_firo=D(60))
+        plan = replace(PAIR, limits=limits, target_firo=D(80), skew_bp=D(40), one_sided=True)
+        for held, expected in (
+            (62, [("buy", D(4), D("0.5464"))]),
+            (100, [("buy", D(2), D("0.5434")), ("sell", D(4), D("0.5544"))]),
+            (116, [("sell", D(4), D("0.5536"))]),
+            (120, [("sell", D(4), D("0.5533"))]),
+        ):
+            with self.subTest(held=held):
+                book = replace(BOOK, total_firo=D(held), firo=D(held))
+                pair = plan.quotes(book, EMPTY, 0)
+                self.assertEqual([(t.side, t.qty, t.price) for t in pair], expected)
+                if len(pair) == 1:
+                    self.assertEqual(replace(plan, one_sided=False).quotes(book, EMPTY, 0), ())
+        # Nor is a side with nothing left on a venue without minimums.
+        free = replace(BOOK, rules=replace(BOOK.rules, min_qty=D(0), min_value=D(0)), total_firo=D(100))
+        self.assertEqual(plan.quotes(free, {"buy": plan.total, "sell": D(0)}, 0), ())
+        # Thin depth is no reason to quote alone, even combined with a partly used cap.
+        for depth in (5, 25, 30):
+            with self.subTest(depth=depth):
+                long = replace(BOOK, total_firo=D(100), bid_qty=D(depth))
+                self.assertEqual(plan.quotes(long, EMPTY, 0), ())
+        # A resting pair is canceled, never compared, once the plan is one order.
+        flat = replace(plan, skew_bp=D(0))
+        pair = flat.quotes(replace(BOOK, total_firo=D(70), firo=D(70)), EMPTY, 0)
+        self.assertEqual([t.qty for t in pair], [4, 2])
+        self.assertFalse(flat.retain(replace(BOOK, total_firo=D(62), firo=D(62)), EMPTY, pair))
+        self.assertIn("one side alone", preview(replace(plan, venue="NonKYC"), BOOK))
+        for change in ({"target_firo": None, "skew_bp": D(0)}, {"one_sided": 1}):
+            with self.subTest(change=change), self.assertRaises(TradingError):
+                replace(plan, **change)
+
+    def test_small_unscaled_cap_never_permits_a_lone_sale(self):
+        # At these prices 1.83 FIRO clears 1 USDT on the ask only. Even
+        # above target, the cap alone is enough to rule out a bid.
+        for venue in ("MEXC", "NonKYC", "Biconomy"):
+            plan = replace(PAIR, venue=venue, target_firo=D(100), one_sided=True, clip=D("1.83"))
+            for held in (99, 100, 101, 116):
+                with self.subTest(venue=venue, held=held):
+                    book = replace(BOOK, total_firo=D(held), firo=D(held))
+                    self.assertEqual(plan.quotes(book, EMPTY, 0), ())
+            # One more step makes the full bid tradable. Inventory sizing
+            # alone can now remove it above target.
+            enough = replace(plan, clip=D("1.84"))
+            self.assertEqual(len(enough.quotes(BOOK, EMPTY, 0)), 2)
+            high = replace(BOOK, total_firo=D(116), firo=D(116))
+            self.assertEqual([t.side for t in enough.quotes(high, EMPTY, 0)], ["sell"])
+
+    def test_wait_reason_ignores_the_side_omitted_for_inventory(self):
+        plan = replace(PAIR, target_firo=D(80), one_sided=True)
+        book = replace(BOOK, total_firo=D(116), firo=D(116), ask_qty=D(5))
+        self.assertIn("ask depth", trading._wait_reason(plan, book, EMPTY, 0))
+        with self.assertRaises(TradingError) as error:
+            preview(plan, book)
+        self.assertIn("sell at", str(error.exception))
+        self.assertNotIn("buy at", str(error.exception))
+
     def test_inventory_size_floors_only_after_scaling_in_whole_steps(self):
         # At either boundary 22.08 * 2 / 24 is exactly 184 steps. Rounding
         # the ratio first can lose a step and put the bid below 1 USDT.
@@ -107,12 +197,19 @@ class QuoteTests(unittest.TestCase):
             {"target_firo": D(120)},
             {"target_firo": D("NaN")},
             {"target_firo": D(70), "limits": None},
+            {"skew_bp": D(40)},
+            {"target_firo": D(80), "skew_bp": D(81)},
+            {"target_firo": D(80), "skew_bp": D("NaN")},
+            {"target_firo": D(80), "skew_bp": D(-1)},
+            {"target_firo": D(80), "skew_bp": 40},
             {"private_updates": 1},
         ):
             with self.subTest(change=change), self.assertRaises(TradingError):
                 replace(PAIR, **change)
         with self.assertRaises(TradingError):
             replace(MANUAL, target_firo=D(80), limits=LIMITS)
+        skewed = replace(RANGE, target_firo=D(80), skew_bp=D(40))
+        self.assertIn("target 80 FIRO / price skew up to 40 bp", preview(skewed, BOOK))
         for venue in ("NonKYC", "Biconomy"):
             self.assertIn(
                 "target 80 FIRO", preview(replace(RANGE, venue=venue, target_firo=D(80)), BOOK)
@@ -221,6 +318,79 @@ class MaintenanceTests(unittest.TestCase):
         )
         self.assertIsNone(pending(self.profile))
         self.private.assert_not_called()
+
+    def test_undersized_bid_cannot_submit_a_sell_below_target(self):
+        self.client.preflight.return_value = replace(BOOK, total_firo=D(99), firo=D(99))
+        plan = replace(PAIR, target_firo=D(100), one_sided=True, clip=D("1.83"))
+        with self.assertRaisesRegex(TradingError, "buy at"):
+            self.session(plan).run()
+        self.client.submit.assert_not_called()
+        self.assertIsNone(pending(self.profile))
+
+    def test_mexc_diagnostic_tests_the_lone_sell(self):
+        self.client.preflight.return_value = replace(BOOK, total_firo=D(116), firo=D(116))
+        plan = replace(PAIR, target_firo=D(80), one_sided=True)
+        result = trading.diagnose(self.entry, self.stop, plan)
+        self.client.test_order.assert_called_once()
+        self.assertEqual(self.client.test_order.call_args.args[0].side, "sell")
+        self.assertIn("Test accepted for sell", result)
+        self.assertNotIn("Only the bid", result)
+        self.client.submit.assert_not_called()
+
+    def test_a_lone_quote_rests_like_a_slice_and_is_replaced_each_cycle(self):
+        held = replace(BOOK, total_firo=D(116), firo=D(116))
+        self.client.preflight.return_value = held
+        self.session(replace(PAIR, target_firo=D(80), one_sided=True)).run()
+        sent = [c.args[0] for c in self.client.submit.call_args_list]
+        self.assertEqual({(t.side, t.qty, t.price) for t in sent}, {("sell", D(4), D("0.5555"))})
+        self.assertEqual([c.args[0] for c in self.client.cancel.call_args_list], sent)
+        self.assertGreater(len(sent), 1)
+        self.assertFalse(any(c.kwargs for c in self.client.preflight.call_args_list))
+        self.assertIn("Quoting only the sell toward the target.", " ".join(self.events))
+        self.assertIsNone(pending(self.profile))
+        # A fill ends the cycle and the next one sizes from the new holdings.
+        self.client.submit.reset_mock()
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+        after = replace(
+            held, total_firo=D(112), firo=D(112), total_usdt=D("102.222"), usdt=D("102.222")
+        )
+        self.client.preflight.side_effect = [held, after, after, after, after, after, after]
+        self.now = 0
+        self.session(replace(PAIR, target_firo=D(80), one_sided=True, minutes=1)).run()
+        self.assertEqual(self.client.submit.call_args_list[0].args[0].side, "sell")
+        self.assertIsNone(pending(self.profile))
+
+    def test_a_lone_quote_retires_on_a_partial_fill_and_wakes_on_private_updates(self):
+        held = replace(BOOK, total_firo=D(116), firo=D(116))
+        after = replace(
+            held, total_firo=D(115), firo=D(115), total_usdt=D("100.5555"), usdt=D("100.5555")
+        )
+        plan = replace(PAIR, target_firo=D(80), one_sided=True, minutes=1)
+        canceled = []
+
+        def cancel(ticket):
+            canceled.append(self.now)
+            self.stop.set()
+            return report(ticket, 1, terminal=True)
+
+        self.client.preflight.side_effect = [held] + [after] * 9
+        self.client.query.side_effect = lambda t: report(t, 1)
+        self.client.cancel.side_effect = cancel
+        self.session(plan).run()
+        self.assertEqual(canceled, [12])  # The first status check, not the end of the slice.
+        self.assertIsNone(pending(self.profile))
+
+        checked = []
+        self.now = 0
+        self.stop.clear()
+        self.hint.set()
+        self.client.preflight.side_effect = None
+        self.client.preflight.return_value = after
+        self.client.query.side_effect = lambda t: (checked.append(self.now), report(t))[1]
+        self.client.cancel.side_effect = lambda t: report(t, terminal=True)
+        self.session(replace(plan, private_updates=True)).run()
+        self.assertEqual(checked[:2], [0, 12])
+        self.assertIsNone(pending(self.profile))
 
     def test_age_during_status_check_cleans_up_and_requotes(self):
         session = self.session(replace(PAIR, max_age=24, minutes=1))

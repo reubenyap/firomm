@@ -21,17 +21,19 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.9.0.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
+**Session setup.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
 
 **Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
-**Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
+**Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it.
+
+**New in 0.10.0.** An optional price skew moves both range quotes down above the target and up below it. Near an inventory limit, you can allow a single order that moves holdings toward the target. [Quote management](docs/operator.md#quote-management) explains how these controls interact with hard limits.
 
 For earlier fill checks, open **Advanced** and enable **Stream private orders and trades** before previewing. Only a confirmed MEXC session can open that connection. Signed REST checks continue during ordinary disconnects. If MEXC imposes a cooldown, even cancellations may be blocked. Check open orders directly on MEXC.
 
 If an order might still be live, resolve it first. See [balance checks](docs/operator.md#mexc-diagnostics-and-daily-limits) and [order recovery](docs/operator.md#recover-actual-orders) before upgrading. Keep the original profile and journal.
 
-**MEXC diagnostics.** Use **Test MEXC** to check your trading key and account. Once you have entered a strategy, **Test order (no trade)** sends the first proposed order to [MEXC’s test endpoint](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/test-new-order). For a two-sided range it tests only the bid. Neither button can start a session. A successful test cannot verify fills or cancellation. Both actions require an unlocked trading key.
+**MEXC diagnostics.** Use **Test MEXC** to check your trading key and account. Once you have entered a strategy, **Test order (no trade)** sends the first proposed order to [MEXC’s test endpoint](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/test-new-order). A pair tests only the bid. A lone quote tests its proposed buy or sell. Neither button can start a session. A successful test cannot verify fills or cancellation. Both actions require an unlocked trading key.
 
 1. Choose **MEXC**, **NonKYC** or **Biconomy** at the top of the Real trading screen. Each exchange keeps [its own draft](docs/operator.md#remembered-settings). Switching exchanges asks you to confirm permissions for that exchange. If a previous real order is unresolved, the app opens recovery for its exchange first.
 2. Open **Set up API keys** and create or unlock your [encrypted vault](docs/operator.md#encrypted-api-keys). Choose the trading entry for your exchange, enter the key and secret, then select **Check and save**. FiroMM makes a signed read before saving. It checks exact permissions on MEXC. On NonKYC and Biconomy, verify permissions yourself since the check only confirms read access. Disable transfers and withdrawals. Use a separate key for **Read account**.
@@ -77,27 +79,28 @@ git diff --cached --check
 
 The Qt tests select the offscreen platform, run the actual single-writer worker in disposable profiles and deny Python sockets and DNS. The report command prints Markdown. Compare its output with `docs/simulation.md` or redirect to a separate file.
 
+## Privacy policy
+
+The desk starts offline and sends no telemetry. Local desktop alerts omit the exchange, order details and balances. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Check and save**, **Check saved key**, **Suggest from balances**, **Read account** and other private **Real trading** actions send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. With private updates enabled, the app requests a temporary MEXC listen key and receives account-wide order and trade events. It filters for FIRO/USDT locally. Neither the stream frames nor the listen key are written to the journal. The secret stays local. The unencrypted order journal contains financial history, including exchange trade identifiers, fees, balances, transfer confirmations and risk limits. API keys stay in the separate encrypted vault. After you unlock them, the trading keys stay in the app's memory until they [lock again](docs/operator.md#unlocked-trading-keys). The Real trading screen saves your last settings for each exchange as plain text in `real-drafts.json`, without credentials. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy), [NonKYC](https://nonkyc.io/legal/privacy) and [Biconomy](https://biconomy.zendesk.com/hc/en-us/articles/64969195720473-Biconomy-com-Privacy-Policy). The build service receives release artifacts, never your profile or vault.
+
 ## Desktop builds
 
-[GitHub Actions](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) runs the offline suite on Windows x64 and Apple silicon for pull requests to `main`, pushes to `main`, and version tags. For a one-off build, choose **Actions > Desktop builds > Run workflow** and select a branch. Each runner builds a native ZIP, extracts it and launches the packaged application offscreen with a disposable profile.
+Download the ZIP for your platform and `SHA256SUMS` from the [latest release](https://github.com/reubenyap/firomm/releases/latest). Run the command below in your download folder and compare the result with the entry for your ZIP in `SHA256SUMS`. If the hashes differ, discard the ZIP.
 
-Open a successful run and download `FiroMM-Windows-x64.zip`, `FiroMM-macOS-arm64.zip`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS` from **Artifacts**. Compare `Get-FileHash -Algorithm SHA256 .\FiroMM-Windows-x64.zip` in PowerShell with the Windows entry. On macOS, run `shasum -a 256 FiroMM-macOS-arm64.zip` and compare the Mac entry. Extract the entire Windows folder before launching `FiroMM.exe`. The Mac archive contains `FiroMM.app`.
+| Platform | Check the SHA-256 hash | Launch |
+| --- | --- | --- |
+| Windows x64 | In PowerShell, run `Get-FileHash -Algorithm SHA256 .\FiroMM-Windows-x64.zip` | Extract the entire ZIP, then open `FiroMM.exe` in the `FiroMM` folder. |
+| macOS 14 or later on Apple silicon | In Terminal, run `shasum -a 256 FiroMM-macOS-arm64.zip` | Extract the ZIP and open `FiroMM.app`. |
+
+Checksums help detect a corrupted download. They do not establish publisher identity. See `THIRD-PARTY-NOTICES.txt` for the bundled dependencies and their licenses.
 
 To uninstall, quit the desk and delete the extracted Windows folder or Mac app. Your [local profile](docs/operator.md), encrypted vault, exports and recordings remain on disk. Back up anything you need before removing them separately. Deleting a local key does not revoke it on the exchange.
 
-## Code signing policy
-
-**Current status.** Windows builds are unsigned while our submitted SignPath Foundation application is under review. A checksum alone does not establish publisher identity. After approval, the credit for Windows releases signed through this program will be “Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
-
-[@reubenyap](https://github.com/reubenyap) is the author, reviewer of outside contributions and signing approver. Team members must use multi-factor authentication on GitHub and SignPath. The approver checks the source changes, release tag, build and signing request before manually approving each signature. Only `FiroMM/FiroMM.exe` is submitted for Authenticode signing within the ZIP. Third-party DLLs are excluded from signing. See the [release procedure](docs/signing.md).
-
-**Privacy policy.** The desk starts offline and sends no telemetry. Local desktop alerts omit the exchange, order details and balances. Choosing **Connect** requests public prices from the selected exchange, or both in Compare mode. A connection can retry until disconnected. **Check and save**, **Check saved key**, **Suggest from balances**, **Read account** and other private **Real trading** actions send the selected API key and signed requests to that exchange. Trading can also send prices, quantities, order IDs and cancellations. With private updates enabled, the app requests a temporary MEXC listen key and receives account-wide order and trade events. It filters for FIRO/USDT locally. Neither the stream frames nor the listen key are written to the journal. The secret stays local. The unencrypted order journal contains financial history, including exchange trade identifiers, fees, balances, transfer confirmations and risk limits. API keys stay in the separate encrypted vault. After you unlock them, the trading keys stay in the app's memory until they [lock again](docs/operator.md#unlocked-trading-keys). The Real trading screen saves your last settings for each exchange as plain text in `real-drafts.json`, without credentials. See the privacy policies of [MEXC](https://www.mexc.com/privacypolicy), [NonKYC](https://nonkyc.io/legal/privacy) and [Biconomy](https://biconomy.zendesk.com/hc/en-us/articles/64969195720473-Biconomy-com-Privacy-Policy). The build service receives release artifacts, never your profile or vault.
-
 ### Prepare a release
 
-After the intended commit passes on `main`, push a version tag such as `v0.9.0` matching the version in `pyproject.toml`. Both packaging jobs reject a mismatched tag before building, even when signing is disabled. A push of a matching `vX.Y.Z` tag creates a **draft** GitHub release with both tested ZIPs, third-party notices and their checksums. Branch, pull request and manual builds only produce workflow artifacts. The draft job checks that the tag still points to the tested commit. It cannot publish a release automatically.
+[GitHub Actions](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) runs the offline suite on Windows x64 and Apple silicon for pull requests to `main`, pushes to `main`, and version tags. For a one-off build, choose **Actions > Desktop builds > Run workflow** and select a branch. Each runner builds a native ZIP, extracts it and launches the packaged application offscreen with a disposable profile.
 
-With signing enabled, the draft waits for SignPath approval and signature verification. Before publishing, review the source and dependency notices, test the final packages and confirm the signing status in the notes. The Mac build still needs Developer ID signing, notarization and stapling. Only the maintainer can create version tags. They cannot be moved or deleted. Future releases are immutable after publication. Correct a published binary by releasing a new version.
+The maintainer, [@reubenyap](https://github.com/reubenyap), reviews outside contributions and creates version tags. After the intended commit passes on `main`, push a tag matching the version in `pyproject.toml`. The workflow creates a draft with both tested ZIPs, dependency notices and checksums. Follow the [release checklist](docs/releases.md) before publishing.
 
 ### Build locally
 

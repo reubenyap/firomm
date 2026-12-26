@@ -44,10 +44,16 @@ CYCLE = 3 * INTERVAL
 OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
 
 
-def _range_prices(market, lower, upper, width, fee_pct):
+def _range_prices(market, lower, upper, width, fee_pct, lean=ZERO, skew=ZERO):
     mid = (market.bid + market.ask) / 2
     tick = market.rules.tick
-    bid, ask, _, _ = prices(mid, ZERO, ZERO, width, tick)
+    # Like a reservation price, a long position moves both quotes down and a short one up.
+    # ponytail: fixed maximum shift. Scale it by measured volatility once widths adapt.
+    bid, ask, _, _ = prices(mid, lean, skew, width, tick)
+    if skew:
+        # The shift alone never carries a quote outside the range. Stop at the bound.
+        flat_bid, flat_ask, _, _ = prices(mid, ZERO, ZERO, width, tick)
+        bid, ask = max(bid, min(flat_bid, lower)), min(ask, max(flat_ask, upper))
     bid, ask = min(bid, market.bid), max(ask, market.ask)
     # An ask paying fees in USDT must net strictly above the midpoint.
     net_tick = tick * (1 - fee_pct / 100)
@@ -79,6 +85,8 @@ class Plan:
     tolerance_bp: D = D(10)
     max_age: int = 180
     target_firo: D | None = None
+    skew_bp: D = ZERO
+    one_sided: bool = False
 
     @property
     def manual(self):
@@ -153,6 +161,16 @@ class Plan:
                 raise TradingError("Set lower < upper and a half-width above the fee ceiling in bp.")
         elif not amount(self.limit):
             raise TradingError("Set a positive limit price.")
+        if self.skew_bp != ZERO and not (
+            self.target_firo is not None
+            and amount(self.skew_bp)
+            and self.skew_bp <= self.width - self.fee_pct * 100
+        ):
+            raise TradingError(
+                "Price skew needs a FIRO target and at most the half-width less the fee ceiling in bp."
+            )
+        if type(self.one_sided) is not bool or (self.one_sided and self.target_firo is None):
+            raise TradingError("Quoting one side alone needs a FIRO target.")
 
     @accounting_precision
     def check_fees(self, fills):
@@ -198,9 +216,36 @@ class Plan:
         room, span = self._inventory_scale(market, side)
         return (min(remaining * span, cap * room) // (step * span)) * step
 
+    def _omit_for_inventory(self, market, side, price):
+        """Only inventory sizing may turn a tradable full order into an omitted leg."""
+        if not self.one_sided:
+            return False
+        minimum = _minimum(market.rules, price)
+        if self.clip < minimum:
+            return False
+        room, span = self._inventory_scale(market, side)
+        # The minimum is already rounded up to a whole step. Compare before
+        # division so an exact boundary cannot be lost to decimal rounding.
+        return room < span and self.clip * room < minimum * span
+
+    def _lean(self, market):
+        """Share of the room between target and limit in use. Positive above target."""
+        if not self.skew_bp:
+            return ZERO
+        (buy, above), (sell, below) = (self._inventory_scale(market, side) for side in self.sides)
+        return sell / below - buy / above
+
     def _prices(self, market):
         if self.paired:
-            return _range_prices(market, self.lower, self.upper, self.width, self.fee_pct)
+            return _range_prices(
+                market,
+                self.lower,
+                self.upper,
+                self.width,
+                self.fee_pct,
+                self._lean(market),
+                self.skew_bp,
+            )
         if self.manual:
             return self.limit, self.limit
         return min(market.bid, self.limit), max(market.ask, self.limit)
@@ -224,6 +269,8 @@ class Plan:
             if not self.manual:
                 qty = self._slice_size(market, side, self._released(elapsed) - filled[side])
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
+                    if self._omit_for_inventory(market, side, price):
+                        continue
                     return ()
             ticket = Ticket(
                 self.venue, side, price, qty, new_id(), self.venue == "MEXC" and not self.manual
@@ -248,7 +295,7 @@ class Plan:
             usdt=min(market.total_usdt, market.usdt + reserved),
         )
         planned = self.quotes(available, filled, 0)
-        if not planned:
+        if len(planned) != len(pair):
             return False
         mid = (market.bid + market.ask) / 2
         for old, new in zip(pair, planned, strict=True):
@@ -367,6 +414,7 @@ def suggest(venue, mode, market, limits=None) -> Plan:
         width=width,
         limits=limits,
         target_firo=held.normalize() if paired else None,
+        skew_bp=min(D(20), (width - fee_pct * 100) / 2) if paired else ZERO,
     )
 
 
@@ -384,7 +432,7 @@ def _slice_errors(plan, market, filled):
         minimum = _minimum(rules, price)
         remaining = plan.total - filled[side]
         qty = plan._slice_size(market, side, remaining)
-        if qty >= minimum:
+        if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
         detail = (
             f"{plan.venue} {side} at {price:f} USDT would be {qty:f} FIRO, "
@@ -431,7 +479,7 @@ def _wait_reason(plan, market, filled, elapsed):
         )
         minimum = _minimum(market.rules, price)
         qty = plan._slice_size(market, side, plan._released(elapsed) - filled[side])
-        if qty >= minimum:
+        if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
         remaining = plan.total - filled[side]
         if remaining < minimum:
@@ -509,6 +557,10 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
             )
     if plan.paired:
         target = "" if plan.target_firo is None else f" / target {plan.target_firo:f} FIRO"
+        if plan.skew_bp:
+            target += f" / price skew up to {plan.skew_bp:f} bp"
+        if plan.one_sided:
+            target += " / one side alone at an inventory limit"
         limits.append(f"Refresh beyond {plan.tolerance_bp:f} bp or at {plan.max_age}s{target}")
     if plan.private_updates:
         limits.append("Private MEXC updates enabled for this session. REST checks continue.")
@@ -578,7 +630,7 @@ def diagnose(entry, control, plan=None):
         client.test_order(ticket)
         result.append(
             f"Test accepted for {ticket.side} {ticket.qty:f} FIRO at {ticket.price:f} USDT."
-            + (" Only the bid was tested." if plan.paired else "")
+            + (" Only the bid was tested." if len(orders) > 1 else "")
         )
     result.append("No order sent to the matching engine.")
     return "\n".join(result)
@@ -760,7 +812,9 @@ class Session:
             until = min(until, self.quote_until)
         # Coalesce bursts into at most one extra status pass. A stream cannot
         # postpone normal polling, spend cancellation capacity or skip cooldown.
-        watch = self.stream and len(self.active) == len(self.plan.sides)
+        watch = self.stream and (
+            len(self.active) == len(self.plan.sides) or (self.active and self.quote_until is None)
+        )
         while watch and not self.is_set() and now < until:
             if self.stream.changed.is_set() and can_poll_orders(len(self.active)):
                 if not self._early_check():
@@ -863,7 +917,7 @@ class Session:
                 client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
-                if report.filled and (self.quote_until is not None or report.fee):
+                if report.filled and (self.plan.paired or report.fee):
                     return  # Retire range quotes and fee-bearing remainders before trade history.
                 if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
@@ -940,6 +994,14 @@ class Session:
                 message += f" Next check in about {INTERVAL} seconds."
             self.notify(message)
             return
+        alone = self.plan.paired and len(orders) == 1
+        if alone:
+            # ponytail: replaced every cycle like a scheduled slice. Keep it in the
+            # queue once the exchange clients accept one resting range order.
+            self.notify(
+                f"Inventory sizing left no {'sell' if orders[0].side == 'buy' else 'buy'}. "
+                f"Quoting only the {orders[0].side} toward the target."
+            )
         for index, ticket in enumerate(orders):
             if self.is_set():
                 return
@@ -985,7 +1047,7 @@ class Session:
             if self.is_set():
                 mark_unsent(self.profile, ticket)
                 return
-            if self.exposure and self.plan.paired and not self.active:
+            if self.exposure and self.plan.paired and not self.active and not alone:
                 self.quote_until = time.monotonic() + self.plan.max_age
             self.active[ticket.client_id] = ticket
             try:
@@ -1001,7 +1063,7 @@ class Session:
                     mark_unsent(self.profile, ticket)
                 raise
             self._observe(ticket, result)
-            if self.active and result.filled and (self.quote_until is not None or result.fee):
+            if self.active and result.filled and (self.plan.paired or result.fee):
                 # Cancel remaining size before waiting or fetching history.
                 # A fully filled first bid has no live remainder to cancel.
                 return

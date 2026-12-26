@@ -13,7 +13,7 @@ from tools import build_release
 
 
 class StartupTests(unittest.TestCase):
-    def test_packaging_checks_the_tag_before_building_with_or_without_signing(self):
+    def test_packaging_checks_the_tag_before_building(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         (root / "pyproject.toml").write_text('[project]\nversion = "0.6.0"\n', encoding="utf8")
         with (
@@ -21,13 +21,8 @@ class StartupTests(unittest.TestCase):
             patch.dict(os.environ, GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.6.1"),
             patch.object(build_release, "TemporaryDirectory", side_effect=AssertionError),
         ):
-            for signing in ("true", "false"):
-                with (
-                    self.subTest(signing=signing),
-                    patch.dict(os.environ, SIGNPATH_ENABLED=signing),
-                    self.assertRaisesRegex(SystemExit, r"v0\.6\.0"),
-                ):
-                    build_release.main()
+            with self.assertRaisesRegex(SystemExit, r"v0\.6\.0"):
+                build_release.main()
             os.environ["GITHUB_REF_NAME"] = "v0.6.0"
             self.assertEqual(build_release.release_version(), "0.6.0")
             os.environ.update(GITHUB_REF_TYPE="branch", GITHUB_REF_NAME="main")

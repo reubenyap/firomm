@@ -56,99 +56,14 @@ jobs:
           path: dist/THIRD-PARTY-NOTICES.txt
           archive: false
           if-no-files-found: error
-      - name: Reserve the release filename for signed builds
-        id: signing
-        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref_type == 'tag'
-        env:
-          ENABLED: ${{ vars.SIGNPATH_ENABLED }}
-        run: |
-          if ($env:ENABLED -eq 'false') { exit 0 }
-          if ($env:ENABLED -ne 'true') { throw 'Set SIGNPATH_ENABLED to true or false.' }
-          Rename-Item -LiteralPath dist/FiroMM-Windows-x64.zip -NewName Unsigned-FiroMM-Windows-x64.zip
-          'prefix=Unsigned-' >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist/${{ steps.signing.outputs.prefix }}FiroMM-${{ matrix.target }}.zip
-          archive: false
-          if-no-files-found: error
-
-  sign:
-    name: Request and verify Windows signing
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.SIGNPATH_ENABLED == 'true'
-    needs: build
-    environment: signpath
-    runs-on: windows-2025
-    timeout-minutes: 135
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      # No repository code runs in the job that holds the submitter credential.
-      - name: Identify the tested Windows ZIP in this run
-        id: input
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CONFIGURATION: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-        run: |
-          if (!$env:CONFIGURATION) { throw 'Select the Firo Market Maker artifact configuration.' }
-          $name = 'Unsigned-FiroMM-Windows-x64.zip'
-          $url = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?name=$name"
-          $ids = @(gh api $url --jq '.artifacts[] | select(.expired == false) | .id')
-          if ($LASTEXITCODE -or $ids.Count -ne 1) { throw 'Expected one unsigned Windows build.' }
-          "artifact=$($ids[0])" >> $env:GITHUB_OUTPUT
-          "version=$($env:GITHUB_REF_NAME.Substring(1))" >> $env:GITHUB_OUTPUT
-      - name: Submit to SignPath and wait for manual approval
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.input.outputs.artifact }}
-          parameters: |
-            version: ${{ toJSON(steps.input.outputs.version) }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 7200
-          skip-decompress: true
-          output-artifact-directory: signed
-      - name: Verify the Authenticode publisher, timestamp and product
-        run: |
-          $zips = @(Get-ChildItem -LiteralPath signed -File -Filter '*.zip')
-          if ($zips.Count -ne 1) { throw 'Expected one signed ZIP.' }
-          $archive = [IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
-          $exe = Join-Path $env:RUNNER_TEMP 'FiroMM.exe'
-          try {
-            $entries = @($archive.Entries | Where-Object FullName -CEQ 'FiroMM/FiroMM.exe')
-            if ($entries.Count -ne 1) { throw 'Expected exactly one FiroMM.exe.' }
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe)
-          } finally {
-            $archive.Dispose()
-          }
-          $signature = Get-AuthenticodeSignature -LiteralPath $exe
-          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-              !$signature.TimeStamperCertificate -or
-              $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SignPath Foundation') {
-            throw 'Missing or untrusted SignPath Foundation signature or timestamp.'
-          }
-          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-          if ($info.ProductName -cne 'Firo Market Maker' -or "v$($info.ProductVersion)" -cne $env:GITHUB_REF_NAME) {
-            throw 'Signed product or version does not match this release.'
-          }
-          Move-Item -LiteralPath $zips[0].FullName -Destination FiroMM-Windows-x64.zip
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: FiroMM-Windows-x64.zip
+          path: dist/FiroMM-${{ matrix.target }}.zip
           archive: false
           if-no-files-found: error
 
   checksums:
-    needs: [build, sign]
-    if: >-
-      !cancelled() && needs.build.result == 'success' &&
-      (needs.sign.result == 'success' ||
-       (needs.sign.result == 'skipped' &&
-        (github.event_name != 'push' || github.ref_type != 'tag' || vars.SIGNPATH_ENABLED == 'false')))
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -156,14 +71,6 @@ jobs:
         with:
           merge-multiple: true
           skip-decompress: true
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.sign.result == 'success'
-        with:
-          path: source
-          persist-credentials: false
-      - name: Compare the signed ZIP with the tested build
-        if: needs.sign.result == 'success'
-        run: python3 source/tools/verify_windows.py Unsigned-FiroMM-Windows-x64.zip FiroMM-Windows-x64.zip
       - name: Hash the tested archives and release notices
         run: |
           sha256sum FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt > SHA256SUMS
@@ -176,10 +83,8 @@ jobs:
 
   draft:
     name: Prepare draft release
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' &&
-      needs.checksums.result == 'success'
-    needs: [checksums, sign]
+    needs: checksums
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -193,15 +98,10 @@ jobs:
       - name: Verify and attach the tested builds
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNED: ${{ needs.sign.result == 'success' }}
         run: |
           sha256sum --check --strict SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          windows="The Windows build is unsigned."
-          if [[ "$SIGNED" == true ]]; then
-            windows="SignPath Foundation signed FiroMM.exe for Windows."
-          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Firo Market Maker $GITHUB_REF_NAME" \
-            --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. $windows The Mac app is unsigned by a distributor and is not notarized. Built from $GITHUB_SHA. [Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#code-signing-policy)" \
+            --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. Built from $GITHUB_SHA. [Download and verify the desktop builds](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#desktop-builds)" \
             FiroMM-Windows-x64.zip FiroMM-macOS-arm64.zip THIRD-PARTY-NOTICES.txt SHA256SUMS

@@ -24,6 +24,7 @@ _QUOTE_OPTIONS = {
     "tolerance_bp": "10 (0 to 100)",
     "max_age": "180 (24 to 600)",
     "target_firo": "Optional",
+    "skew_bp": "Optional (needs a target)",
 }
 _TIPS = {
     "total": "Maximum FIRO to buy or sell over the session. In a range each side has its own cap.",
@@ -38,6 +39,7 @@ _TIPS = {
     "tolerance_bp": "How far a quote price can drift before replacement. 10 basis points is 0.1%.",
     "max_age": "Refresh a resting quote at the next check after this many seconds, even if its price is unchanged.",
     "target_firo": "Preferred total FIRO on this exchange, including locked funds. Above target the bot buys less. Below target it sells less. Leave blank to disable this adjustment.",
+    "skew_bp": "Moves both quotes down when you hold more FIRO than the target and up when you hold less. The full shift applies at an inventory limit. Neither quote moves inside the best price or within the fee ceiling of the midpoint. Leave blank for none.",
     "min_firo": "Lowest total FIRO balance allowed after sales and possible fees. Includes locked FIRO.",
     "max_firo": "Highest total FIRO balance allowed after purchases. Includes locked FIRO.",
     "daily_usdt": "Combined value of buys and sells at their limit prices for this exchange and UTC day. Open orders also use this budget.",
@@ -154,6 +156,13 @@ class TradeSetup(QFrame):
             "Enable private updates for this session only. Tests, previews and recovery use REST."
         )
         form.addRow(self.private_updates)
+        self.one_sided = QCheckBox("Quote one side alone\nat an inventory limit")
+        self.one_sided.setToolTip(
+            "Needs a target. When inventory sizing leaves even a full-size buy or sell too small, "
+            "buy below target or sell above it. A fill can take holdings past the target. "
+            "Unchecked, the bot waits until both orders fit."
+        )
+        form.addRow(self.one_sided)
         self.help = label(style="muted", wrap=True)
         self.help.hide()
         layout.addWidget(self.help)
@@ -216,6 +225,9 @@ class TradeSetup(QFrame):
         self.fields["limit"].setAccessibleName(price)
         form.setRowVisible(self.limit_box, self.limits_page or not simple)
         form.setRowVisible(self.private_updates, not simple and self.venue == "MEXC")
+        form.setRowVisible(self.one_sided, not simple and paired)
+        if not paired:
+            self.one_sided.setChecked(False)
         self.back.setVisible(self.limits_page)
         self.forward.setVisible(simple and not self.limits_page)
         self.scroll.verticalScrollBar().setValue(0)
@@ -285,4 +297,8 @@ class TradeSetup(QFrame):
                     else "No inventory target",
                 ]
             )
+            if Decimal(data["skew_bp"] or 0):
+                parts.append(f"Price skew up to {data['skew_bp']} bp")
+            if self.one_sided.isChecked():
+                parts.append("One side alone at an inventory limit")
         return "   ·   ".join(parts)
