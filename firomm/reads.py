@@ -124,6 +124,7 @@ def order_json(
     method,
     body=None,
     submission=None,
+    cancellation=None,
 ):
     """Only the single-order transports can submit or cancel. Never follow redirects or retry."""
     route = path.partition("?")[0]
@@ -152,10 +153,19 @@ def order_json(
         except (ValueError, TypeError, RecursionError):
             raise error("A single Biconomy order ID is required.") from None
     creating = method == "POST" and route not in ("/api/v2/cancelorder", "/api/v3/trade/cancelOrder")
-    if creating != (submission is not None):
+    if creating != (submission is not None) or (creating and cancellation is not None):
         raise error("Invalid order submission guard.")
     return _request(
-        open_connection, path, headers, error, defer_reads, account_time, method, body, submission
+        open_connection,
+        path,
+        headers,
+        error,
+        defer_reads,
+        account_time,
+        method,
+        body,
+        submission,
+        cancellation=cancellation,
     )
 
 
@@ -170,6 +180,7 @@ def _request(
     body,
     submission=None,
     send_time=None,
+    cancellation=None,
 ):
     if submission is not None:
         send_time = submission.send_time
@@ -196,6 +207,9 @@ def _request(
             remaining()
             if submission is not None:
                 submission.post_attempted = True
+            if cancellation is not None:
+                # After this point a timeout no longer proves that nothing was sent.
+                cancellation.cancel_attempted = True
             if body is None:
                 connection.request(method, path, headers=headers)
             else:

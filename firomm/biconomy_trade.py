@@ -21,8 +21,8 @@ from .execution import (
     Market,
     Report,
     Ticket,
+    TradeBatch,
     TradingError,
-    check_trade_totals,
     last_report,
     outside_book,
     outstanding,
@@ -115,6 +115,20 @@ def _open(remaining):
     return _Connection(_HOST, timeout=remaining(), context=client_tls())
 
 
+def public_depth(cancelled):
+    """Public symbols and depth have separate quotas from orders and cancellations."""
+    with _lock:
+        _check_cooldown()
+        since = time.monotonic() - 1
+        if any(_recent.get(k) and _recent[k][-1] > since for k in ("symbols", "depth")):
+            raise BiconomyError("Waiting for Biconomy public capacity.", retry_after=1)
+    client = Client(None, cancelled)
+    with client._operation(public=True):
+        rules, _ = _rules(client._request("symbols"))
+        book = client._book(rules, (), None)
+        return venues.display_depth(book, int(client._depth_at * 1000)), rules
+
+
 def _check_ticket(ticket):
     if type(ticket) is not Ticket or ticket.venue != "Biconomy" or ticket.maker:
         raise BiconomyError("Expected a Biconomy FIRO_USDT limit order.")
@@ -175,6 +189,7 @@ class Client:
         self._entry, self._cancelled, self._profile = entry, cancelled, profile
         self._ready = None
         self.post_attempted = False
+        self.cancel_attempted = False
 
     def _deadline(self):
         left = 25 - (time.monotonic() - self._start)
@@ -307,6 +322,7 @@ class Client:
                 method="POST",
                 body=body,
                 submission=self if route == "create" else None,
+                cancellation=self if route == "cancel" else None,
                 **options,
             )
         else:
@@ -363,7 +379,7 @@ class Client:
             if rules is None:
                 rules, _ = _rules(self._request("symbols"))
             book = self._book(rules, active, bounds)
-            return book.bids[0][0], book.asks[0][0]
+            return venues.display_depth(book, int(self._depth_at * 1000))
 
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
@@ -402,6 +418,7 @@ class Client:
                 total_firo=total_firo,
                 total_usdt=total_usdt,
                 server_ms=self._timestamp(),
+                depth=venues.display_depth(book, int(self._depth_at * 1000)),
             )
             if not resting:
                 self._ready = market, allow
@@ -659,59 +676,54 @@ class Client:
                 reconcile(self._profile, ticket, confirmed)
             if changed:
                 raise BiconomyError("Biconomy order changed. Retry Check status.")
-            fills = {}
+            history = TradeBatch()
             created = _when(detail["createTime"])
             last = _when(detail["finishTime" if prior.terminal else "updateTime"])
             try:
-                advanced = self._read_trades(ticket, prior, created, last, fills)
+                self._read_trades(ticket, prior, created, last, history)
             finally:
-                # Keep the valid prefix if a page is duplicated or a later read fails.
-                matched = check_trade_totals(self._profile, ticket, confirmed, fills.values())
-            if advanced or not matched:
+                # Preserve valid evidence even when a later page fails.
+                trades = history.verified(self._profile, ticket, confirmed)
+            # A fill after an open order's updateTime requires a fresh lookup.
+            if not trades or any(fill.time_ms > last for fill in trades):
                 raise BiconomyError("Biconomy fills do not match the order totals and fees.")
-            return tuple(fills.values())
+            return trades
 
-    def _read_trades(self, ticket, prior, created, last, fills):
-        # An open order can execute again after updateTime. Keep the new
-        # evidence but require another status check before settlement.
-        advanced = False
+    def _read_trades(self, ticket, prior, created, last, history):
         for page in range(1, 11):
             rows = self._request("trades", order_id=prior.order_id, page=page)
-            if not isinstance(rows, list) or len(rows) > 100:
-                raise ValueError
-            for row in rows:
-                trade_id = self._id(row["id"])
-                at = _when(row["time"])
-                price, qty, quote = (_amount(row[k]) for k in ("price", "amount", "total"))
-                if (
-                    self._id(row["orderId"]) != prior.order_id
-                    or trade_id in fills
-                    or at < created
-                    or (prior.terminal and at > last)
-                    or row["role"] not in ("MAKER", "TAKER")
-                    or row.get("symbol", _PAIR) != _PAIR
-                    or row.get("side", ticket.side.upper()) != ticket.side.upper()
-                    or not 0 < qty <= ticket.qty
-                    or not price
-                    or price * qty != quote
-                    or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
-                ):
-                    raise BiconomyError("Inconsistent Biconomy trade history.")
-                # V3 publishes the fee amount but not its currency. A
-                # positive fee requires explicit reconciliation in recovery.
-                fee = _amount(row["fee"])
-                advanced |= at > last
-                fills[trade_id] = Fill(
-                    trade_id,
-                    at,
-                    price,
-                    qty,
-                    quote,
-                    fee,
-                    "UNKNOWN" if fee else "NONE",
-                    row["role"] == "MAKER",
-                )
-            if len(rows) < 100:
+            history.collect(rows, lambda row: self._trade(ticket, prior, created, last, row), limit=100)
+            # Only a full, bounded page can trigger another request.
+            if not isinstance(rows, list) or len(rows) != 100:
                 break
-        # A full tenth page is acceptable only when the signed totals match.
-        return advanced
+
+    def _trade(self, ticket, prior, created, last, row):
+        trade_id = self._id(row["id"])
+        at = _when(row["time"])
+        price, qty, quote = (_amount(row[k]) for k in ("price", "amount", "total"))
+        if (
+            self._id(row["orderId"]) != prior.order_id
+            or at < created
+            or (prior.terminal and at > last)
+            or row["role"] not in ("MAKER", "TAKER")
+            or row.get("symbol", _PAIR) != _PAIR
+            or row.get("side", ticket.side.upper()) != ticket.side.upper()
+            or not 0 < qty <= ticket.qty
+            or not price
+            or price * qty != quote
+            or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
+        ):
+            raise ValueError
+        # V3 publishes the fee amount but not its currency. A
+        # positive fee requires explicit reconciliation in recovery.
+        fee = _amount(row["fee"])
+        return Fill(
+            trade_id,
+            at,
+            price,
+            qty,
+            quote,
+            fee,
+            "UNKNOWN" if fee else "NONE",
+            row["role"] == "MAKER",
+        )

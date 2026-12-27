@@ -13,14 +13,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from .risk import accounting_precision
 from .trade_form import FieldError, parse_field
-from .trade_setup import label
-
-
-def number(value):
-    if value is None:
-        return "—"
-    text = format(value, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
+from .trade_setup import label, number
 
 
 def duration(seconds):
@@ -109,13 +102,13 @@ class TradeDashboard(QWidget):
         self.summary = label(wrap=True)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.addWidget(self.summary)
-        self.checked_at = None
+        self.checked_at = self.book_at = None
         self.deadline = None
 
     def reset(self, title):
         self.heading.setText(title)
         self.age.clear()
-        self.checked_at = self.deadline = None
+        self.checked_at = self.book_at = self.deadline = None
         self.summary.clear()
         for tile in (*self.metrics, *self.sides.values()):
             tile.hide()
@@ -134,7 +127,7 @@ class TradeDashboard(QWidget):
 
         pair = mode == "Two-sided range"
         buy = mode in ("Limit buy", "Buyback") or pair
-        qty = read("total")
+        qty = None if setup.budget_pending() else read("total")
         price = read("upper" if pair else "limit")
         fee = read("fee_pct")
         gross = price * qty if qty and price else None
@@ -244,18 +237,22 @@ class TradeDashboard(QWidget):
             dict(zip(update.active, update.active_reports, strict=True)),
             {"buy": update.bought, "sell": update.sold},
         )
-        market = update.market
-        self._account(market, update.turnover, plan)
-        if market:
+        self._account(update.market, update.turnover, plan)
+        book = update.book
+        if book:
+            self.book_at = book.at / 1000
             self.summary.setText(
-                f"Last market check    Bid {number(market.bid)}   /   Ask {number(market.ask)} USDT"
+                f"Last market check    Bid {number(book.bids[0][0])}   /   Ask {number(book.asks[0][0])} USDT"
                 f"     •     Inventory limits {number(plan.limits.min_firo)} to {number(plan.limits.max_firo)} FIRO"
                 "\nBalances reflect the last account check. Turnover includes working orders at their limits."
             )
 
     def tick(self, now):
         if self.checked_at is not None:
-            self.age.setText(f"Account checked {max(0, int(now - self.checked_at))}s ago")
+            age = f"Account checked {max(0, int(now - self.checked_at))}s ago"
+            if self.book_at is not None:
+                age += f"   ·   Book {max(0, int(now - self.book_at))}s ago"
+            self.age.setText(age)
         return duration(self.deadline - now) + " left" if self.deadline is not None else "Rechecking…"
 
     def recovery(self, rows, *, session):

@@ -29,7 +29,7 @@ from .execution import (
 from .mexc_http import can_poll_orders, depth_delay
 from .mexc_http import check_key as check_mexc_read
 from .mexc_private import THROTTLED, PrivateStream
-from .model import TRADING_VENUES
+from .model import TRADING_VENUES, Book
 from .nonkyc_http import check_key as check_nonkyc_read
 from .nonkyc_http import read_delay
 from .reads import ReadError
@@ -598,13 +598,20 @@ def check_key(venue, entry, cancelled, *, trading):
         raise TradingError("Choose a supported account reader.")
 
 
+def balance_warning(market):
+    missing = [
+        asset
+        for asset, total in (("FIRO", market.total_firo), ("USDT", market.total_usdt))
+        if total is None
+    ]
+    return f"Missing {' and '.join(missing)} balance. Real orders are blocked." if missing else ""
+
+
 @accounting_precision
-def diagnose(entry, control, plan=None):
-    """Test a trading key and optionally one ticket. There is no arming step here."""
+def diagnose(client, market, control, plan=None):
+    """Describe the checked MEXC account and optionally test one ticket."""
     if plan is not None and plan.venue != "MEXC":
         raise TradingError("Only MEXC supports this test.")
-    client = CLIENTS["MEXC"](entry, control)
-    market = client.preflight()
     rules = market.rules
     result = [
         "MEXC trading permissions and FIRO/USDT eligibility verified.",
@@ -612,18 +619,9 @@ def diagnose(entry, control, plan=None):
             f"Tick {rules.tick:f} USDT / step {rules.step:f} FIRO / "
             f"minimum {rules.min_qty:f} FIRO and {rules.min_value:f} USDT"
         ),
-        (
-            f"Free {market.firo:f} FIRO, {market.usdt:f} USDT / "
-            f"higher maker or taker fee {market.fee * 100:f}%"
-        ),
+        balance_warning(market) or f"Free {market.firo:f} FIRO, {market.usdt:f} USDT",
+        f"Higher maker or taker fee {market.fee * 100:f}%",
     ]
-    missing = [
-        asset
-        for asset, total in (("FIRO", market.total_firo), ("USDT", market.total_usdt))
-        if total is None
-    ]
-    if missing:
-        result.append(f"Missing {' and '.join(missing)} balance. Real orders are blocked.")
     if plan is not None:
         orders = plan.quotes(market, _zero(), 0)
         if not orders:
@@ -644,11 +642,14 @@ def _client(venue, entry, stop, profile):
     return CLIENTS[venue](entry, stop, profile)
 
 
-def _settle(profile, entry, reports, *, possibly_live=False):
+def _settle(profile, entry, reports, *, possibly_live=False, skipped=()):
     """Attempt both cancellations first. A live order always outranks a ledger error."""
+    warning = OPEN_WARNING
+    if skipped:
+        warning += f" No cancellation request was sent for the {' or '.join(skipped)}."
     if not reports:
         if possibly_live:
-            raise TradingError(OPEN_WARNING)
+            raise TradingError(warning)
         return ()
     settled = []
     venue = reports[0][0].venue
@@ -662,7 +663,7 @@ def _settle(profile, entry, reports, *, possibly_live=False):
             failed = True
     if possibly_live:
         extra = f" {venue} fills also need reconciliation." if failed else ""
-        raise TradingError(OPEN_WARNING + extra)
+        raise TradingError(warning + extra)
     if failed:
         raise TradingError(f"Unresolved {venue} fills. Check trades and retry Check status.")
     if any(ticket.venue == "Biconomy" and pending_fee(profile, ticket) for ticket, _ in reports):
@@ -679,7 +680,9 @@ def resolve(profile, entry, venue, *, cancel):
         raise TradingError("MEXC status check paused to leave capacity for cancellation. Retry later.")
     possibly_live = False
     reports = []
+    skipped = []
     for ticket in tickets:
+        client = None
         try:
             # Final order reports outlive the venue's order lookup window.
             report = last_report(profile, ticket)
@@ -694,7 +697,9 @@ def resolve(profile, entry, venue, *, cancel):
                 reports.append((ticket, report))
         except Exception:  # noqa: BLE001 - preserve both reservations on uncertainty
             possibly_live = True
-    _settle(profile, entry, reports, possibly_live=possibly_live)
+            if cancel and (client is None or getattr(client, "cancel_attempted", None) is False):
+                skipped.append(ticket.side)
+    _settle(profile, entry, reports, possibly_live=possibly_live, skipped=skipped)
     remaining = pending(profile)
     if remaining:
         if pending_fee(profile, remaining):
@@ -706,8 +711,8 @@ def resolve(profile, entry, venue, *, cancel):
 class SessionUpdate:
     """Read-only progress for display. Order reports can precede trade and fee reconciliation.
 
-    Times use the monotonic clock. Market and exposure are the last successful
-    preflight and risk assessment, not a fresh account read. Reports line up with
+    checked_at dates the last account preflight in monotonic seconds. The
+    external book has its own monotonic timestamp in ms. Reports line up with
     active tickets, with None until a verified response. Turnover includes open
     reservations at their limits. Bought and sold include reported partial fills.
     """
@@ -722,6 +727,7 @@ class SessionUpdate:
     active_reports: tuple[Report | None, ...] = ()
     turnover: D | None = None
     deadline: float | None = None
+    book: Book | None = None
 
 
 class Session:
@@ -731,7 +737,7 @@ class Session:
         self.profile, self.entry, self.plan = profile, entry, plan
         self.stop, self.notify = stop, notify
         self.on_update = on_update
-        self._market = self._checked_at = self._closed_turnover = None
+        self._market = self._checked_at = self._book = self._closed_turnover = None
         self._open_reports = {}
         self.filled = _zero()
         self.active = {}
@@ -776,6 +782,7 @@ class Session:
             reports,
             turnover,
             self._session_deadline(),
+            self._book,
         )
         try:
             self.on_update(update)
@@ -887,12 +894,18 @@ class Session:
         # order lookup, cancellation and validating subsequent executions.
         client = self._client(self)
         if self.active:
-            bid, ask = client.prices(self.exposure.orders, self.bounds)
+            book = client.prices(self.exposure.orders, self.bounds)
         else:
-            bid, ask = client.prices(rules=self.rules)
-        self._check_exposure(bid)
-        if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
+            book = client.prices(rules=self.rules)
+        if book.venue != self.plan.venue or not book.healthy:
+            raise TradingError("Cannot verify the exchange order book.")
+        # Reuse the external levels already fetched for the risk check. Neither
+        # order notifications nor a price-only poll refresh the account clock.
+        self._book = book
+        self._check_exposure(book.bids[0][0])
+        if self.plan.paired and not self.plan.lower <= book.mid <= self.plan.upper:
             raise TradingError("Range crossed. Stopping both quotes.")
+        self._publish()
 
     def _retain_pair(self):
         pair = tuple(self.active.values())
@@ -964,7 +977,8 @@ class Session:
             )
         if self.on_update is not None:
             self._market = market
-            self._checked_at = time.monotonic()
+            self._checked_at = start
+            self._book = market.display_book(self.plan.venue, start)
             self._publish()
         return market
 
@@ -972,6 +986,9 @@ class Session:
         client = self._client(self)
         market = self._preflight(client)
         if self.is_set():
+            # Stopping after the account check cannot undo an observed loss.
+            # No order or new policy may be authorized on this path.
+            live_limits.check_saved_stop(self.profile, market, venue=self.plan.venue)
             return
         now = time.monotonic()
         elapsed = now - self.started
@@ -1017,6 +1034,8 @@ class Session:
                 market = self._preflight(client, allow=allow, bounds=self.bounds)
                 if allow is None:
                     self.exposure.check(market.bid, profile=self.profile)
+                else:
+                    self._check_exposure(market.bid)
                 if self.is_set():
                     return
                 if allow is None:
@@ -1035,7 +1054,6 @@ class Session:
                     self._publish()
                     self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
                     return
-                self._check_exposure(market.bid)
                 if not self.plan.retain(market, self.filled, orders, bid_only=True):
                     self.notify("The book changed before the ask. Canceling the bid.")
                     return

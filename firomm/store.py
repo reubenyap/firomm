@@ -12,6 +12,7 @@ from pathlib import Path
 from .model import Book
 
 HISTORY_LIMIT = 100
+_SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 
 
 def _encode(obj):
@@ -36,6 +37,10 @@ def loads(data):
     )
 
 
+def _owned_regular(info):
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+
+
 def _private_file(path, *, create=False):
     """Restrict desk files without changing permissions on the selected folder."""
     if os.name != "posix":
@@ -46,11 +51,20 @@ def _private_file(path, *, create=False):
             path.touch(mode=0o600, exist_ok=False)
     try:
         info = path.lstat()
+        # macOS can report zero links as SQLite removes a transient file at
+        # commit. Check the name once more and fully validate any replacement.
+        if (
+            info.st_nlink == 0
+            and not create
+            and path.name.endswith(_SQLITE_SIDECARS)
+            and _owned_regular(info)
+        ):
+            info = path.lstat()
     except FileNotFoundError:
         if create:
             raise
         return
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+    if info.st_nlink != 1 or not _owned_regular(info):
         raise PermissionError("Use regular profile files owned by this user, without links.")
     if info.st_mode & 0o077:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -64,7 +78,7 @@ def _private_file(path, *, create=False):
 
 def _connect(path, **options):
     _private_file(path, create=True)
-    for suffix in ("-journal", "-wal", "-shm"):
+    for suffix in _SQLITE_SIDECARS:
         _private_file(path.with_name(path.name + suffix))
     return sqlite3.connect(path, **options)
 

@@ -153,7 +153,9 @@ class BiconomyTradeTests(unittest.TestCase):
         self.replies(CLOCK, [SYMBOL], DEPTH)
         public = trade.Client(None, self.stop)
         self.assertEqual(public.server_ms(), CLOCK["serverTime"])
-        self.assertEqual(public.prices(), (D("0.5499"), D("0.5501")))
+        book = public.prices()
+        self.assertEqual(book.at, int(self.clock.return_value * 1000))
+        self.assertEqual((book.bids[0][0], book.asks[0][0]), (D("0.5499"), D("0.5501")))
         self.assertNotIn("X-API", str(self.conn.request.call_args_list))
         with self.assertRaises(BiconomyError):
             public.submit(BUY)
@@ -197,6 +199,8 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assertEqual((market.total_firo, market.total_usdt), (D("9.05"), D(16)))
         self.assertEqual(market.server_ms, CLOCK["serverTime"])
         self.assertEqual((market.bid_qty, market.ask_qty), (D(120), D(120)))
+        self.assertEqual(market.depth.asks[1], (D(".5504"), D(160)))
+        self.assertEqual(market.depth.valid_until, int(self.clock.return_value * 1000) + 2000)
         self.assertFalse(self.writes())
         reserve(self.profile, BUY, self.entry.key)
         self.assertEqual(self.client.submit(BUY), OPEN)
@@ -381,8 +385,16 @@ class BiconomyTradeTests(unittest.TestCase):
         missing = dict(HISTORY)
         del missing["filledAmount"]
         unpaid = dict(HISTORY, fee="0")
-        for reply in ((CLOCK, unpaid, [TRADE, TRADE]), (CLOCK, missing)):
-            with self.subTest(reply=reply):
+        for reply in (
+            (CLOCK, unpaid, [TRADE, TRADE]),
+            (CLOCK, unpaid, [dict(TRADE, fee="0"), TRADE]),
+            (CLOCK, unpaid, [TRADE, dict(TRADE, fee="0")]),
+            (CLOCK, unpaid, [{}, TRADE]),
+            (CLOCK, unpaid, [dict(TRADE, id=25504, orderId=32731), TRADE]),
+            (CLOCK, unpaid, [TRADE] * 101),
+            (CLOCK, missing),
+        ):
+            with self.subTest(sample=reply[-1][:2] if len(reply) == 3 else "missing"):
                 self.profile = Path(self.enterContext(TemporaryDirectory()))
                 self.prior(replace(CLOSED, fee=D(0)))
                 self.replies(*reply)
@@ -457,6 +469,28 @@ class BiconomyTradeTests(unittest.TestCase):
                 trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
             self.assertEqual(last_report(self.profile, BUY).filled, 3)
 
+    def test_duplicate_before_a_later_trade_preserves_quantity_without_settling(self):
+        self.prior(replace(CLOSED, fee=D(0)))
+        single = dict(TRADE, fee="0")
+        second = dict(single, id=25504)
+        small = dict(HISTORY, fee="0")
+        complete = dict(small, filledAmount="2", filledTotal="1.08")
+        for detail, trades in (
+            (small, [single, single, second]),
+            (small, [single]),
+            (complete, [{}, single, second]),
+        ):
+            self.replies(CLOCK, detail, trades)
+            with self.assertRaisesRegex(TradingError, "Unresolved"):
+                trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+            saved = last_report(self.profile, BUY)
+            self.assertEqual((saved.filled, saved.quote), (2, D("1.08")))
+            self.assertNotIn("USDT gross", history(self.profile))
+        self.replies(CLOCK, complete, [single, second])
+        trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("1.08 USDT gross", history(self.profile))
+
     def test_positive_fee_on_open_ack_goes_directly_to_cleanup(self):
         self.ready(PARTIAL)
         self.client.preflight()
@@ -523,6 +557,8 @@ class BiconomyTradeTests(unittest.TestCase):
         for operation in (self.client.query, self.client.cancel):
             with self.assertRaisesRegex(TradingError, "No Biconomy order ID"):
                 operation(BUY)
+        with self.assertRaisesRegex(TradingError, "No cancellation request was sent for the buy"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
         self.conn.request.assert_not_called()
         self.assertEqual(outstanding(self.profile), (BUY,))
         self.ready()
@@ -700,6 +736,19 @@ class BiconomyTradeTests(unittest.TestCase):
         self.replies(CLOCK, HISTORY, first, [dict(last, id=1000)])
         with self.assertRaises(BiconomyError):
             self.client.fills(BUY, CLOSED)
+
+    def test_bad_row_on_first_page_cannot_hide_later_fees(self):
+        self.prior(replace(CLOSED, fee=D(0)))
+        first = [dict(TRADE, id=1000 + i, amount="0.01", total="0.0054", fee="0") for i in range(99)]
+        last = dict(TRADE, amount="0.01", total="0.0054", fee="0.0000054")
+        self.replies(CLOCK, dict(HISTORY, fee="0"), [{}, *first], [first[-1], last])
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        saved = last_report(self.profile, BUY)
+        self.assertEqual((saved.filled, saved.fee), (1, D("0.0000054")))
+        self.assertIsNone(pending_fee(self.profile, BUY))
+        self.assertIn("page=2&pageSize=100", self.conn.request.call_args.args[1])
+        self.assertFalse(self.writes())
 
     def test_exactly_one_thousand_trades_can_settle(self):
         self.prior(CLOSED)

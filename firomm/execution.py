@@ -6,10 +6,11 @@ import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal as D
+from itertools import groupby
 
-from .model import TRADING_VENUES, Rules
+from .model import TRADING_VENUES, Book, Rules
 from .risk import accounting_precision, positive
 from .store import _connect
 from .strategy import external
@@ -46,6 +47,8 @@ class Market:
     total_firo: D | None = None
     total_usdt: D | None = None
     server_ms: int | None = None
+    # Display-only snapshot. Order validation uses the verified market fields above.
+    depth: Book | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         r = self.rules
@@ -59,6 +62,14 @@ class Market:
             and self.fee < 1
         ):
             raise TradingError("Unavailable price, exchange rules, balances or fees.")
+
+    def display_book(self, venue: str, checked_at: float) -> Book:
+        """Show depth only when its top levels match this account check."""
+        bids, asks = ((self.bid, self.bid_qty),), ((self.ask, self.ask_qty),)
+        book = self.depth
+        if book and book.venue == venue and book.bids[:1] == bids and book.asks[:1] == asks:
+            return book
+        return Book(venue, bids, asks, int(checked_at * 1000))
 
 
 @dataclass(frozen=True)
@@ -206,6 +217,15 @@ def outstanding(profile, key=None):
 
 
 _SETTLING = ("Awaiting fills", "Awaiting fee")
+_FILL_STATUSES = (
+    *_SETTLING,
+    "FILLED",
+    "Filled",
+    "PARTIALLY_FILLED",
+    "PARTIALLY_CANCELED",
+    "Partly Filled",
+)
+_SETTLEMENT_COLUMNS = ("quote", "quote_filled", "fee", "fee_filled")
 
 
 def pending(profile):
@@ -245,22 +265,56 @@ def last_report(profile, ticket):
             fee if fee_basis == filled else None,
         )
         _validate_report(ticket, report)
+        _check_identity(db, ticket, report.order_id)
         return report
+
+
+def _manual_closure_row(db, ticket):
+    """Require a consistent, unexecuted ticket both before and during closure."""
+    row = db.execute(
+        "SELECT * FROM orders WHERE client_id=? AND terminal=0", (ticket.client_id,)
+    ).fetchone()
+    if not row or _ticket(row) != ticket:
+        raise TradingError("Order changed. Check the exchange.")
+    columns = row.keys()
+    # A damaged quantity must not outweigh an execution amount, fee, or actual trade.
+    if (
+        D(row["filled"]) != 0
+        or row["status"] in _FILL_STATUSES
+        or any(
+            D(row[name]) != 0
+            for name in _SETTLEMENT_COLUMNS
+            if name in columns and row[name] is not None
+        )
+    ):
+        raise TradingError(f"Known {ticket.venue} fills require Check status before closing.")
+    if row["order_id"]:
+        if ticket.venue == "Biconomy":
+            raise TradingError("Look up the known Biconomy order before closing.")
+        _check_identity(db, ticket, row["order_id"])
+    # Client IDs identify a single journal ticket across all venues.
+    for venue in TRADING_VENUES:
+        table = Ledger(venue).fills
+        if (
+            _has_table(db, table)
+            and db.execute(
+                f"SELECT 1 FROM {table} WHERE client_id=? LIMIT 1", (ticket.client_id,)
+            ).fetchone()
+        ):
+            raise TradingError(f"Known {ticket.venue} fills require Check status before closing.")
+    return row
 
 
 def can_verify(profile, ticket):
     """A known execution cannot be replaced by a manual closure attestation."""
-    with _journal(profile) as db:
-        row = (
-            db
-            and db.execute(
-                "SELECT filled,order_id FROM orders WHERE client_id=? AND terminal=0",
-                (ticket.client_id,),
-            ).fetchone()
-        )
-        return bool(
-            row and D(row["filled"]) == 0 and not (ticket.venue == "Biconomy" and row["order_id"])
-        )
+    try:
+        with _journal(profile) as db:
+            if db is None:
+                return False
+            _manual_closure_row(db, ticket)
+    except TradingError:
+        return False
+    return True
 
 
 class Ledger:
@@ -288,44 +342,73 @@ def _ensure_fills(db, ledger):
     db.execute(f"CREATE INDEX IF NOT EXISTS {prefix}_by_time ON {ledger.fills}(time_ms)")
 
 
-def _fills(db, ledger, client_id):
-    return {
-        row[0]: Fill(row[0], row[1], D(row[2]), D(row[3]), D(row[4]), D(row[5]), row[6], bool(row[7]))
-        for row in db.execute(
-            f"""SELECT trade_id,time_ms,price,qty,quote,fee,fee_asset,maker FROM {ledger.fills}
-               WHERE client_id=? ORDER BY time_ms,trade_id""",
-            (client_id,),
+def _validate_fill(ticket, fill, seen):
+    """Require the same execution evidence on import and when reading the journal."""
+    if not (
+        isinstance(fill, Fill)
+        and _valid_id(fill.trade_id)
+        and fill.trade_id not in seen
+        and type(fill.time_ms) is int
+        and 0 < fill.time_ms < 32503680000000
+        and positive(fill.qty)
+        and positive(fill.price)
+        and positive(fill.quote)
+        and fill.quote == fill.price * fill.qty
+        and (fill.price <= ticket.price if ticket.side == "buy" else fill.price >= ticket.price)
+        and isinstance(fill.fee, D)
+        and fill.fee.is_finite()
+        and fill.fee >= 0
+        and isinstance(fill.fee_asset, str)
+        and re.fullmatch(r"[A-Z0-9._-]{1,24}", fill.fee_asset)
+        and type(fill.maker) is bool
+        and (not ticket.maker or fill.maker)
+    ):
+        raise TradingError(f"Invalid {ticket.venue} execution. Verify trades at the exchange.")
+
+
+_FILL_FIELDS = """f.trade_id, f.time_ms, f.price AS fill_price, f.qty AS fill_qty,
+                  f.quote AS fill_quote, f.fee AS fill_fee, f.fee_asset, f.maker AS fill_maker"""
+
+
+def _read_fills(ticket, rows):
+    fills = {}
+    for row in rows:
+        if row["fill_maker"] not in (0, 1):
+            raise TradingError("Invalid execution role in the journal.")
+        fill = Fill(
+            row["trade_id"],
+            row["time_ms"],
+            D(row["fill_price"]),
+            D(row["fill_qty"]),
+            D(row["fill_quote"]),
+            D(row["fill_fee"]),
+            row["fee_asset"],
+            bool(row["fill_maker"]),
         )
-    }
+        _validate_fill(ticket, fill, fills)
+        fills[fill.trade_id] = fill
+    return fills
+
+
+@accounting_precision
+def _fills(db, ledger, ticket):
+    rows = db.execute(
+        f"""SELECT {_FILL_FIELDS} FROM {ledger.fills} f
+            WHERE f.client_id=? ORDER BY f.time_ms,f.trade_id""",
+        (ticket.client_id,),
+    )
+    return _read_fills(ticket, rows)
 
 
 def _merge_fills(db, ticket, report, fills):
     """Match a complete per-order trade snapshot. Never infer a price from the limit."""
     ledger = Ledger(ticket.venue)
     _ensure_fills(db, ledger)
-    prior = _fills(db, ledger, ticket.client_id)
+    prior = _fills(db, ledger, ticket)
     seen = set()
     qty = quote = D(0)
     for fill in fills:
-        if not (
-            isinstance(fill, Fill)
-            and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", fill.trade_id)
-            and fill.trade_id not in seen
-            and type(fill.time_ms) is int
-            and 0 < fill.time_ms < 32503680000000
-            and positive(fill.qty)
-            and positive(fill.price)
-            and positive(fill.quote)
-            and fill.quote == fill.price * fill.qty
-            and (fill.price <= ticket.price if ticket.side == "buy" else fill.price >= ticket.price)
-            and isinstance(fill.fee, D)
-            and fill.fee.is_finite()
-            and fill.fee >= 0
-            and re.fullmatch(r"[A-Z0-9._-]{1,24}", fill.fee_asset)
-            and type(fill.maker) is bool
-            and (not ticket.maker or fill.maker)
-        ):
-            raise TradingError(f"Invalid {ticket.venue} execution. Verify trades at the exchange.")
+        _validate_fill(ticket, fill, seen)
         seen.add(fill.trade_id)
         qty += fill.qty
         quote += fill.quote
@@ -398,12 +481,10 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled
     with _journal(profile) as db:
         if db is None:
             raise TradingError("Missing real order journal.")
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)).fetchone()
-        if row is None or _ticket(row) != ticket or D(row["filled"]) != 0:
-            raise TradingError(f"Known {ticket.venue} fills require Check status before closing.")
-        if ticket.venue == "Biconomy" and row["order_id"]:
-            raise TradingError("Look up the known Biconomy order before closing.")
+        # Wait for readers before checking freshness. With a reserved lock,
+        # COMMIT could otherwise wait until after the exchange day changed.
+        db.execute("BEGIN EXCLUSIVE")
+        row = _manual_closure_row(db, ticket)
         # Lost acknowledgement recovery can precede the first session of the day.
         day = _closure_day(server_ms, sampled_at)
         ledger = Ledger(ticket.venue)
@@ -608,31 +689,66 @@ def _merge_fee(row, filled, fee, *, settling):
     return fee, fee_filled, changed_fee
 
 
-def check_trade_totals(profile, ticket, report, trades, *, changed=False):
-    """Keep stronger evidence from distinct, validated trades before refusing a mismatch."""
-    qty = sum((f.qty for f in trades), D(0))
-    gross = sum((f.quote for f in trades), D(0))
-    paid = sum((f.fee for f in trades), D(0)) if ticket.venue == "Biconomy" else None
-    more = report.filled < qty <= ticket.qty
-    if profile is not None and (changed or more or (paid is not None and paid > report.fee)):
-        # Record a bound, never settle from a contradictory list. The next
-        # lookup and trade list must independently agree before release.
-        evidence = replace(
-            report,
-            filled=qty if more else report.filled,
-            quote=gross if more else report.quote,
-            fee=paid,
-        )
-        if ticket.venue == "MEXC":
-            # MEXC normally retries fills from the saved final report alone.
-            # Contradictory trades require a fresh order lookup as well.
-            evidence = replace(evidence, terminal=False, status="Check status")
-        reconcile(profile, ticket, evidence)
-    return (
-        qty == report.filled
-        and (report.quote is None or gross == report.quote)
-        and (paid is None or paid == report.fee)
-    )
+class TradeBatch:
+    """Keep evidence from damaged pages, but only return complete, matching trades."""
+
+    def __init__(self):
+        self._trades = {}
+        self._fees = {}
+        self._complete = True
+
+    def collect(self, rows, parse, *, limit):
+        if not isinstance(rows, list):
+            self._complete = False
+            return
+        if len(rows) > limit:
+            self._complete = False
+        for row in rows[:limit]:
+            try:
+                fill = parse(row)
+            except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
+                self._complete = False
+                continue
+            key = fill.trade_id
+            previous = self._trades.get(key)
+            # A conflicting duplicate counts once. Keep the larger quantity
+            # with its own gross, and the highest observed fee independently.
+            if previous is not None:
+                self._complete = False
+            if previous is None or (fill.qty, fill.quote) > (previous.qty, previous.quote):
+                self._trades[key] = fill
+            if fill.fee and fill.fee > self._fees.get(key, 0):
+                self._fees[key] = fill.fee
+
+    def verified(self, profile, ticket, report, *, changed=False):
+        trades = self._trades.values()
+        qty = sum((f.qty for f in trades), D(0))
+        gross = sum((f.quote for f in trades), D(0))
+        paid = sum(self._fees.values(), D(0)) if ticket.venue == "Biconomy" else None
+        more = report.filled < qty <= ticket.qty
+        if profile is not None and (changed or more or (paid is not None and paid > report.fee)):
+            # Record a bound, never settle from a contradictory list. The next
+            # lookup and trade list must independently agree before release.
+            evidence = replace(
+                report,
+                filled=qty if more else report.filled,
+                quote=gross if more else report.quote,
+                fee=paid,
+            )
+            if ticket.venue == "MEXC":
+                # MEXC normally retries fills from the saved final report alone.
+                # Contradictory trades require a fresh order lookup as well.
+                evidence = replace(evidence, terminal=False, status="Check status")
+            reconcile(profile, ticket, evidence)
+        if (
+            self._complete
+            and not changed
+            and qty == report.filled
+            and (report.quote is None or gross == report.quote)
+            and (paid is None or paid == report.fee)
+        ):
+            return tuple(trades)
+        return None
 
 
 @accounting_precision
@@ -766,8 +882,9 @@ def _unverified_fee(db, ticket):
     row = db.execute("SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)).fetchone()
     if not row or row["terminal"] or row["status"] != "Awaiting fee" or _ticket(row) != ticket:
         return None
-    fills = _fills(db, Ledger(ticket.venue), ticket.client_id)
-    if sum(f.qty for f in fills.values()) != D(row["filled"]):
+    fills = _fills(db, Ledger(ticket.venue), ticket)
+    qty, _, _ = _fill_totals(row, fills)
+    if qty != D(row["filled"]):
         return None  # An earlier partial snapshot cannot settle the final order.
     return sum(f.fee for f in fills.values() if f.fee_asset == "UNKNOWN") or None
 
@@ -810,25 +927,64 @@ def _has_table(db, name):
     )
 
 
-def _fill_totals(fills):
+def _consistent_total(qty, total, recorded, *, allow_flat=False):
+    """A larger execution quantity increases gross, but its fees can stay flat."""
+    prior, basis = recorded
+    if prior is None:
+        return True
+    if qty == basis:
+        return total == prior
+    if total == prior:
+        return allow_flat
+    return (qty > basis) == (total > prior)
+
+
+def _legacy_closure(row):
+    # Early MEXC and NonKYC closures had only a quantity. Their settlement
+    # columns are absent or still NULL after an upgrade.
+    columns = row.keys()
+    return row["venue"] in ("MEXC", "NonKYC") and all(
+        row[key] is None for key in _SETTLEMENT_COLUMNS if key in columns
+    )
+
+
+def _fill_totals(row, fills):
     fees = {}
     qty = quote = D(0)
     for fill in fills.values():
         qty += fill.qty
         quote += fill.quote
         fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
+    filled = D(row["filled"])
+    if row["terminal"] and qty != filled and (fills or not _legacy_closure(row)):
+        raise TradingError("Incomplete settled order. Check the real order journal.")
+    # A pending list may precede a later status report. Compare cumulative
+    # amounts at their own quantity basis, never as if both reports were final.
+    if (
+        qty > filled
+        or not _consistent_total(qty, quote, _known_quote(row))
+        or not _consistent_total(qty, sum(fees.values(), D(0)), _known_fee(row), allow_flat=True)
+        or (row["venue"] == "Biconomy" and row["terminal"] and fees.get("UNKNOWN"))
+    ):
+        raise TradingError("Recorded fills contradict order totals. Check the exchange.")
     return qty, quote, tuple(sorted(fees.items()))
 
 
 @accounting_precision
 def _settlement(db, row):
     ledger = Ledger(row["venue"])
-    if not _has_table(db, ledger.fills):
-        return ""
-    fills = _fills(db, ledger, row["client_id"])
+    try:
+        fills = _fills(db, ledger, _ticket(row)) if _has_table(db, ledger.fills) else {}
+        qty, quote, fees = _fill_totals(row, fills)
+    except (ValueError, ArithmeticError, TypeError):
+        # A damaged receipt must not hide the controls for a live cancellation.
+        return "\n    Inconsistent fill history. Verify trades at the exchange."
     if not fills:
         return ""
-    qty, quote, fees = _fill_totals(fills)
+    if qty < D(row["filled"]):
+        return (
+            f"\n    Partial records cover {qty:f} of {row['filled']} FIRO. Verify the remaining fills."
+        )
     paid = ", ".join(f"{value:f} {asset}" for asset, value in fees)
     count = "1 fill" if len(fills) == 1 else f"{len(fills)} fills"
     average = f"{quote / qty:.12f}".rstrip("0").rstrip(".")
@@ -861,6 +1017,13 @@ class OrderRow:
         return not self.terminal and not self.awaiting_settlement
 
 
+@dataclass(frozen=True)
+class OrderRecord:
+    created: int
+    order: OrderRow
+    fills: tuple[Fill, ...]
+
+
 def order_cursor(profile) -> int:
     """Capture a session boundary in the append-only order list."""
     with _journal(profile) as db:
@@ -869,7 +1032,7 @@ def order_cursor(profile) -> int:
         return db.execute("SELECT COALESCE(MAX(rowid),0) FROM orders").fetchone()[0]
 
 
-def _dashboard_row(db, ledger, row):
+def _checked_ticket(row):
     ticket = _ticket(row)
     status, terminal, filled = row["status"], row["terminal"], D(row["filled"])
     if (
@@ -879,21 +1042,74 @@ def _dashboard_row(db, ledger, row):
         or (status in _SETTLING and (terminal or not filled))
     ):
         raise TradingError("Invalid real order state. Check the exchange.")
+    return ticket
+
+
+def _orders_without_fills(db, ledger):
+    """Include missing settlements even if the entire venue's fill table is absent."""
+    query = "SELECT * FROM orders WHERE venue=? AND terminal=1 AND filled <> '0'"
+    if _has_table(db, ledger.fills):
+        query += f" AND NOT EXISTS (SELECT 1 FROM {ledger.fills} f WHERE f.client_id=orders.client_id)"
+    return db.execute(query, (ledger.venue,))
+
+
+def _activity_fills(db, ledger, since, after):
+    """Validate entire orders, including fills on the other side of the UTC boundary."""
+    if db is None:
+        return
+    # Missing fills have no timestamp to filter on. Check the order side first,
+    # even if the balances happen to net to the original amounts.
+    for order in _orders_without_fills(db, ledger):
+        _checked_ticket(order)
+        _fill_totals(order, {})
+    if not _has_table(db, ledger.fills):
+        return
+    # Keep only one order in memory. An orphaned fill must block assessment.
+    rows = db.execute(
+        f"""SELECT o.*, f.seq, {_FILL_FIELDS}
+            FROM {ledger.fills} f LEFT JOIN orders o USING(client_id)
+            WHERE f.client_id IN (
+                SELECT client_id FROM {ledger.fills} WHERE time_ms >= ? OR seq > ?
+            ) ORDER BY f.client_id, f.seq""",
+        (since, after),
+    )
+    for _, group in groupby(rows, key=lambda row: row["client_id"]):
+        items = list(group)
+        order = items[0]
+        if order["venue"] != ledger.venue:
+            raise TradingError("Cannot match execution to its order. Check the real order journal.")
+        ticket = _checked_ticket(order)
+        fills = _read_fills(ticket, items)
+        _fill_totals(order, fills)
+        for row in items:
+            fill = fills[row["trade_id"]]
+            if fill.time_ms >= since or row["seq"] > after:
+                yield ticket, fill, row["seq"]
+
+
+@accounting_precision
+def _order_record(db, ledger, row, *, strict=True) -> OrderRecord:
+    ticket = _checked_ticket(row)
+    status, terminal, filled = row["status"], row["terminal"], D(row["filled"])
     fees, gross = (), None
-    if status == "Operator verified closed":
+    try:
+        fills = _fills(db, ledger, ticket) if ledger else {}
+        qty, quote, paid = _fill_totals(row, fills)
+    except (ValueError, ArithmeticError, TypeError):
+        if strict:
+            raise
+        # Keep active orders visible during recovery. Suppress suspect totals.
+        fills = {}
         filled = None
-    elif terminal and not filled:
-        gross = D(0)
-    elif terminal and ledger is not None:
-        # Older orders may have no trades. Never estimate proceeds from the limit
-        # price or use a partial trade list as the final value for a receipt.
-        fills = _fills(db, ledger, ticket.client_id)
-        if fills:
-            qty, quote, paid = _fill_totals(fills)
-            if qty == filled:
-                gross = quote
-                fees = tuple((asset, value) for asset, value in paid if value)
-    return OrderRow(
+    else:
+        if status == "Operator verified closed":
+            filled = None
+        elif terminal and qty == filled:
+            # Older orders may have no trades. Never estimate proceeds from the limit
+            # price or use a partial trade list as the final value for a receipt.
+            gross = quote
+            fees = tuple((asset, value) for asset, value in paid if value)
+    order = OrderRow(
         row["rowid"],
         ticket.venue,
         ticket.side,
@@ -907,6 +1123,7 @@ def _dashboard_row(db, ledger, row):
         fees,
         gross,
     )
+    return OrderRecord(row["created"], order, tuple(fills.values()))
 
 
 @accounting_precision
@@ -932,7 +1149,68 @@ def dashboard_orders(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
                 "SELECT rowid,* FROM orders WHERE venue=? AND rowid>? ORDER BY rowid DESC",
                 (venue, since),
             )
-        return tuple(_dashboard_row(db, ledger if has_fills else None, row) for row in rows)
+        return tuple(
+            _order_record(db, ledger if has_fills else None, row, strict=False).order for row in rows
+        )
+
+
+@dataclass(frozen=True)
+class OrderFilter:
+    """Order creation times are UTC seconds, unlike exchange fill times in milliseconds."""
+
+    venue: str | None = None
+    side: str | None = None
+    terminal: bool | None = None
+    since: int | None = None
+    until: int | None = None
+
+
+def order_records(profile, filters: OrderFilter, *, limit=-1, offset=0):
+    """Stream the selected orders and their recorded trades from one local snapshot."""
+    with _journal(profile) as db:
+        if db is None:
+            return
+        db.execute("PRAGMA query_only = ON")
+        db.execute("BEGIN")
+        available = {}
+        for venue in TRADING_VENUES:
+            if filters.venue is not None and venue != filters.venue:
+                continue
+            ledger = Ledger(venue)
+            if not _has_table(db, ledger.fills):
+                continue
+            # A fill without its order has no trustworthy side, status or
+            # creation date. Check the selected venues before applying those filters.
+            if db.execute(
+                f"""SELECT 1 FROM {ledger.fills} f WHERE NOT EXISTS (
+                       SELECT 1 FROM orders o WHERE o.client_id=f.client_id AND o.venue=?
+                   ) LIMIT 1""",
+                (venue,),
+            ).fetchone():
+                raise TradingError("Cannot match execution to its order. Check the real order journal.")
+            available[venue] = ledger
+        rows = db.execute(
+            """SELECT rowid,*
+               FROM orders
+               WHERE (:venue IS NULL OR venue=:venue) AND (:side IS NULL OR side=:side)
+                 AND (:terminal IS NULL OR terminal=:terminal)
+                 AND (:since IS NULL OR created>=:since) AND (:until IS NULL OR created<:until)
+               ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
+            {**vars(filters), "limit": limit, "offset": offset},
+        )
+        for row in rows:
+            ledger = available.get(row["venue"])
+            record = _order_record(db, ledger, row)
+            order = record.order
+            if not (
+                type(row["created"]) is int
+                and 0 <= row["created"] < 32503680000
+                and isinstance(order.status, str)
+                and re.fullmatch(r"[a-zA-Z0-9_ -]{1,45}", order.status)
+                and (order.order_id == "" or _valid_id(order.order_id))
+            ):
+                raise TradingError("Invalid order history. Check the exchange.")
+            yield record
 
 
 def history(profile):
