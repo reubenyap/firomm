@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import mexc_http, nonkyc_http
-from .key_dialog import _field
+from .key_dialog import _field, _IdleTimer
 from .vault import Vault, VaultError
 
 _READERS = {"MEXC": mexc_http, "NonKYC": nonkyc_http}
@@ -111,8 +111,9 @@ class AccountDialog(QDialog):
         layout.addLayout(bottom)
         self.poller = QTimer(self, interval=100)
         self.poller.timeout.connect(self.receive)
-        self.timeout = QTimer(self, interval=60_000, singleShot=True)
+        self.timeout = _IdleTimer(self)
         self.timeout.timeout.connect(self.reject)
+        self.phrase.textEdited.connect(self.timeout.expired)
 
     def table(self, title, headings):
         table = QTableWidget(0, len(headings))
@@ -139,7 +140,7 @@ class AccountDialog(QDialog):
         self.read.setEnabled(not busy and (not self.permission or self.permission.isChecked()))
 
     def fetch(self):
-        if self.cancelled.is_set() or self.poller.isActive():
+        if self.cancelled.is_set() or self.poller.isActive() or self.timeout.expired():
             return
         if self.permission and not self.permission.isChecked():
             return
@@ -162,9 +163,10 @@ class AccountDialog(QDialog):
         finally:
             vault.lock()
             self.clear()
+        if not self.timeout.refresh():
+            return
         self.status.setText(f"Reading {self.venue}…")
         self.set_busy(True)
-        self.timeout.start()
         try:
             Thread(
                 target=_fetch,
@@ -179,14 +181,15 @@ class AccountDialog(QDialog):
         self.poller.start()
 
     def receive(self):
-        if self.cancelled.is_set():
+        if self.cancelled.is_set() or self.timeout.expired():
             return
         try:
             snapshot = self.result.get_nowait()
         except Empty:
             return
         self.poller.stop()
-        self.timeout.start()
+        if not self.timeout.refresh():
+            return
         self.set_busy(False)
         if isinstance(snapshot, str):
             self.status.setText(snapshot)
@@ -215,12 +218,12 @@ class AccountDialog(QDialog):
             self.cancelled = Event()
             self.set_busy(False)
         self.status.setText(f"Save a read-only {self.venue} key and secret under API keys first.")
-        self.timeout.start()
+        self.timeout.refresh()
         super().showEvent(event)
 
     def hideEvent(self, event):
         self.cancelled.set()
-        self.timeout.stop()
+        self.timeout.clear()
         self.poller.stop()
         self.clear()
         self.status.clear()

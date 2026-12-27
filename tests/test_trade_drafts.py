@@ -51,13 +51,14 @@ class TradeDraftTests(unittest.TestCase):
                         "Limit buy": {
                             "total": "10",
                             "limit": "1e5",
-                            "minutes": 5,
+                            "minutes": "1..5",
                             "fee_pct": "-0.2",
                             "clip": "4",
                             "key": "abc",
                         },
                         "Market sell": {"total": "10"},
-                        "Buyback": ["total"],
+                        "Buyback": {"total": ".", "minutes": 5},
+                        "Limit sell": ["total"],
                     },
                     "limits": {"min_firo": " 0", "max_firo": "9" * 29, "daily_usdt": "50", "x": "1"},
                     "secret": "value",
@@ -71,7 +72,7 @@ class TradeDraftTests(unittest.TestCase):
             {
                 "MEXC": {
                     "mode": "",
-                    "modes": {"Limit buy": {"total": "10"}, "Buyback": {}},
+                    "modes": {"Limit buy": {"total": "10"}, "Buyback": {}, "Limit sell": {}},
                     "limits": {"daily_usdt": "50"},
                 }
             },
@@ -98,6 +99,14 @@ class TradeDraftTests(unittest.TestCase):
         self.assertEqual(trade_drafts.load(self.profile), first)
         self.assertEqual([p.name for p in self.profile.iterdir()], [trade_drafts.NAME])
         self.assertFalse(trade_drafts.save(self.profile / "missing", first))
+
+    def test_exclusive_create_failure_leaves_the_other_file_alone(self):
+        nonce = bytes(8)
+        existing = self.profile / f".firomm-drafts-{nonce.hex()}.tmp"
+        existing.write_bytes(b"other writer")
+        with patch.object(trade_drafts.os, "urandom", return_value=nonce):
+            self.assertFalse(trade_drafts.save(self.profile, {}))
+        self.assertEqual(existing.read_bytes(), b"other writer")
 
     @unittest.skipIf(os.name == "nt", "Symbolic links need extra rights on Windows.")
     def test_a_linked_file_is_neither_read_nor_replaced(self):

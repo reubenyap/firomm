@@ -496,10 +496,14 @@ def _wait_reason(plan, market, filled, elapsed):
     return "Waiting for a tradable order within the confirmed limits."
 
 
-def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, initial=True):
+def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=None, initial=True):
     check_limits = profile is not None
     try:
         orders = checked = plan.quotes(market, filled, elapsed)
+        if orders and session_client is not None:
+            # Check venue-specific limits before saving the day's policy. A second
+            # leg requires its own preflight after the first submission.
+            session_client.validate(orders[0])
         if initial and not orders:
             # A paced first slice can be below the exchange minimum. Check
             # whether even one tradable slice can fit the proposed policy.
@@ -510,8 +514,8 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, ini
                 (ticket,) = eventual
                 minimum = _minimum(market.rules, ticket.price)
                 checked = (replace(ticket, qty=minimum),)
-    except TradingError:
-        # A range or funding rejection must not hide a measured daily loss.
+    except (TradingError, ReadError):
+        # A rejected proposal must not hide a measured daily loss.
         if check_limits:
             live_limits.assess(profile, plan.limits, market, (), plan.fee_pct / 100, venue=plan.venue)
         raise
@@ -525,7 +529,7 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, commit=False, ini
             market,
             checked,
             plan.fee_pct / 100,
-            commit=commit and bool(orders),
+            commit=session_client is not None and bool(orders),
             venue=plan.venue,
         )
         if not orders:
@@ -881,14 +885,12 @@ class Session:
     def _mark(self):
         # Strip only the confirmed remainder. Keep original tickets intact for
         # order lookup, cancellation and validating subsequent executions.
-        resting = self.exposure.orders if self.exposure else tuple(self.active.values())
         client = self._client(self)
         if self.active:
-            bid, ask = client.prices(resting, self.bounds)
+            bid, ask = client.prices(self.exposure.orders, self.bounds)
         else:
             bid, ask = client.prices(rules=self.rules)
-        if self.exposure:
-            self._check_exposure(bid)
+        self._check_exposure(bid)
         if self.plan.paired and not self.plan.lower <= (bid + ask) / 2 <= self.plan.upper:
             raise TradingError("Range crossed. Stopping both quotes.")
 
@@ -911,15 +913,13 @@ class Session:
             polls += 1
             if not self.plan.manual and self.quote_until is None and polls >= 2:
                 return
-            if self.plan.paired and not self.exposure:
-                self._mark()
             for ticket in tuple(self.active.values()):
                 client = self._client(self)
                 report = client.query(ticket)
                 self._observe(ticket, report)
                 if report.filled and (self.plan.paired or report.fee):
                     return  # Retire range quotes and fee-bearing remainders before trade history.
-                if not self.exposure or report.terminal or report.filled <= partials.get(ticket, ZERO):
+                if report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
                 fills = client.fills(ticket, report)
                 reconcile(self.profile, ticket, report, fills=fills)
@@ -927,7 +927,7 @@ class Session:
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
                 self._publish()
-            if self.exposure and self.active and not self.is_set():
+            if self.active and not self.is_set():
                 if self.quote_until is not None:
                     if not self._retain_pair():
                         return
@@ -981,10 +981,12 @@ class Session:
             self.filled,
             elapsed,
             self.profile,
-            commit=True,
+            session_client=client,
             initial=self.exposure is None,
         )
-        if self.on_update is not None and self.exposure is not None:
+        if self.exposure is None:
+            raise TradingError("Cannot confirm daily limits. No new orders sent.")
+        if self.on_update is not None:
             self._closed_turnover = self.exposure.used
         self._publish()
         if not orders:
@@ -1007,39 +1009,38 @@ class Session:
                 return
             allow = next(iter(self.active.values()), None)
             if index:
-                if self._settle_reports() and self.exposure:
+                if self._settle_reports():
                     # The first bid filled completely. Even a rejected book or
                     # lagging account snapshot must mark the settled position.
                     self.exposure = self.exposure.after_fills(self.profile)
                 client = self._client(self)
                 market = self._preflight(client, allow=allow, bounds=self.bounds)
-                if self.exposure and allow is None:
+                if allow is None:
                     self.exposure.check(market.bid, profile=self.profile)
                 if self.is_set():
                     return
-                if self.exposure:
-                    if allow is None:
-                        # The bid filled before the ask. Reconcile the new
-                        # holdings, then replan instead of selling alone.
-                        self.exposure = live_limits.assess(
-                            self.profile,
-                            self.plan.limits,
-                            market,
-                            (),
-                            self.plan.fee_pct / 100,
-                            commit=True,
-                            venue=self.plan.venue,
-                        )
-                        self.plan.check(market)
-                        self._publish()
-                        self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
-                        return
-                    self._check_exposure(market.bid)
-                    if not self.plan.retain(market, self.filled, orders, bid_only=True):
-                        self.notify("The book changed before the ask. Canceling the bid.")
-                        return
+                if allow is None:
+                    # The bid filled before the ask. Reconcile the new
+                    # holdings, then replan instead of selling alone.
+                    self.exposure = live_limits.assess(
+                        self.profile,
+                        self.plan.limits,
+                        market,
+                        (),
+                        self.plan.fee_pct / 100,
+                        commit=True,
+                        venue=self.plan.venue,
+                    )
+                    self.plan.check(market)
+                    self._publish()
+                    self.notify("Bid filled before the ask. Rechecking both quotes next cycle.")
+                    return
+                self._check_exposure(market.bid)
+                if not self.plan.retain(market, self.filled, orders, bid_only=True):
+                    self.notify("The book changed before the ask. Canceling the bid.")
+                    return
                 self.plan.check_order(ticket, market)
-            client.validate(ticket)
+                client.validate(ticket)
             if self.is_set():
                 return
             reserve(self.profile, ticket, self.entry.key, allow)
@@ -1047,7 +1048,7 @@ class Session:
             if self.is_set():
                 mark_unsent(self.profile, ticket)
                 return
-            if self.exposure and self.plan.paired and not self.active and not alone:
+            if self.plan.paired and not self.active and not alone:
                 self.quote_until = time.monotonic() + self.plan.max_age
             self.active[ticket.client_id] = ticket
             try:

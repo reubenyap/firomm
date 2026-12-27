@@ -38,7 +38,7 @@ from .execution import (
     pending_fee,
     verify_closed,
 )
-from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field
+from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field, _IdleTimer
 from .live_limits import BalanceMismatch, confirm_balances, saved
 from .model import TRADING_VENUES
 from .reads import ReadError
@@ -91,13 +91,14 @@ class _Keys:
         try:
             vault.unlock(phrase)
             found = {venue: vault.get(trading_slot(venue)) for venue in TRADING_VENUES}
-        except (OSError, ValueError) as exc:
-            if isinstance(exc, TradingError):
-                raise
+        except (OSError, ValueError):
             raise TradingError("Cannot open this profile's vault.") from None
         finally:
             vault.lock()
-        self._entries = {venue: entry for venue, entry in found.items() if entry and entry.secret}
+        entries = {venue: entry for venue, entry in found.items() if entry and entry.secret}
+        if not entries:
+            raise TradingError("No trading keys saved. Use Set up API keys to add one.")
+        self._entries = entries
         self.touch()
 
     def get(self, venue):
@@ -126,9 +127,8 @@ class _Keys:
 class _Control:
     """A stalled or sleeping desktop must not leave an unattended submission loop."""
 
-    def __init__(self, worker_failed, *, preview=False):
+    def __init__(self, worker_failed):
         self.worker_failed = worker_failed
-        self.preview = preview
         self._clock_lock = Lock()
         self.abort = Event()
         self.confirm = Event()
@@ -205,15 +205,16 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
         if venue == "MEXC" and action in ("test", "test_order"):
             result = diagnose(entry, control, plan)
             return
+        if action not in ("suggest", "preview"):
+            raise TradingError("Unsupported trading action.")
+        market = CLIENTS[venue](entry, control).preflight()
+        if control.is_set():
+            return
         if action == "suggest":
-            market = CLIENTS[venue](entry, control).preflight()
             draft = suggest(venue, plan, market, saved(profile, venue=venue))
             preview(draft, market)  # No journal updates or session authorization.
             result = (draft, f"Free on {venue}: {market.firo:f} FIRO and {market.usdt:f} USDT.")
             return
-        if action != "preview":
-            raise TradingError("Unsupported trading action.")
-        market = CLIENTS[venue](entry, control).preflight()
         try:
             summary, tickets, risk = preview_details(plan, market, profile, dashboard=True)
             detail = (summary, plan, market, tickets, risk)
@@ -282,8 +283,6 @@ class TradeDialog(QDialog):
         self.held = _Keys()
         # Text for the form only. Preview parses every value again before any request.
         self.drafts = trade_drafts.load(profile)
-        self._stored = trade_drafts.clean(self.drafts)
-        self._limits_seen = {}
         self._limits_loaded = self._restored = False
         self.control = None
         self.order = None
@@ -362,6 +361,13 @@ class TradeDialog(QDialog):
         self.status = label(style="subhead", wrap=True)
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         inner.addWidget(self.status)
+        self.draft_warning = label(
+            "Could not save settings. Check the values next time you open Real trading.",
+            "warning",
+            wrap=True,
+        )
+        self.draft_warning.hide()
+        inner.addWidget(self.draft_warning)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setMinimumHeight(96)
@@ -421,7 +427,6 @@ class TradeDialog(QDialog):
         )
         self.lock_now.clicked.connect(lambda: self.lock_keys("Trading keys locked."))
         held.addWidget(self.lock_now)
-        access.addWidget(self.held_row)
         self.guide = QWidget()
         guide = QHBoxLayout(self.guide)
         guide.setContentsMargins(0, 0, 0, 0)
@@ -437,6 +442,8 @@ class TradeDialog(QDialog):
         guide.addWidget(self.suggest)
         access.addWidget(self.guide)
         right.addWidget(self.access)
+        # The access card is hidden during review, trading and the session receipt.
+        right.addWidget(self.held_row)
         self.consent = label(style="subhead", wrap=True)
         layout.addWidget(self.consent)
         self.confirm = QLineEdit()
@@ -501,9 +508,9 @@ class TradeDialog(QDialog):
         self.close_button.setToolTip("Return to the simulator, which uses virtual funds.")
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self.receive)
-        self.timeout = QTimer(self, interval=60_000, singleShot=True)
+        self.timeout = _IdleTimer(self)
         self.timeout.timeout.connect(self.phrase.clear)
-        self.phrase.textEdited.connect(self.timeout.start)
+        self.phrase.textEdited.connect(self.timeout.refresh)
         self.key_timer = QTimer(self, interval=1000)
         self.key_timer.timeout.connect(self.key_tick)
         self.exchange.currentTextChanged.connect(self.change_venue)
@@ -555,17 +562,15 @@ class TradeDialog(QDialog):
             self._restore_limits()
 
     def _restore_limits(self):
-        """Prefer what was typed on this visit, then the saved daily limits, then the last draft."""
-        limits = self._limits_seen.get(self.venue)
-        if limits is None:
-            limits = self.drafts.get(self.venue, {}).get("limits", {})
-            try:
-                policy = saved(self.profile, venue=self.venue)
-            except TradingError as exc:
-                self.status.setText(str(exc))
-                return
-            if policy:
-                limits = {name: format(getattr(policy, name), "f") for name in _LIMITS}
+        """The order journal takes precedence over edits and remembered drafts."""
+        try:
+            policy = saved(self.profile, venue=self.venue)
+        except TradingError as exc:
+            self.status.setText(str(exc))
+            return
+        limits = self.drafts.get(self.venue, {}).get("limits", {})
+        if policy:
+            limits = {name: format(getattr(policy, name), "f") for name in _LIMITS}
         for name in _LIMITS:
             self.fields[name].setText(limits.get(name, ""))
         self._limits_loaded = True
@@ -582,15 +587,16 @@ class TradeDialog(QDialog):
                 if (text := self.fields[name].text().strip()) and self._suggested.get(name) != text
             }
 
-        draft = self.drafts.setdefault(self.venue, trade_drafts.blank())
-        draft["mode"] = self._mode
-        draft["modes"][self._mode] = typed(field_names(self._mode))
-        if self._limits_loaded:
-            draft["limits"] = typed(_LIMITS)
-            self._limits_seen[self.venue] = dict(draft["limits"])
-        stored = trade_drafts.clean(self.drafts)
-        if stored != self._stored and trade_drafts.save(self.profile, stored):
-            self._stored = stored
+        prior = self.drafts.get(self.venue, trade_drafts.blank())
+        draft = {
+            "mode": self._mode,
+            "modes": {**prior["modes"], self._mode: typed(field_names(self._mode))},
+            "limits": typed(_LIMITS) if self._limits_loaded else prior["limits"],
+        }
+        # A previous write failure needs a retry even if the form hasn't changed.
+        if draft != prior or not self.draft_warning.isHidden():
+            self.drafts[self.venue] = draft
+            self.draft_warning.setVisible(not trade_drafts.save(self.profile, self.drafts))
 
     def _clear_result(self):
         if not self.control and not self.order and not self.setup.isHidden():
@@ -604,7 +610,7 @@ class TradeDialog(QDialog):
             return
         self.lock_keys()
         self.private_updates.setChecked(False)
-        self.confirm.clear()
+        self.setup.one_sided.setChecked(False)
         self._clear_result()
         self._clear_suggestions()
         dialog = KeyDialog(self, self.profile, trading_slot(self.venue), "REAL")
@@ -612,7 +618,7 @@ class TradeDialog(QDialog):
             dialog.exec()
             if dialog.last_saved == trading_slot(self.venue) and not self.order:
                 self.status.setText(
-                    "Trading key checked. Choose a strategy and use Suggest from balances or enter your own values."
+                    "Trading key checked. Review remembered prices, sizes and limits for this account."
                 )
                 self._showing_result = True
         finally:
@@ -668,6 +674,9 @@ class TradeDialog(QDialog):
         if remembered is not None:
             for name in field_names(mode):
                 self.fields[name].setText(remembered.get(name, ""))
+        else:
+            # Never turn a buy ceiling into a sell floor or vice versa.
+            self.fields["limit"].clear()
         paired = mode == "Two-sided range"
         if not paired:
             for name in _QUOTE_OPTIONS:
@@ -730,6 +739,7 @@ class TradeDialog(QDialog):
         session_error = self.control is not None and self.control.session_error
         if self.control and self.control.session_cursor is not None:
             self.session_cursor = self.control.session_cursor
+            self._remember()
         self.monitoring = False
         self.plan = None
         self.clock.clear()
@@ -870,6 +880,7 @@ class TradeDialog(QDialog):
                     self.confirm.show()
                 else:
                     message += f"\nUse Check status to reconcile {self.venue} fills after cancellation."
+        self._recovery_status = message.strip() if self.order else ""
         self.status.setText(message.strip())
         if message:
             QTimer.singleShot(0, self, self.reveal_status)
@@ -912,13 +923,17 @@ class TradeDialog(QDialog):
     def _read_keys(self):
         """Read the vault once. The passphrase is never kept."""
         try:
-            if not self.phrase.text():
+            if self.timeout.expired() or not self.phrase.text():
                 raise TradingError(
                     "Enter the vault passphrase to unlock your trading keys. "
                     "Use Set up API keys first if you have not saved one."
                 )
             self.held.open(self.profile, self.phrase.text())
+            if self.timeout.expired():
+                self.held.lock()
+                raise TradingError("The passphrase expired. Unlock again.")
         finally:
+            self.timeout.clear()
             self.phrase.clear()
         if self.permission.isChecked():
             self.held.consent.add(self.venue)
@@ -934,30 +949,33 @@ class TradeDialog(QDialog):
         try:
             self._read_keys()
         except (TradingError, VaultError) as exc:
-            self.status.setText(str(exc))
+            self._key_message(str(exc))
         else:
-            self.status.setText(
+            self._key_message(
                 f"Trading keys unlocked. They lock after {KEY_IDLE // 60} minutes without input."
             )
-        self._showing_result = True
+
+    def _key_message(self, message):
+        if self.order:
+            message = f"{self._recovery_status}\n{message}"
+        self.status.setText(message)
+        self._showing_result = not self.order
         QTimer.singleShot(0, self, self.reveal_status)
 
     def lock_keys(self, message=""):
-        """Discard unconfirmed previews without interrupting trading or order recovery."""
+        """Discard pending checks without interrupting confirmed trading or order recovery."""
         held = self.held.unlocked
         self.held.lock()
-        if self.control and self.control.preview and not self.control.confirm.is_set():
-            # The worker may still be checking balances or have queued a preview.
+        if self.control and not self.order and not self.control.confirm.is_set():
             self.halt()
         self.key_timer.stop()
         QApplication.instance().removeEventFilter(self)
         self.phrase.clear()
+        self.confirm.clear()
         self.permission.setChecked(False)
         self.show_keys()
-        if message and held and not self.control:
-            self.status.setText(message)
-            self._showing_result = True
-            QTimer.singleShot(0, self, self.reveal_status)
+        if message and held and not self.control and not self.access.isHidden():
+            self._key_message(message)
 
     def key_tick(self):
         if reason := self.held.stale():
@@ -1064,12 +1082,10 @@ class TradeDialog(QDialog):
             self.phrase.clear()
             if isinstance(exc, FieldError):
                 self.setup.show_error(exc)
-            self.status.setText(str(exc))
-            self._showing_result = True
-            QTimer.singleShot(0, self, self.reveal_status)
+            self._key_message(str(exc))
             return
         self._showing_result = testing or action == "suggest"
-        self.control = _Control(self.worker_failed, preview=action == "preview")
+        self.control = _Control(self.worker_failed)
         self.scroll.verticalScrollBar().setValue(0)
         self.close_button.setEnabled(False)
         self.exchange.setEnabled(False)
@@ -1131,9 +1147,6 @@ class TradeDialog(QDialog):
         self.consent.hide()
         self.clock.clear()
         if self.control.confirm_phrase == f"TRADE {self.venue}":
-            # The session runs with these values, generated or typed. Keep them for next time.
-            self._suggested.clear()
-            self._remember()
             self.monitoring = True
             self.stop.setText("Stop and cancel")
             self.dashboard.reset("Rechecking the market and balances")
@@ -1146,12 +1159,16 @@ class TradeDialog(QDialog):
     def receive(self):
         if not self.control:
             return
+        if reason := self.held.stale():
+            self.lock_keys(reason)
         self.control.is_set(heartbeat=True)
         try:
             while self.control:
                 stage, message = self.control.events.get_nowait()
                 if stage == "done":
-                    if isinstance(message, tuple):
+                    if not self.order and not self.control.confirm.is_set() and not self.held.unlocked:
+                        self.reset("Trading keys locked. Pending check discarded.")
+                    elif isinstance(message, tuple):
                         self._apply_suggestions(*message)
                     else:
                         self.reset(message)
@@ -1197,6 +1214,9 @@ class TradeDialog(QDialog):
                     self.start.show()
                     self.confirm.setFocus()
                 elif stage == "snapshot" and self.monitoring:
+                    # Only Session.run emits snapshots. A start click can still be cancelled.
+                    # Save on reset or hide, keeping disk writes out of the monitoring loop.
+                    self._suggested.clear()
                     if not self.control.abort.is_set():
                         self.stage.setText("Running")
                     self.dashboard.running(self.plan, message)

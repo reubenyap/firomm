@@ -19,6 +19,7 @@ from .execution import (
     Report,
     Ticket,
     TradingError,
+    check_trade_totals,
     last_report,
     outside_book,
     reconcile,
@@ -571,6 +572,7 @@ class Client:
         with self._operation():
             return self._query(ticket)
 
+    @accounting_precision
     def fills(self, ticket, report):
         """Read executions only for the exchange order matched to this ticket."""
         _check_ticket(ticket)
@@ -603,8 +605,9 @@ class Client:
                     or (ticket.maker and not maker)
                     or not price
                     or (price > ticket.price if ticket.side == "buy" else price < ticket.price)
-                    or not 0 < qty <= report.filled
+                    or not 0 < qty <= ticket.qty
                     or not quote
+                    or quote != price * qty
                     or trade_id in result
                     or not re.fullmatch(r"[A-Z0-9._-]{1,24}", asset)
                     or any(
@@ -624,7 +627,10 @@ class Client:
                     asset,
                     maker,
                 )
-            return tuple(result.values())
+            trades = tuple(result.values())
+            if not check_trade_totals(self._profile, ticket, report, trades):
+                raise MexcError("MEXC fills do not match the order totals. Retry Check status.")
+            return trades
 
     def _cancel_once(self, ticket, previous):
         try:

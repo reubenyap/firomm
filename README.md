@@ -21,7 +21,7 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.11.0.** [Unlock your trading keys once](docs/operator.md#unlocked-trading-keys) for checks, previews and recovery. FiroMM [remembers your settings](docs/operator.md#remembered-settings) for each exchange and strategy. Review restored prices and limits before confirming a new session.
+**New in 0.11.1.** [Unlock your trading keys once](docs/operator.md#unlocked-trading-keys) for checks, previews and recovery. FiroMM [remembers your settings](docs/operator.md#remembered-settings) for each exchange and strategy. Review restored prices and limits before confirming a new session. Use **Lock now** to discard pending checks. To stop a confirmed session, use **Stop and cancel** or F12.
 
 **Session setup.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
 
