@@ -14,7 +14,7 @@ from itertools import count
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
-from .model import EPOCH, TRADING_VENUES, VENUES, Book, Rules, Trade
+from .model import EPOCH, MAX_FEED_AGE, TRADING_VENUES, VENUES, Book, Rules, Trade
 
 CAPABILITIES = {
     "MEXC": "Optional prices, account snapshot and separate real spot trading for authorized accounts.",
@@ -185,6 +185,17 @@ def _book(venue, bids, asks, at, seq, previous=None) -> Book:
     if bid[0][0] >= ask[0][0]:
         raise ValueError("Crossed depth")
     return Book(venue, bid, ask, at, _integer(seq))
+
+
+def display_depth(book: Book, requested_ms: int) -> Book:
+    """Keep eight levels per side for display, charging request latency to their age."""
+    return replace(
+        book,
+        bids=book.bids[:8],
+        asks=book.asks[:8],
+        at=requested_ms,
+        expires_at=requested_ms + MAX_FEED_AGE,
+    )
 
 
 class Feed:

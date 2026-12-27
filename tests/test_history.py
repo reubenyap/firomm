@@ -2,18 +2,20 @@
 
 import csv
 import os
+import stat
 import unittest
 from contextlib import closing
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from firomm.dashboard import export, snapshot
 from firomm.engine import Engine, Tape
 from firomm.model import EPOCH, preset
-from firomm.store import Store, dumps, loads
+from firomm.store import Store, _private_file, dumps, loads
 from firomm.venues import FIXTURES, demo
 
 
@@ -232,6 +234,53 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual((self.profile / name).stat().st_mode & 0o777, 0o600, name)
         self.assertEqual(other.stat().st_mode & 0o777, 0o644)
         self.assertEqual(self.profile.stat().st_mode & 0o777, 0o755)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_unlinked_sqlite_sidecar_is_rechecked_once(self):
+        owner = os.geteuid()
+        regular = stat.S_IFREG | 0o600
+        unlinked = SimpleNamespace(st_mode=regular, st_uid=owner, st_nlink=0)
+        valid = SimpleNamespace(st_mode=regular, st_uid=owner, st_nlink=1)
+        for suffix in ("-journal", "-wal", "-shm"):
+            path = self.profile / ("real-orders.sqlite" + suffix)
+            for second in (FileNotFoundError(), valid):
+                with self.subTest(suffix=suffix, second=second):
+                    with patch.object(Path, "lstat", side_effect=[unlinked, second]) as lookup:
+                        _private_file(path)
+                    self.assertEqual(lookup.call_count, 2)
+        for invalid in (
+            unlinked,
+            SimpleNamespace(st_mode=regular, st_uid=owner, st_nlink=2),
+            SimpleNamespace(st_mode=regular, st_uid=owner + 1, st_nlink=1),
+            SimpleNamespace(st_mode=stat.S_IFLNK, st_uid=owner, st_nlink=1),
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                patch.object(Path, "lstat", side_effect=[unlinked, invalid]) as lookup,
+            ):
+                with self.assertRaises(PermissionError):
+                    _private_file(self.profile / "real-orders.sqlite-journal")
+                self.assertEqual(lookup.call_count, 2)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_non_sidecar_and_unsafe_paths_are_never_retried(self):
+        file = stat.S_IFREG | 0o600
+        owner = os.geteuid()
+        for name, create, mode, uid, links in (
+            ("desk.sqlite", True, file, owner, 0),
+            ("backup-v1.sqlite", False, file, owner, 0),
+            ("desk.sqlite-journal", False, file, owner, 2),
+            ("desk.sqlite-journal", False, file, owner + 1, 0),
+            ("desk.sqlite-journal", False, stat.S_IFLNK, owner, 0),
+        ):
+            info = SimpleNamespace(st_mode=mode, st_uid=uid, st_nlink=links)
+            with (
+                self.subTest(name=name, info=info),
+                patch.object(Path, "lstat", return_value=info) as lookup,
+            ):
+                with self.assertRaises(PermissionError):
+                    _private_file(self.profile / name, create=create)
+                lookup.assert_called_once()
 
     @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
     def test_linked_sqlite_names_cannot_change_unrelated_permissions(self):

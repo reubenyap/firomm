@@ -149,6 +149,9 @@ for network, dial, host, other_dial, other_host in (
         }
         qt = {"PySide6.QtWidgets", "PySide6.QtCore", "PySide6.QtGui"}
         stream_imports = {
+            ("market_data.py", "mexc_trade"): {"public_depth"},
+            ("market_data.py", "nonkyc_trade"): {"public_depth"},
+            ("market_data.py", "biconomy_trade"): {"public_depth"},
             ("key_dialog.py", "trading"): {"check_key"},
             ("trading.py", "nonkyc_http"): {"check_key", "read_delay"},
             ("trading.py", "mexc_http"): {"can_poll_orders", "check_key", "depth_delay"},
@@ -210,6 +213,8 @@ for network, dial, host, other_dial, other_host in (
                         self.assertIn(path.name, ("ui.py", "mexc_dialog.py", "trade_dialog.py"))
                     if "trade_dialog" in modules:
                         self.assertEqual(path.name, "ui.py")
+                    if "market_data" in modules or "read_depth" in modules:
+                        self.assertEqual(path.name, "trade_market.py")
                     if "mexc_private" in modules:
                         self.assertEqual(path.name, "trading.py")
                     if {"order_json", "_request"} & modules:

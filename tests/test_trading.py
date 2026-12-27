@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 from firomm import trading
 from firomm.execution import Fill, Market, Report, TradingError, history, outstanding, reserve
 from firomm.live_limits import Limits
-from firomm.model import EPOCH, Rules
+from firomm.model import EPOCH, Book, Rules
 from firomm.trading import Plan, Session, resolve
 from firomm.vault import Entry
 
@@ -43,6 +43,10 @@ RANGE = Plan(
     width=D(100),
     limits=LIMITS,
 )
+
+
+def price_book(bid=BOOK.bid, ask=BOOK.ask, *, venue="MEXC", at=10000):
+    return Book(venue, ((D(bid), BOOK.bid_qty),), ((D(ask), BOOK.ask_qty),), at)
 
 
 def report(ticket, filled=0, *, terminal=False):
@@ -236,11 +240,11 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(self.stop, "wait", side_effect=self.wait))
         self.clients = {"MEXC": Mock(), "NonKYC": Mock()}
         self.enterContext(patch.dict(trading.CLIENTS, self.clients, clear=True))
-        for factory in self.clients.values():
+        for venue, factory in self.clients.items():
             client = factory.return_value
             client.preflight.return_value = BOOK
             client.fills.side_effect = fills
-            client.prices.return_value = (BOOK.bid, BOOK.ask)
+            client.prices.return_value = price_book(venue=venue)
             client.submit.side_effect = client.query.side_effect = report
             client.cancel.side_effect = lambda t: report(t, terminal=True)
 

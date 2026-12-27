@@ -28,11 +28,19 @@ from firomm.execution import (
     reserve,
     verify_closed,
 )
-from firomm.live_limits import DAY_MS, BalanceMismatch, Limits, assess, confirm_balances, saved
-from firomm.model import EPOCH, Book
+from firomm.live_limits import (
+    DAY_MS,
+    BalanceMismatch,
+    Limits,
+    assess,
+    check_saved_stop,
+    confirm_balances,
+    saved,
+)
+from firomm.model import EPOCH, TRADING_VENUES, Book
 from firomm.trading import Session, preview, resolve
 from firomm.vault import Entry
-from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, report
+from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, price_book, report
 
 
 class JournalTests(unittest.TestCase):
@@ -155,6 +163,116 @@ class JournalTests(unittest.TestCase):
             self.assess(updated, less, (self.ticket,), commit=False)
         self.assess(updated, replace(less, daily_usdt=D("5.6")), (self.ticket,))
         self.assertEqual(self.assess(replace(updated, server_ms=EPOCH + DAY_MS)).used, 0)
+
+    def test_invalid_recorded_price_cannot_reduce_daily_turnover(self):
+        limits = replace(LIMITS, daily_usdt=D(5))
+        self.assess(limits=limits)
+        reserve(self.profile, self.ticket, self.entry.key)
+        reconcile(self.profile, self.ticket, self.order, fills=(self.first, self.second))
+        updated = replace(BOOK, total_firo=D("104.998"), total_usdt=D("97.267"), usdt=D(97))
+        with self.assertRaisesRegex(TradingError, "limit value"):
+            self.assess(updated, limits, (self.ticket,))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE orders SET price='0.01'")
+        with self.assertRaisesRegex(TradingError, "Invalid MEXC execution"):
+            self.assess(updated, limits, (self.ticket,))
+
+    def test_damaged_execution_cannot_latch_a_false_daily_stop(self):
+        self.assess()
+        reserve(self.profile, self.ticket, self.entry.key)
+        reconcile(self.profile, self.ticket, self.order, fills=(self.first, self.second))
+        for change in (
+            "UPDATE mexc_fills SET quote='40' WHERE trade_id='a'",
+            "UPDATE orders SET quote='7'",
+            "UPDATE orders SET venue='NonKYC'",
+            "DELETE FROM orders",
+            "DELETE FROM mexc_fills WHERE trade_id='b'",
+        ):
+            with self.subTest(change=change), TemporaryDirectory() as folder:
+                copy = Path(folder) / self.path.name
+                copy.write_bytes(self.path.read_bytes())
+                with closing(sqlite3.connect(copy)) as db, db:
+                    db.execute(change)
+                with self.assertRaises(TradingError) as error:
+                    check_saved_stop(copy.parent, BOOK, venue="MEXC")
+                self.assertNotIn("Daily loss stop", str(error.exception))
+                with closing(sqlite3.connect(copy)) as db:
+                    self.assertEqual(db.execute("SELECT stopped FROM mexc_days").fetchone(), (0,))
+
+    def test_legacy_quantity_only_closure_still_requires_a_valid_order(self):
+        reserve(self.profile, self.ticket, self.entry.key)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE orders SET terminal=1, status='Filled', filled='6'")
+        with self.assertRaisesRegex(TradingError, "Invalid real order state"):
+            self.assess()
+        self.assertIsNone(saved(self.profile))
+
+    def test_missing_whole_settlements_cannot_reset_turnover_on_a_flat_round_trip(self):
+        limits = replace(LIMITS, daily_usdt=D("5.50"))
+        for venue in TRADING_VENUES:
+            with self.subTest(venue=venue), TemporaryDirectory() as folder:
+                profile = Path(folder)
+                assess(profile, limits, BOOK, (), BOOK.fee, venue=venue, commit=True)
+                for side in ("buy", "sell"):
+                    ticket = Ticket(venue, side, D(".55"), D(5), new_id())
+                    reserve(profile, ticket, self.entry.key)
+                    closed = report(ticket, ticket.qty, terminal=True)
+                    reconcile(profile, ticket, closed, fills=fills(ticket, closed))
+                order = replace(ticket, client_id=new_id())
+                with self.assertRaisesRegex(TradingError, "limit value"):
+                    assess(profile, limits, BOOK, (order,), BOOK.fee, venue=venue)
+                table = venue.lower() + "_fills"
+                for change in (f"DELETE FROM {table}", f"DROP TABLE {table}"):
+                    with closing(sqlite3.connect(profile / self.path.name)) as db, db:
+                        db.execute(change)
+                    with self.assertRaisesRegex(TradingError, "Incomplete settled order"):
+                        assess(profile, limits, BOOK, (order,), BOOK.fee, venue=venue, commit=True)
+                    tomorrow = replace(BOOK, server_ms=EPOCH + DAY_MS)
+                    with self.assertRaisesRegex(TradingError, "Incomplete settled order"):
+                        assess(profile, limits, tomorrow, (), BOOK.fee, venue=venue)
+
+    def test_lost_single_sale_cannot_latch_a_false_stop_or_block_another_venue(self):
+        self.assess()
+        sale = Ticket("MEXC", "sell", D(".55"), D(10), new_id())
+        reserve(self.profile, sale, self.entry.key)
+        closed = report(sale, sale.qty, terminal=True)
+        reconcile(self.profile, sale, closed, fills=fills(sale, closed))
+        # The actual mark is down 9.44 USDT. Ignoring the sale gives a loss of 10.49.
+        mark = replace(
+            BOOK,
+            bid=D(".445"),
+            ask=D(".446"),
+            firo=D(90),
+            total_firo=D(90),
+            usdt=D("105.5"),
+            total_usdt=D("105.5"),
+        )
+        check_saved_stop(self.profile, mark, venue="MEXC")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM mexc_fills")
+        with self.assertRaisesRegex(TradingError, "Incomplete settled order"):
+            check_saved_stop(self.profile, mark, venue="MEXC")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT stopped FROM mexc_days").fetchone(), (0,))
+        self.assertEqual(assess(self.profile, LIMITS, BOOK, (), BOOK.fee, venue="NonKYC").used, 0)
+
+    def test_one_order_spanning_midnight_counts_only_todays_fills_after_rollover(self):
+        self.assess()
+        reserve(self.profile, self.ticket, self.entry.key)
+        tomorrow = replace(self.second, time_ms=self.second.time_ms + DAY_MS)
+        reconcile(self.profile, self.ticket, self.order, fills=(self.first, tomorrow))
+        updated = replace(
+            BOOK,
+            total_firo=D("104.998"),
+            total_usdt=D("97.267"),
+            usdt=D(97),
+            server_ms=tomorrow.time_ms,
+        )
+        for _ in range(2):
+            risk = self.assess(updated)
+            self.assertEqual(risk.used, self.ticket.price * tomorrow.qty)
+            self.assertEqual(risk.firo, updated.total_firo)
+            self.assertEqual(risk.usdt, updated.total_usdt)
 
     def test_late_fill_counts_toward_cap_and_foreign_fee_blocks_trading(self):
         self.assess()
@@ -516,7 +634,7 @@ class JournalTests(unittest.TestCase):
         self.client.preflight.return_value = BOOK
         self.client.submit.side_effect = report
         self.client.query.side_effect = report
-        self.client.prices.return_value = (D(".44"), D(".45"))
+        self.client.prices.return_value = price_book(".44", ".45")
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         with (
             patch.object(Session, "_wait", return_value=True),
@@ -591,7 +709,7 @@ class JournalTests(unittest.TestCase):
     def test_reprice_after_partial_latches_actual_loss_on_updated_position(self):
         plan = replace(MANUAL, limits=replace(LIMITS, loss_usdt=D(5), daily_usdt=D("2.8")))
         self.client.preflight.return_value = BOOK
-        self.client.prices.side_effect = [(BOOK.bid, BOOK.ask), (D(".50"), D(".51"))]
+        self.client.prices.side_effect = [price_book(), price_book(".50", ".51")]
         self.client.submit.side_effect = report
         self.client.query.side_effect = lambda t: report(t, 2)
         self.client.cancel.side_effect = lambda t: report(t, 2, terminal=True)
@@ -665,7 +783,7 @@ class JournalTests(unittest.TestCase):
                 self.client.submit.side_effect = self.client.query.side_effect = lambda t: report(t, 2)
                 self.client.cancel.side_effect = lambda t: report(t, 2, terminal=True)
                 self.client.fills.side_effect = fills
-                self.client.prices.return_value = D(bid), D(".56")
+                self.client.prices.return_value = price_book(bid, ".56")
                 session = Session(profile, self.entry, plan, Event(), Mock())
                 with patch.object(Session, "_wait", side_effect=[True, False]):
                     if breached:
@@ -688,7 +806,7 @@ class JournalTests(unittest.TestCase):
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         # Marking 100 FIRO at .4498 would stop the day. The 4 FIRO sale at
         # .5555 prevents that loss once the bid is confirmed canceled.
-        self.client.prices.return_value = D(".4498"), D(".56")
+        self.client.prices.return_value = price_book(".4498", ".56")
 
         def completed_ask(t):
             return report(t, t.qty, terminal=True) if t.side == "sell" else report(t)
@@ -732,7 +850,7 @@ class JournalTests(unittest.TestCase):
         def mark(active, bounds):
             visible = outside_book(book, active, bounds)
             self.assertEqual(visible.bids[0], (D(".54"), D(2)))
-            return visible.bids[0][0], visible.asks[0][0]
+            return visible
 
         self.client.prices.side_effect = mark
         with patch.object(Session, "_wait", side_effect=[True, True, False]):
@@ -937,7 +1055,7 @@ class JournalTests(unittest.TestCase):
 
     def test_manual_partial_snapshot_and_terminal_report_do_not_duplicate(self):
         self.client.preflight.return_value = BOOK
-        self.client.prices.return_value = BOOK.bid, BOOK.ask
+        self.client.prices.return_value = price_book()
         self.client.submit.side_effect = report
         self.client.query.side_effect = lambda t: report(t, 2)
         self.client.cancel.side_effect = lambda t: report(t, 2, terminal=True)

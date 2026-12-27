@@ -16,6 +16,7 @@ from firomm.execution import (
     Report,
     Ticket,
     TradingError,
+    can_verify,
     history,
     last_report,
     new_id,
@@ -214,6 +215,17 @@ class RecoveryTests(unittest.TestCase):
         reconcile(self.profile, self.bid, self.report)
         self.assertEqual(last_report(self.profile, self.bid), self.report)
 
+    def test_saved_exchange_identity_cannot_belong_to_another_ticket(self):
+        reserve(self.profile, self.bid, self.key)
+        reconcile(self.profile, self.bid, Report("shared", D(0), True, "CANCELED"))
+        reserve(self.profile, self.ask, self.key)
+        with closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as db, db:
+            db.execute("UPDATE orders SET order_id='shared' WHERE terminal=0")
+        with self.assertRaisesRegex(TradingError, "different ticket"):
+            last_report(self.profile, self.ask)
+        self.assertFalse(can_verify(self.profile, self.ask))
+        self.assertEqual(pending(self.profile), self.ask)
+
     def test_closed_bid_waiting_for_trades_does_not_hide_live_ask(self):
         reserve(self.profile, self.bid, self.key)
         reconcile(self.profile, self.bid, self.report)
@@ -294,10 +306,66 @@ class RecoveryTests(unittest.TestCase):
                 with self.assertRaises(TradingError):
                     reconcile(self.profile, self.bid, self.report)
 
+    def test_zero_quantity_cannot_override_evidence_of_a_fill(self):
+        for evidence in ("quote", "quote_filled", "fee", "fee_filled", "status", "trades"):
+            with self.subTest(evidence=evidence), TemporaryDirectory() as folder:
+                profile = Path(folder)
+                reserve(profile, self.bid, self.key)
+                self.assertTrue(can_verify(profile, self.bid))
+                reconcile(profile, self.bid, self.report, fills=fills(self.bid, self.report))
+                with closing(sqlite3.connect(profile / "real-orders.sqlite")) as db, db:
+                    db.execute(
+                        "UPDATE orders SET filled='0', quote=NULL, quote_filled=NULL, status='Unknown'"
+                    )
+                    if evidence != "trades":
+                        db.execute("DELETE FROM mexc_fills")
+                        if evidence == "status":
+                            db.execute("UPDATE orders SET status='PARTIALLY_FILLED'")
+                        else:
+                            db.execute(f"UPDATE orders SET {evidence}='0.1'")
+                self.assertFalse(can_verify(profile, self.bid))
+                with self.assertRaises(TradingError):
+                    verify_closed(
+                        profile,
+                        self.key,
+                        self.bid,
+                        "CLOSED " + self.bid.client_id,
+                        server_ms=BOOK.server_ms,
+                        sampled_at=time.monotonic(),
+                    )
+                self.assertEqual(pending(profile), self.bid)
+
+    def test_manual_closure_waits_for_readers_before_checking_the_exchange_clock(self):
+        reserve(self.profile, self.bid, self.key)
+        path = self.profile / "real-orders.sqlite"
+        # No wall-clock sleeps. A retained rollback-journal reader would let
+        # BEGIN IMMEDIATE continue until COMMIT but must block BEGIN EXCLUSIVE.
+        with closing(sqlite3.connect(path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM orders").fetchall()
+            with (
+                patch(
+                    "firomm.execution._connect",
+                    side_effect=lambda *a, **kw: sqlite3.connect(path, timeout=0),
+                ),
+                patch("firomm.execution.time.monotonic", return_value=1.1) as clock,
+                self.assertRaisesRegex(TradingError, "journal"),
+            ):
+                verify_closed(
+                    self.profile,
+                    self.key,
+                    self.bid,
+                    "CLOSED " + self.bid.client_id,
+                    server_ms=BOOK.server_ms - 250,
+                    sampled_at=1,
+                )
+            clock.assert_not_called()
+        self.assertEqual(pending(self.profile), self.bid)
+
     def test_manual_closure_requires_fresh_time_through_commit(self):
         reserve(self.profile, self.bid, self.key)
         confirmation = "CLOSED " + self.bid.client_id
-        # Model a delay while acquiring BEGIN IMMEDIATE or after writing the stop.
+        # Model a delay while acquiring the write lock or after writing the stop.
         for samples in ((1.4,), (1.1, 1.4), (0.9,), (2.1,)):
             with (
                 self.subTest(samples=samples),

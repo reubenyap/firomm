@@ -12,7 +12,7 @@ from firomm import trading
 from firomm.execution import TradingError, outstanding, pending
 from firomm.trading import Session, preview
 from firomm.vault import Entry
-from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, report
+from tests.test_trading import BOOK, LIMITS, MANUAL, RANGE, fills, price_book, report
 
 PAIR = replace(RANGE, venue="MEXC", limits=LIMITS)
 EMPTY = {"buy": D(0), "sell": D(0)}
@@ -283,7 +283,7 @@ class MaintenanceTests(unittest.TestCase):
         self.client = Mock()
         self.enterContext(patch.dict(trading.CLIENTS, {"MEXC": lambda *args: self.client}))
         self.client.preflight.return_value = BOOK
-        self.client.prices.return_value = BOOK.bid, BOOK.ask
+        self.client.prices.return_value = price_book()
         self.client.submit.side_effect = report
         self.client.query.side_effect = report
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
@@ -330,7 +330,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_mexc_diagnostic_tests_the_lone_sell(self):
         self.client.preflight.return_value = replace(BOOK, total_firo=D(116), firo=D(116))
         plan = replace(PAIR, target_firo=D(80), one_sided=True)
-        result = trading.diagnose(self.entry, self.stop, plan)
+        result = trading.diagnose(self.client, self.client.preflight(), self.stop, plan)
         self.client.test_order.assert_called_once()
         self.assertEqual(self.client.test_order.call_args.args[0].side, "sell")
         self.assertIn("Test accepted for sell", result)
@@ -592,7 +592,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(self.now, 10)
             self.assertEqual(rules, BOOK.rules)
             self.stop.set()
-            return BOOK.bid, BOOK.ask
+            return price_book()
 
         def delay():
             self.assertEqual(self.now, 0)
@@ -616,7 +616,7 @@ class MaintenanceTests(unittest.TestCase):
         # The two FIRO bought at .5445 take the position through it.
         self.client.query.side_effect = lambda t: report(t, 2)
         self.client.cancel.side_effect = lambda t: report(t, 2 if t.side == "buy" else 0, terminal=True)
-        self.client.prices.return_value = D(".45"), D(".55")
+        self.client.prices.return_value = price_book(".45", ".55")
         session = self.session()
         with self.assertRaisesRegex(TradingError, "Daily loss"):
             session.run()

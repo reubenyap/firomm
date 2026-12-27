@@ -11,6 +11,8 @@ build/
 *.csv
 *.firovault
 real-drafts.json
+real-presets.json
+real-preferences.json
 .firomm-drafts-*.tmp
 .firomm-vault-*.tmp
 backup.tmp

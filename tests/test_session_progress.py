@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from firomm import live_limits, trading
 from firomm.execution import TradingError, outstanding
 from firomm.vault import Entry
-from tests.test_trading import BOOK, MANUAL, RANGE, fills, report
+from tests.test_trading import BOOK, MANUAL, RANGE, fills, price_book, report
 
 
 class SessionProgressTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class SessionProgressTests(unittest.TestCase):
         self.client.preflight.return_value = BOOK
         self.client.submit.side_effect = self.client.query.side_effect = report
         self.client.fills.side_effect = fills
-        self.client.prices.return_value = BOOK.bid, BOOK.ask
+        self.client.prices.return_value = price_book()
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
 
     def wait(self, seconds):
@@ -99,6 +99,60 @@ class SessionProgressTests(unittest.TestCase):
         self.assertEqual(next(u.turnover for u in self.updates if u.exposure), cost)
         last = self.updates[-1]
         self.assertEqual((last.bought, last.sold, last.turnover), (0, MANUAL.total, 2 * cost))
+
+    def test_resting_limit_refreshes_book_independently_of_the_account(self):
+        books = [
+            price_book(D(".55") + i * D(".01"), D(".56") + i * D(".01"), at=22000 + i * 12000)
+            for i in range(4)
+        ]
+        self.client.prices.side_effect = books
+        self.run_plan(MANUAL)
+        samples = {u.book.at: u.book for u in self.updates if u.book}
+        self.assertEqual(list(samples.values()), [price_book(), *books])
+        self.assertEqual({u.checked_at for u in self.updates if u.market}, {10})
+        self.assertEqual(self.updates[-1].market, BOOK)
+        self.client.preflight.assert_called_once_with()
+        self.assertEqual(self.client.prices.call_count, 4)
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once()
+
+    def test_stop_as_session_snapshot_arrives_cannot_hide_existing_loss(self):
+        live_limits.assess(self.profile, MANUAL.limits, BOOK, (), BOOK.fee, commit=True)
+        self.client.preflight.return_value = replace(BOOK, bid=D("0.44"), ask=D("0.4402"))
+
+        def stop_on_account(update):
+            if update.market:
+                self.stop.set()
+
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            self.run_plan(MANUAL, stop_on_account)
+        self.client.submit.assert_not_called()
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            trading.preview(MANUAL, BOOK, self.profile)
+
+    def test_stop_at_second_snapshot_keeps_the_loss_and_cancels_the_first_order(self):
+        plan = replace(RANGE, venue="MEXC", lower=D("0.4"))
+        dip = replace(BOOK, bid=D("0.44"), ask=D("0.4402"))
+        self.client.preflight.side_effect = [BOOK, dip]
+
+        def stop_after_bid(update):
+            if update.market is dip:
+                self.stop.set()
+
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            self.run_plan(plan, stop_after_bid)
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once_with(self.client.submit.call_args.args[0])
+        self.assertFalse(outstanding(self.profile))
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            trading.preview(plan, BOOK, self.profile)
+
+    def test_unrelated_book_stops_the_session_and_cancels_without_publishing_it(self):
+        self.client.prices.return_value = price_book(venue="NonKYC")
+        with self.assertRaisesRegex(TradingError, "order book"):
+            self.run_plan(MANUAL)
+        self.client.cancel.assert_called_once()
+        self.assertFalse(any(u.book and u.book.venue != "MEXC" for u in self.updates))
 
     def test_session_countdown_respects_exchange_midnight(self):
         self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms - 5000)

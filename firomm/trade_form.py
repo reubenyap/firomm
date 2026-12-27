@@ -5,7 +5,7 @@ from decimal import Decimal as D
 
 from .execution import TradingError
 from .live_limits import Limits
-from .risk import BP
+from .risk import BP, accounting_precision
 
 FIELDS = {
     "total": "Total FIRO",
@@ -29,6 +29,7 @@ LIMITS = {
     "loss_usdt": "Daily loss stop (USDT)",
 }
 _OPTIONAL = ("tolerance_bp", "max_age", "target_firo", "skew_bp")
+_BUDGET = {"cash": "Buy budget (USDT)", "inventory": "Sell inventory (FIRO)"}
 
 
 class FieldError(TradingError):
@@ -64,7 +65,7 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     text = raw.strip()
     if not text and name in _OPTIONAL:
         return None
-    title = FIELDS[name] if name in FIELDS else LIMITS[name]
+    title = FIELDS.get(name) or LIMITS.get(name) or _BUDGET[name]
     if name == "total" and mode == "Two-sided range":
         title = "Total FIRO per side"
     if not text:
@@ -94,6 +95,45 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     return value
 
 
+@accounting_precision
+def budget_size(mode, fields, cash, inventory, rules=None):
+    """Convert independent spending caps to the common FIRO total, rounding down once.
+
+    Never rely on proceeds from the other side. Allow for a USDT buy fee and a
+    FIRO sell fee, even if the exchange ultimately takes fees in another asset.
+    """
+    pair = mode == "Two-sided range"
+    buy = pair or mode in ("Limit buy", "Buyback")
+    sell = pair or mode in ("Limit sell", "Liquidation")
+    if not (buy or sell):
+        raise FieldError("budget", "Choose a supported spot strategy.")
+    fee = 1 + parse_field("fee_pct", fields.get("fee_pct", ""), mode) / 100
+    key = "upper" if pair else "limit"
+    price = parse_field(key, fields.get(key, ""), mode)
+    step = rules.step if rules else D("1e-12")
+    units = []
+    if buy:
+        units.append(parse_field("cash", cash, mode) // (step * price * fee))
+    if sell:
+        units.append(parse_field("inventory", inventory, mode) // (step * fee))
+    qty = min(units) * step
+    if not qty:
+        raise FieldError("budget", f"Budget cannot cover {step:f} FIRO including fees.")
+    if qty >= 10**12:
+        raise FieldError("budget", "Reduce the budget to fit the 12-digit FIRO quantity limit.")
+    if rules:
+        if price % rules.tick:
+            raise FieldError(key, f"Use a price in multiples of {rules.tick:f} USDT.")
+        if pair and fields.get("lower") and parse_field("lower", fields["lower"], mode) % rules.tick:
+            raise FieldError("lower", f"Use a range floor in multiples of {rules.tick:f} USDT.")
+        if qty < rules.min_qty or (mode != "Liquidation" and qty * price < rules.min_value):
+            raise FieldError(
+                "budget",
+                f"Below the exchange minimum of {rules.min_qty:f} FIRO and {rules.min_value:f} USDT.",
+            )
+    return qty, qty * price * fee if buy else None, qty * fee if sell else None
+
+
 def strategy_values(mode: str, fields: dict[str, str]) -> dict:
     """Check the strategy step independently of the account limits."""
     values = {}
@@ -121,6 +161,13 @@ def strategy_values(mode: str, fields: dict[str, str]) -> dict:
     return values
 
 
+def limit_values(mode, fields):
+    limits = {name: parse_field(name, fields.get(name, ""), mode) for name in LIMITS}
+    if limits["min_firo"] >= limits["max_firo"]:
+        raise FieldError("max_firo", "Maximum FIRO held must exceed minimum FIRO held.")
+    return Limits(**limits)
+
+
 def plan_values(
     venue: str,
     mode: str,
@@ -138,10 +185,7 @@ def plan_values(
         values["one_sided"] = True
     # MEXC can test a single quote without daily limits unless inventory sizing needs them.
     if not test_order or venue != "MEXC" or "target_firo" in values:
-        limits = {name: parse_field(name, fields.get(name, ""), mode) for name in LIMITS}
-        if limits["min_firo"] >= limits["max_firo"]:
-            raise FieldError("max_firo", "Maximum FIRO held must exceed minimum FIRO held.")
-        policy = Limits(**limits)
+        policy = limit_values(mode, fields)
         if "target_firo" in values and not policy.min_firo < values["target_firo"] < policy.max_firo:
             raise FieldError("target_firo", "Set a target strictly between the two FIRO limits.")
         values["limits"] = policy

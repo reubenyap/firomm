@@ -1,6 +1,6 @@
 # FIRO/USDT venue capabilities
 
-Version 0.11.1. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
+Version 0.12.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
@@ -42,7 +42,9 @@ Feed clocks track confirmations in monotonic seconds. The MEXC reader withholds 
 
 ## Real order updates
 
-**Simple** and **Advanced** share one real-order draft and use the same venue permissions, strategy checks and limits. The [session monitor](operator.md#session-monitor) displays information from the client's existing market, account and order checks and the local journal. It makes no extra polling requests. Balances can lag order reports. Generic desktop alerts are local and depend on system support and settings. Use the exchange to verify closure and fills.
+The real setup screen has an optional [public REST order book](operator.md#public-order-book) for all three venues. These readers reuse each venue's metadata and depth validation, cancellation checks and shared request limits. Each public connection requires eligibility confirmation. The midpoint chart samples local observations. Public price samples stay in memory and cannot trigger the loss stop. The real preview and session monitor use the separate checks made by the trading client. The display keeps at most eight levels per side from each snapshot and draws up to five. Tests for the new views use synthetic data.
+
+**Simple** and **Advanced** share one real-order draft and use the same venue permissions, strategy checks and limits. The [session monitor](operator.md#session-monitor) displays information from the client's existing market, account and order checks and the local journal. It makes no extra polling requests. The book uses the timestamp of each external price check. Account balances retain the time of the last account check and can lag order reports. Generic desktop alerts are local and depend on system support and settings. Use the exchange to verify closure and fills.
 
 The optional MEXC [user data stream](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams) uses a session-specific [listen key](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/listen-key). The client requests one key, renews it every 30 minutes and attempts to delete it after order cleanup. Unrenewed keys expire after 60 minutes. The reader subscribes to [private orders](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-orders) and [private trades](https://www.mexc.com/api-docs/spot-v3/websocket-user-data-streams/spot-account-deals). A change or connection gap can prompt an early REST check. Order identity, finality and execution quantities come from signed lookups. The stream is independent of public price feeds and the read-only account snapshot.
 

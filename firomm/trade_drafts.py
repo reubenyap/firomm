@@ -62,27 +62,38 @@ def clean(raw) -> dict:
     return drafts
 
 
+def read_settings(path):
+    with local_path(Path(path)).open("rb") as file:
+        content = file.read(_MAX_FILE + 1)
+    raw = json.loads(content) if len(content) <= _MAX_FILE else None
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
+        raise ValueError("Unsupported settings file.")
+    return raw
+
+
 def load(profile) -> dict:
     """Return the saved drafts by exchange, or nothing if the file is absent or unusable."""
     try:
-        with local_path(Path(profile) / NAME).open("rb") as file:
-            content = file.read(_MAX_FILE + 1)
-        raw = json.loads(content) if len(content) <= _MAX_FILE else None
+        raw = read_settings(Path(profile) / NAME)
     except (OSError, ValueError, RecursionError):
-        return {}
-    if not isinstance(raw, dict) or raw.get("version") != 1:
         return {}
     return clean(raw.get("exchanges"))
 
 
 def save(profile, drafts) -> bool:
     """Replace the file in one step. A failure only costs the reminder, so trading carries on."""
+    return write_settings(Path(profile) / NAME, {"exchanges": clean(drafts)})
+
+
+def write_settings(path, settings) -> bool:
     staged = None
     try:
-        path = local_path(Path(profile) / NAME)
-        data = json.dumps(
-            {"version": 1, "exchanges": clean(drafts)}, separators=(",", ":"), sort_keys=True
-        ).encode("utf-8")
+        path = local_path(Path(path))
+        data = json.dumps({"version": 1, **settings}, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
+        if len(data) > _MAX_FILE:
+            return False
         candidate = path.with_name(f".firomm-drafts-{os.urandom(8).hex()}.tmp")
         # Exclusive and owner-only on POSIX, like the other files in a profile.
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)

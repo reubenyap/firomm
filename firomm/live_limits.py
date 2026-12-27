@@ -7,10 +7,13 @@ from .execution import (
     DAY_MS,
     Ledger,
     TradingError,
+    _activity_fills,
     _check_day,
     _ensure_days,
     _has_table,
     _journal,
+    _legacy_closure,
+    _orders_without_fills,
     _unresolved,
     amount,
     exchange_day,
@@ -73,37 +76,30 @@ def legacy_nonkyc_fills(profile):
     with _journal(profile) as db:
         if db is None or _last(db, ledger):
             return False
-        query = "SELECT filled FROM orders WHERE venue='NonKYC' AND terminal=1"
-        if _has_table(db, ledger.fills):
-            query += " AND NOT EXISTS (SELECT 1 FROM nonkyc_fills f WHERE f.client_id=orders.client_id)"
-        return any(D(row["filled"]) > 0 for row in db.execute(query))
+        return any(
+            D(row["filled"]) > 0 and _legacy_closure(row) for row in _orders_without_fills(db, ledger)
+        )
 
 
+@accounting_precision
 def _activity(db, ledger, day, after, *, rollover=False):
     """Count turnover on both sides. Opening balances include previously imported fills."""
     base = cash = used = ZERO
-    if _has_table(db, ledger.fills):
-        for row in db.execute(
-            f"""SELECT f.*, o.side, o.price AS limit_price
-               FROM {ledger.fills} f JOIN orders o USING(client_id)
-               WHERE f.time_ms >= ? OR f.seq > ?""",
-            (day * DAY_MS, after),
-        ):
-            if row["time_ms"] // DAY_MS > day:
-                raise TradingError(f"{ledger.venue} time precedes a recorded fill. Check the exchange.")
-            qty, fee = D(row["qty"]), D(row["fee"])
-            # A late correction since the baseline must also consume budget
-            # even if the exchange dates the fill before the UTC boundary.
-            if not rollover or row["time_ms"] >= day * DAY_MS:
-                used += qty * D(row["limit_price"])
-                if fee and row["fee_asset"] not in ("FIRO", "USDT"):
-                    raise TradingError(
-                        f"Fee in another asset. Review {ledger.venue} fees before the next UTC day."
-                    )
-            if row["seq"] > after:
-                sign = 1 if row["side"] == "buy" else -1
-                base += sign * qty - (fee if row["fee_asset"] == "FIRO" else ZERO)
-                cash -= sign * D(row["quote"]) + (fee if row["fee_asset"] == "USDT" else ZERO)
+    since = day * DAY_MS
+    for ticket, fill, seq in _activity_fills(db, ledger, since, after):
+        if fill.time_ms // DAY_MS > day:
+            raise TradingError(f"{ledger.venue} time precedes a recorded fill. Check the exchange.")
+        # Count late corrections since the baseline even if dated before midnight.
+        if not rollover or fill.time_ms >= since:
+            used += fill.qty * ticket.price
+            if fill.fee and fill.fee_asset not in ("FIRO", "USDT"):
+                raise TradingError(
+                    f"Fee in another asset. Review {ledger.venue} fees before the next UTC day."
+                )
+        if seq > after:
+            sign = 1 if ticket.side == "buy" else -1
+            base += sign * fill.qty - (fill.fee if fill.fee_asset == "FIRO" else ZERO)
+            cash -= sign * fill.quote + (fill.fee if fill.fee_asset == "USDT" else ZERO)
     return base, cash, used
 
 
@@ -343,6 +339,56 @@ class Exposure:
         )
 
 
+def _saved_day(db, ledger, row, bid, *, consume_pending=False):
+    """Value settled holdings before accepting any new policy or order.
+
+    A diagnostic may trip the saved stop. It cannot consume a deferred mark,
+    reset the opening balance or change the operator's limits.
+    """
+    if row["stopped"] == 2:
+        raise TradingError(f"Manual closure. Verify {ledger.venue} activity before the next UTC day.")
+    if row["stopped"] != 0:
+        raise TradingError(_STOP.format(venue=ledger.venue))
+    day = row["day"]
+    prior = _limits(row)
+    opening = D(row["opening"])
+    base, cash, used = _activity(db, ledger, day, row["after_fill"])
+    firo, usdt = D(row["base"]) + base, D(row["cash"]) + cash
+    # Check a missed mark after settlement, even across a restart.
+    columns = row.keys()
+    if "pending_bid" in columns and row["pending_bid"] is not None:
+        if _unresolved(db):
+            raise TradingError(f"Resolve pending {ledger.venue} orders before checking the loss stop.")
+        prior_bid = D(row["pending_bid"])
+        if not amount(prior_bid):
+            raise TradingError(f"Invalid saved {ledger.venue} bid. Check the real order journal.")
+        bid = min(bid, prior_bid)
+        if consume_pending:
+            db.execute(f"UPDATE {ledger.days} SET pending_bid=NULL WHERE day=?", (day,))
+    # Missing or lagging account totals must not hide a loss on settled holdings.
+    if usdt + firo * bid <= opening - prior.loss_usdt:
+        db.execute(f"UPDATE {ledger.days} SET stopped=1 WHERE day=?", (day,))
+        # Persist the stop before raising. No proposed limit has been written.
+        db.commit()
+        raise TradingError(_STOP.format(venue=ledger.venue))
+    return prior, opening, firo, usdt, used
+
+
+@accounting_precision
+def check_saved_stop(profile, market, *, venue):
+    """Apply an authenticated setup check to an existing UTC day only."""
+    ledger = Ledger(venue)
+    day = exchange_day(market.server_ms)
+    with _journal(profile) as db:
+        if db is None:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        _check_day(db, ledger, day)
+        row = _last(db, ledger)
+        if row and row["day"] == day:
+            _saved_day(db, ledger, row, market.bid)
+
+
 @accounting_precision
 def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC"):
     """Only confirmed sessions may set a daily baseline or change limits."""
@@ -359,58 +405,26 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
         row = _last(db, ledger)
         _check_day(db, ledger, day)
         new_day = not row or day != row["day"]
-        bid = market.bid
         if new_day:
             firo, usdt = _totals(market, ledger)
             used = _rollover(db, ledger, day, (firo, usdt))
             after = _sequence(db, ledger)
             opening = usdt + firo * market.bid
         else:
-            if row["stopped"] == 2:
-                raise TradingError(
-                    f"Manual closure. Verify {ledger.venue} activity before the next UTC day."
-                )
-            if row["stopped"] != 0:
-                raise TradingError(_STOP.format(venue=ledger.venue))
-            prior = _limits(row)
-            after = row["after_fill"]
-            opening = D(row["opening"])
-            base, cash, used = _activity(db, ledger, day, after)
-            firo, usdt = D(row["base"]) + base, D(row["cash"]) + cash
-            # Cancellation or settlement may have been interrupted. Before any
-            # new orders, value the reconciled holdings at the missed mark too.
-            columns = row.keys()
-            if "pending_bid" in columns and row["pending_bid"] is not None:
-                if _unresolved(db):
-                    raise TradingError(
-                        f"Resolve pending {ledger.venue} orders before checking the loss stop."
-                    )
-                prior_bid = D(row["pending_bid"])
-                if not amount(prior_bid):
-                    raise TradingError(
-                        f"Invalid saved {ledger.venue} bid. Check the real order journal."
-                    )
-                bid = min(bid, prior_bid)
-                db.execute(f"UPDATE {ledger.days} SET pending_bid=NULL WHERE day=?", (day,))
-        # A missing or lagging balance cannot hide a loss on settled holdings.
-        # Still require both account totals before authorizing any order.
-        breached = not new_day and usdt + firo * bid <= opening - prior.loss_usdt
-        if breached:
-            limits = prior
-        elif not new_day and _totals(market, ledger) != (firo, usdt):
-            raise TradingError(
-                f"{ledger.venue} balances differ from recorded fills. Review trades and transfers."
+            prior, opening, firo, usdt, used = _saved_day(
+                db, ledger, row, market.bid, consume_pending=True
             )
-        elif not new_day and not limits.tighter_than(prior):
-            raise TradingError(f"{ledger.venue} limits can only be tightened until midnight UTC.")
+            after = row["after_fill"]
+            if _totals(market, ledger) != (firo, usdt):
+                raise TradingError(
+                    f"{ledger.venue} balances differ from recorded fills. Review trades and transfers."
+                )
+            if not limits.tighter_than(prior):
+                raise TradingError(f"{ledger.venue} limits can only be tightened until midnight UTC.")
         exposure = Exposure(day, limits, opening, firo, usdt, used, orders, rate, venue)
-        if breached:
-            # Persist the observed stop before raising, even during a preview.
-            db.execute(f"UPDATE {ledger.days} SET stopped=1 WHERE day=?", (day,))
-        else:
-            # Never lock in a proposed policy which the order cannot satisfy.
-            exposure.check(market.bid)
-        if commit and not breached:
+        # Never lock in a proposed policy which the order cannot satisfy.
+        exposure.check(market.bid)
+        if commit:
             db.execute(
                 f"""INSERT INTO {ledger.days}(day,floor,cap,daily,loss,opening,base,cash,after_fill)
                    VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET
@@ -427,6 +441,4 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
                     after,
                 ),
             )
-    if breached:
-        raise TradingError(_STOP.format(venue=ledger.venue))
     return exposure

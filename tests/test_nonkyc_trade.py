@@ -119,6 +119,8 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual((market.firo, market.usdt, market.fee), (D(30), D(50), D("0.002")))
         self.assertEqual((market.total_firo, market.total_usdt, market.server_ms), (32, 51, EPOCH))
         self.assertEqual((market.bid_qty, market.ask_qty), (D(100), D(10)))
+        self.assertEqual(market.depth.bids[1], (D(".54"), D(1)))
+        self.assertEqual(market.depth.valid_until, 22_000)
         padded = replace(BUY, price=D("0.5500000000"), qty=D("3.00000000"))
         self.assertEqual(self.client.submit(padded), Report(ORDER["id"], D(0), False, "New"))
         self.assertTrue(self.client.post_attempted)
@@ -186,7 +188,9 @@ class NonKycTradeTests(unittest.TestCase):
 
     def test_public_prices_do_not_authorize_orders(self):
         self.replies(TIME, INFO, BOOK)
-        self.assertEqual(self.client.prices(), (D("0.54999"), D("0.56")))
+        book = self.client.prices()
+        self.assertEqual(book.at, 20_000)
+        self.assertEqual((book.bids[0][0], book.asks[0][0]), (D("0.54999"), D("0.56")))
         with self.assertRaises(api.NonKycError):
             self.client.submit(BUY)
         self.assertEqual(len(self.conn.request.call_args_list), 3)
@@ -708,6 +712,31 @@ class NonKycTradeTests(unittest.TestCase):
         trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertFalse(outstanding(profile))
 
+    def test_invalid_summary_cannot_hide_trades_for_the_verified_order(self):
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        trades = [dict(TRADE, id=f"trade-{n}", orderid=ORDER["id"]) for n in range(2)]
+        for change in (
+            {"isActive": True},
+            {"status": "Invalid"},
+            {"remainQuantity": "1"},
+            {"executedQuantity": None},
+        ):
+            with self.subTest(change=change):
+                profile = self.reserve_bid()
+                self.replies(TIME, closed, TIME, dict(closed, **change, trades=trades))
+                with self.assertRaises(TradingError):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                saved = last_report(profile, BUY)
+                self.assertEqual((saved.filled, saved.quote, saved.terminal), (2, D("1.08"), False))
+                self.replies(TIME, dict(closed, trades=trades[:1]))
+                with self.assertRaises(TradingError):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertEqual(last_report(profile, BUY).filled, 2)
+                final = dict(closed, executedQuantity="2", remainQuantity="1")
+                self.replies(TIME, final, TIME, dict(final, trades=trades))
+                trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertFalse(outstanding(profile) or self.writes())
+
     def test_extra_trade_keeps_higher_quantity_despite_stale_order_total(self):
         profile = self.reserve_bid()
         closed = dict(ORDER, status="Cancelled", isActive=False)
@@ -722,6 +751,38 @@ class NonKycTradeTests(unittest.TestCase):
         self.replies(TIME, dict(FILLED, trades=both))
         trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertFalse(outstanding(profile))
+
+    def test_damaged_trade_list_cannot_hide_later_distinct_executions(self):
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        second = dict(TRADE, id="trade-02")
+        for trades in (
+            [{}, TRADE, second],
+            [TRADE, TRADE, second],
+            [TRADE, *([second] * 1000)],
+            [dict(TRADE, id="foreign", orderid="other"), TRADE, second],
+            [TRADE, dict(TRADE, id="invalid", alternateFeeAsset="unknown"), second],
+        ):
+            with self.subTest(sample=trades[:3]):
+                profile = self.reserve_bid()
+                self.replies(TIME, closed, TIME, dict(closed, trades=trades))
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                saved = last_report(profile, BUY)
+                self.assertEqual((saved.filled, saved.quote), (2, D("1.08")))
+                self.assertNotIn("USDT gross", history(profile))
+                self.replies(TIME, dict(closed, trades=[TRADE]))
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertEqual(last_report(profile, BUY), saved)
+                final = dict(closed, executedQuantity="2", remainQuantity="1")
+                # Matching totals cannot make an invalid trade list settle.
+                self.replies(TIME, dict(final, trades=trades))
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.replies(TIME, dict(final, trades=[TRADE, second]))
+                trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertFalse(outstanding(profile))
+                self.assertIn("1.08 USDT gross", history(profile))
 
     def test_active_execution_after_final_report_requires_order_lookup_and_allows_cancel(self):
         for qty in (1, 2):
@@ -881,6 +942,66 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaisesRegex(api.NonKycError, "Cooldown"):
             self.client.cancel(BUY)
         self.assertEqual(len(self.conn.request.call_args_list), 3)
+
+    def test_disputed_active_remainder_still_gets_one_exact_cancel(self):
+        for status, ack in (("Active", ACK), ("New", TimeoutError())):
+            with self.subTest(status=status):
+                profile = self.reserve_bid()
+                self.replies(TIME, dict(ORDER, status=status), ack)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+                self.assertNotIn("No cancellation request", str(caught.exception))
+                (request,) = self.writes()
+                self.assertEqual(request.args, ("POST", "/api/v2/cancelorder"))
+                self.assertEqual(
+                    json.loads(request.kwargs["body"]), {"id": ORDER["id"], "type": "standard"}
+                )
+                saved = Report(ORDER["id"], D(1), False, "Check status")
+                self.assertEqual(last_report(profile, BUY), saved)
+                closed = dict(ORDER, status="Cancelled", isActive=False)
+                self.replies(TIME, dict(closed, executedQuantity="0", remainQuantity="0"))
+                with self.assertRaises(TradingError):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertEqual(last_report(profile, BUY), saved)
+                self.replies(TIME, closed, TIME, dict(closed, trades=[TRADE]))
+                trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertFalse(outstanding(profile))
+                self.assertFalse(self.writes())
+
+    def test_disputed_cancel_requires_acknowledged_identity_and_active_remainder(self):
+        for changes in (
+            {"id": "other"},
+            {"userProvidedId": "other"},
+            {"quantity": "4"},
+            {"status": "Unknown"},
+            {"status": "Filled"},
+            {"isActive": False},
+            {"isActive": 1},
+            {"remainQuantity": "3"},
+            {"executedQuantity": "4"},
+            None,
+        ):
+            with self.subTest(changes=changes):
+                if changes is None:
+                    profile = Path(self.enterContext(TemporaryDirectory()))
+                    reserve(profile, BUY, self.entry.key)
+                else:
+                    profile = self.reserve_bid()
+                self.replies(TIME, dict(dict(ORDER, status="Active"), **(changes or {})))
+                with self.assertRaisesRegex(
+                    TradingError, "No cancellation request was sent for the buy"
+                ):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+                self.assertFalse(self.writes())
+                self.assertEqual(outstanding(profile), (BUY,))
+
+    def test_disputed_final_lookup_does_not_repeat_cancellation(self):
+        profile = self.reserve_bid()
+        self.replies(TIME, ORDER, ACK, dict(ORDER, status="Active"))
+        with self.assertRaises(TradingError):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        self.assertEqual(len(self.writes()), 1)
+        self.assertEqual(last_report(profile, BUY), Report(ORDER["id"], D(1), False, "Check status"))
 
     def test_unrelated_or_invalid_order_blocks_cancel(self):
         for field, value in (

@@ -39,6 +39,9 @@ from .key_dialog import KeyDialog
 from .mexc_dialog import AccountDialog
 from .model import LIVE_VENUES, TEMPLATES, VENUES, Command, Config, Table, preset
 from .trade_dialog import TradeDialog
+from .trade_drafts import write_settings
+from .trade_market import feed_prompt
+from .trade_presets import PREFERENCES, preferences
 from .venues import CAPABILITIES
 from .worker import Worker
 
@@ -828,6 +831,7 @@ class Window(QMainWindow):
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
         self.last_trading_venue = None
+        self.advanced_trading = False
         self.feed_source.currentIndexChanged.connect(self.enable_trading)
         self.feed_source.currentIndexChanged.connect(self.clear_trading_venue)
         self.feed_source.setToolTip(
@@ -882,6 +886,8 @@ class Window(QMainWindow):
             self.real_dialog.halt()
             event.ignore()
             return
+        if self.view and self.view.status != "Error" and self.journal_ok:
+            self.save_display()
         QApplication.instance().removeEventFilter(self)
         self.timer.stop()
         self.beat.stop()
@@ -896,27 +902,7 @@ class Window(QMainWindow):
             self.worker.send(Command("disconnect"))
             return
         venue = self.feed_source.currentText()
-        compare = venue == "Compare"
-        sources = "MEXC and NonKYC" if compare else venue
-        purpose = (
-            "Compare shows estimated routes only. It cannot read accounts or place orders."
-            if compare
-            else "Orders and balances on the desk are simulated."
-        )
-        exclusions = (
-            "Malaysia and all other restricted locations"
-            if venue != "NonKYC"
-            else "all restricted locations"
-        )
-        permission = "compare these feeds" if compare else "use this feed"
-        if self.confirm(
-            f"Connect to {sources} for public FIRO/USDT prices? No API key is needed. "
-            f"{purpose}\n\n"
-            f"I confirm that I am eligible and outside {exclusions}. "
-            f"I have permission to {permission} in this app under the current terms of {sources}. "
-            "I will not record or redistribute the data.\n\n"
-            "If unsure, choose No. This consent applies only to this connection."
-        ):
+        if self.confirm(feed_prompt(venue, paper=True)):
             self.worker.send(Command("connect", path=venue))
 
     def read_account(self):
@@ -954,6 +940,35 @@ class Window(QMainWindow):
 
     def clear_trading_venue(self):
         self.last_trading_venue = None
+
+    def restore_display(self):
+        prefs = preferences(self.worker.profile)
+        self.last_trading_venue = prefs.get("venue")
+        self.advanced_trading = prefs.get("advanced", False)
+        if rect := prefs.get("window"):
+            x, y, w, h = rect
+            for screen in QApplication.screens():
+                area = screen.availableGeometry()
+                if area.contains(x, y) and 720 <= w <= area.width() and 480 <= h <= area.height():
+                    self.resize(w, h)
+                    self.move(min(x, area.right() - w + 1), min(y, area.bottom() - h + 1))
+                    break
+
+    def save_display(self):
+        if self.real_dialog and not self.unresolved:
+            self.last_trading_venue = self.real_dialog.venue
+            self.advanced_trading = self.real_dialog.setup.advanced.isChecked()
+        geometry = (
+            self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
+        )
+        write_settings(
+            self.worker.profile / PREFERENCES,
+            {
+                "venue": self.last_trading_venue,
+                "advanced": self.advanced_trading,
+                "window": [self.x(), self.y(), geometry.width(), geometry.height()],
+            },
+        )
 
     def enable_trading(self):
         self.real.setEnabled(
@@ -1005,6 +1020,9 @@ class Window(QMainWindow):
                 if dialog.venue in LIVE_VENUES:
                     self.feed_source.setCurrentText(dialog.venue)
                 self.last_trading_venue = dialog.venue
+                self.advanced_trading = dialog.setup.advanced.isChecked()
+                if not self.worker.failed.is_set():
+                    self.save_display()
             dialog.deleteLater()
             if self.view.status != "Error":
                 self.check_real_orders()
@@ -1061,6 +1079,7 @@ class Window(QMainWindow):
         previous, self.view = self.view, view
         self.show_feed(view, previous)
         if not previous and view.status != "Error":
+            self.restore_display()
             self.check_real_orders()
         self.enable_trading()
         if not previous:

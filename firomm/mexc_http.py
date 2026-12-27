@@ -72,18 +72,24 @@ def _budget(weight):
         _recent.append((now, weight))
 
 
-def depth_delay():
-    """Wait only for local capacity after both quotes have been settled."""
+def depth_delay(*, display=False):
+    """Return local capacity delay, giving trading and cancellations priority."""
     with _lock:
         now = time.monotonic()
         if now < _retry_at:
             raise _paused(now)
         needed = _PUBLIC["depth"][1]
+        capacity = _CAPACITY
+        if display:
+            # Two full public snapshots fit per window. Leave the remaining
+            # capacity for preflight, status, cancellations and fill history.
+            needed += _PUBLIC["defaultSymbols"][1] + _PUBLIC["exchangeInfo"][1]
+            capacity = _CAPACITY // 3
         for at, weight in reversed(_recent):
             if at <= now - _WINDOW:
                 break
             needed += weight
-            if needed > _CAPACITY:
+            if needed > capacity:
                 return at + _WINDOW - now
         return 0
 
