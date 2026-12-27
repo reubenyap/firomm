@@ -251,6 +251,15 @@ class SessionTests(unittest.TestCase):
     def session(self, plan):
         return Session(self.profile, self.entry, plan, self.stop, Mock())
 
+    def test_missing_exposure_prevents_any_order(self):
+        with (
+            patch.object(trading.live_limits, "assess", return_value=None),
+            self.assertRaisesRegex(TradingError, "Cannot confirm daily limits"),
+        ):
+            self.session(MANUAL).run()
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+        self.assertFalse(history(self.profile))
+
     def test_partial_firo_fee_over_ceiling_starts_cleanup_at_first_poll(self):
         client = self.clients["MEXC"].return_value
         client.query.side_effect = lambda ticket: report(ticket, 1)

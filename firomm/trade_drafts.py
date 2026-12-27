@@ -17,7 +17,7 @@ from .venues import local_path
 
 NAME = "real-drafts.json"
 _MAX_FILE = 64 * 1024
-_NUMBER = re.compile(r"[0-9.]{1,28}")
+_NUMBER = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
 
 def _fields(mode):
@@ -33,7 +33,7 @@ def _texts(raw, names):
     return {
         name: text
         for name in names
-        if isinstance(text := raw.get(name), str) and _NUMBER.fullmatch(text)
+        if isinstance(text := raw.get(name), str) and len(text) <= 28 and _NUMBER.fullmatch(text)
     }
 
 
@@ -83,14 +83,16 @@ def save(profile, drafts) -> bool:
         data = json.dumps(
             {"version": 1, "exchanges": clean(drafts)}, separators=(",", ":"), sort_keys=True
         ).encode("utf-8")
-        staged = path.with_name(f".firomm-drafts-{os.urandom(8).hex()}.tmp")
+        candidate = path.with_name(f".firomm-drafts-{os.urandom(8).hex()}.tmp")
         # Exclusive and owner-only on POSIX, like the other files in a profile.
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(staged, flags, 0o600), "wb") as file:
+        with os.fdopen(os.open(candidate, flags, 0o600), "wb") as file:
+            staged = candidate
             file.write(data)
             file.flush()
             os.fsync(file.fileno())
         os.replace(staged, path)
+        staged = None
         return True
     except (OSError, ValueError):
         return False

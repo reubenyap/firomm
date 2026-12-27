@@ -623,6 +623,10 @@ def check_trade_totals(profile, ticket, report, trades, *, changed=False):
             quote=gross if more else report.quote,
             fee=paid,
         )
+        if ticket.venue == "MEXC":
+            # MEXC normally retries fills from the saved final report alone.
+            # Contradictory trades require a fresh order lookup as well.
+            evidence = replace(evidence, terminal=False, status="Check status")
         reconcile(profile, ticket, evidence)
     return (
         qty == report.filled
@@ -656,7 +660,13 @@ def reconcile(profile, ticket, report, *, fills=None):
         changed_final = was_closed and (not report.terminal or report.filled != previous_qty)
         fee_basis = report.filled
         if changed_final or regressed:
-            if fills is not None or ticket.venue not in ("Biconomy", "NonKYC"):
+            stronger_bound = (
+                ticket.venue == "MEXC"
+                and not report.terminal
+                and report.status == "Check status"
+                and report.filled > previous_qty
+            )
+            if fills is not None or (ticket.venue not in ("Biconomy", "NonKYC") and not stronger_bound):
                 raise TradingError(f"{ticket.venue} changed a final order. Check the exchange.")
             # Closure is uncertain as soon as the same order reappears open,
             # even when its quantity lags. Preserve the higher quantity and

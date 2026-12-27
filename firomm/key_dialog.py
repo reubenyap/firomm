@@ -1,5 +1,6 @@
 """Edit local API keys. Check unresolved orders before changing a trading key."""
 
+import time
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
@@ -62,6 +63,37 @@ def _field(name):
     field.setDragEnabled(False)
     field.setAcceptDrops(False)
     return field
+
+
+class _IdleTimer(QTimer):
+    """Check the deadline before accepting input or results queued ahead of Qt's timeout."""
+
+    def __init__(self, parent):
+        super().__init__(parent, interval=60_000, singleShot=True)
+        self._started = None
+        self.timeout.connect(self.clear)
+
+    def clear(self):
+        self.stop()
+        self._started = None
+
+    def expired(self):
+        if self._started is None:
+            return False
+        start, wall = self._started
+        elapsed = time.monotonic() - start
+        # One clock may pause during sleep. Use the same tolerance as the trading screen.
+        if 0 <= elapsed < self.interval() / 1000 and abs(time.time() - wall - elapsed) <= 3:
+            return False
+        self.timeout.emit()
+        return True
+
+    def refresh(self):
+        if self.expired():
+            return False
+        self._started = time.monotonic(), time.time()
+        self.start(60_000)
+        return True
 
 
 class KeyDialog(QDialog):
@@ -179,14 +211,16 @@ class KeyDialog(QDialog):
         layout.addLayout(bottom)
         for btn in self.findChildren(QPushButton):
             btn.setAutoDefault(False)
-        self.timeout = QTimer(self, interval=60000, singleShot=True)
+        self.timeout = _IdleTimer(self)
         self.timeout.timeout.connect(self.lock)
         for field in (self.phrase, self.confirm, self.key, self.secret):
-            field.textEdited.connect(lambda: self.timeout.start())
+            field.textEdited.connect(self.timeout.refresh)
         self.setMinimumWidth(max(520, self.minimumSizeHint().width()))
         self.lock()
 
     def mask(self, hidden=True):
+        if not hidden and (not self.vault.unlocked or self.timeout.expired()):
+            return
         for field in (self.key, self.secret):
             field.setEnabled(hidden)
             field.setEchoMode(QLineEdit.Password if hidden else QLineEdit.Normal)
@@ -201,7 +235,7 @@ class KeyDialog(QDialog):
 
     def lock(self):
         self.cancel_check()
-        self.timeout.stop()
+        self.timeout.clear()
         self.permission.setChecked(False)
         self.heading.setText("1 of 2   /   Unlock API keys")
         self.info.setText(
@@ -245,7 +279,7 @@ class KeyDialog(QDialog):
             self.open_vault()
 
     def open_vault(self):
-        if not self.unlock.isEnabled() or self.vault.unlocked:
+        if not self.unlock.isEnabled() or self.vault.unlocked or self.timeout.expired():
             return
         try:
             if self.creating and normalize("NFC", self.phrase.text()) != normalize(
@@ -273,7 +307,7 @@ class KeyDialog(QDialog):
         self.load()
 
     def load(self):
-        if not self.vault.unlocked:
+        if not self.vault.unlocked or not self.timeout.refresh():
             return
         self.cancel_check()
         self.mask()
@@ -302,7 +336,6 @@ class KeyDialog(QDialog):
         self.remove.setVisible(bool(entry))
         self.save.setVisible(not legacy)
         self.status.setText("Saved entry" if entry else "No key saved for this exchange.")
-        self.timeout.start()
 
     def _edited(self):
         self.permission.setChecked(False)
@@ -312,7 +345,7 @@ class KeyDialog(QDialog):
             self.save.setText("Check saved key" if same else "Check and save")
 
     def commit(self, delete, *, checked=None):
-        if not self.vault.unlocked or self._check:
+        if not self.vault.unlocked or self._check or self.timeout.expired():
             return
         slot = self.venue.currentData()
         try:
@@ -328,6 +361,9 @@ class KeyDialog(QDialog):
                 and (delete or order not in outstanding(self.profile, entry.key))
             ):
                 raise VaultError("Resolve the order in Real trading before changing this key.")
+            # The journal may have blocked while checking outstanding orders.
+            if self.timeout.expired():
+                return
             if delete:
                 self.vault.remove(slot)
                 self.last_saved = None
@@ -375,7 +411,7 @@ class KeyDialog(QDialog):
         self.poll.start()
 
     def receive(self):
-        if not self._check:
+        if not self._check or self.timeout.expired():
             return
         try:
             slot, entry, error = self._check[1].get_nowait()

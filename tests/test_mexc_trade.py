@@ -462,6 +462,36 @@ class TradingTests(unittest.TestCase):
             self.client.submit(BUY)
         self.assertFalse(self.writes())
 
+    def test_rejected_first_ticket_does_not_set_or_tighten_daily_limits(self):
+        self.row["maxQuoteAmount"] = "5"  # The proposed 10 FIRO bid exceeds this.
+        plan = self.range_plan()
+        for previous in (None, replace(plan.limits, daily_usdt=D(150))):
+            with self.subTest(previous=previous), TemporaryDirectory() as temp:
+                profile = Path(temp)
+                if previous:
+                    market = self.client.preflight()
+                    live_limits.assess(profile, previous, market, (), market.fee, commit=True)
+                api._recent.clear()
+                session = Session(profile, self.entry, plan, self.cancelled, lambda _: None)
+                with self.assertRaisesRegex(MexcError, "price or value"):
+                    session.run()
+                self.assertEqual(live_limits.saved(profile), previous)
+                self.assertFalse(history(profile))
+                self.assertFalse(self.writes())
+
+    def test_rejected_first_ticket_still_latches_a_saved_loss_stop(self):
+        self.row["maxQuoteAmount"] = "5"
+        plan = self.range_plan()
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        # At 104 FIRO the fall from 0.60 to 0.5499 exceeds the 5 USDT stop.
+        opening = replace(self.client.preflight(), bid=D(".60"), ask=D(".61"))
+        live_limits.assess(profile, plan.limits, opening, (), opening.fee, commit=True)
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            Session(profile, self.entry, plan, self.cancelled, lambda _: None).run()
+        with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+            live_limits.assess(profile, plan.limits, opening, (), opening.fee)
+        self.assertFalse(self.writes())
+
     def test_bid_multiplier_only_caps_regular_limit_buys(self):
         self.data["ticker/price"]["price"] = "0.44"
         self.client.preflight()

@@ -11,6 +11,8 @@ from time import monotonic, sleep
 from unittest.mock import ANY, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit
 
 from firomm.execution import Report, Ticket, TradingError, new_id, reconcile, reserve
@@ -101,6 +103,65 @@ class TradingKeyTests(unittest.TestCase):
         dialog.phrase.setText(self.phrase)
         dialog.unlock.click()
         self.assertTrue(dialog.save.isVisible() and dialog.key.text() and dialog.secret.text())
+
+    def test_overdue_editor_input_cannot_reveal_change_or_reuse_a_key(self):
+        self.vault.save("MEXC trading", Entry(sample(), sample()))
+        original = self.vault.path.read_bytes()
+        with patch("firomm.key_dialog.time") as clock:
+            clock.monotonic.return_value = clock.time.return_value = 0
+            d = self.editor("MEXC trading", "REAL")
+            for action in (
+                d.show_values.click,
+                lambda: QTest.keyClick(d.secret, Qt.Key_A),
+                d.save.click,
+                d.remove.click,
+                lambda: d.venue.setCurrentText("NonKYC trading"),
+            ):
+                d.authorize.setChecked(True)
+                # Input arrives before Qt can deliver the timeout.
+                clock.monotonic.return_value += 60
+                clock.time.return_value += 60
+                action()
+                self.assertFalse(d.vault.unlocked or d.secret.text() or d.key.text())
+                self.assertEqual(d.secret.echoMode(), QLineEdit.Password)
+                self.assertFalse(d.authorize.isChecked() or d.timeout.isActive())
+                d.phrase.setText(self.phrase)
+                d.unlock.click()
+                self.assertTrue(d.vault.unlocked)
+        self.check.assert_not_called()
+        self.assertEqual(self.vault.path.read_bytes(), original)
+
+    def test_sleep_discards_a_queued_success_before_saving(self):
+        with patch("firomm.key_dialog.time") as clock, patch("firomm.key_dialog.Thread"):
+            clock.monotonic.return_value = clock.time.return_value = 0
+            d = self.editor("MEXC trading", "REAL")
+            entry = Entry(sample(), sample())
+            d.key.setText(entry.key)
+            d.secret.setText(entry.secret)
+            d.save.click()
+            cancelled, results = d._check
+            results.put(("MEXC trading", entry, ""))
+            clock.time.return_value += 120
+            d.receive()
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse(d.vault.unlocked or d.secret.text() or d.key.text())
+            self.assertFalse(self.vault.path.exists())
+
+    def test_expiry_during_journal_check_prevents_deletion(self):
+        self.vault.save("MEXC trading", Entry(sample(), sample()))
+        original = self.vault.path.read_bytes()
+        with patch("firomm.key_dialog.time") as clock:
+            clock.monotonic.return_value = clock.time.return_value = 0
+            d = self.editor("MEXC trading", "REAL")
+            d.authorize.setChecked(True)
+
+            def delayed_check(profile):
+                clock.monotonic.return_value = clock.time.return_value = 61
+
+            with patch("firomm.key_dialog.pending", side_effect=delayed_check):
+                d.remove.click()
+            self.assertFalse(d.vault.unlocked or d.authorize.isChecked())
+            self.assertEqual(self.vault.path.read_bytes(), original)
 
     def test_slot_selection_and_unresolved_order_protection(self):
         read = Entry(sample(), sample())

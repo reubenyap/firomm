@@ -77,6 +77,36 @@ class AccountDialogTests(unittest.TestCase):
             self.assertEqual(table.rowCount(), 0)
         self.assertFalse(d.status.text())
 
+    def test_unsubmitted_passphrase_expires_and_late_read_is_rejected(self):
+        d = self.dialog
+        d.phrase.setText(self.phrase)
+        d.timeout.start(5)
+        self.wait(lambda: not d.isVisible())
+        self.assertFalse(d.phrase.text())
+        with patch("firomm.key_dialog.time") as clock, patch("firomm.mexc_dialog.Thread") as reader:
+            clock.monotonic.return_value = clock.time.return_value = 0
+            d.show()
+            d.phrase.setText(self.phrase)
+            clock.time.return_value += 90
+            d.read.click()
+            reader.assert_not_called()
+            self.assertFalse(d.isVisible() or d.phrase.text())
+
+    def test_overdue_snapshot_cannot_restart_the_timeout(self):
+        d = self.dialog
+        d.hide()
+        with patch("firomm.key_dialog.time") as clock, patch("firomm.mexc_dialog.Thread"):
+            clock.monotonic.return_value = clock.time.return_value = 0
+            d.show()
+            d.phrase.setText(self.phrase)
+            d.read.click()
+            self.assertTrue(d.poller.isActive())
+            d.result.put("Late response")
+            clock.monotonic.return_value = clock.time.return_value = 60
+            d.receive()
+            self.assertTrue(d.cancelled.is_set())
+            self.assertFalse(d.isVisible() or d.status.text() or d.poller.isActive())
+
     def test_failed_reader_start_allows_another_confirmed_attempt(self):
         vault = Vault(self.profile)
         vault.unlock(self.phrase)

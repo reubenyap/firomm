@@ -259,6 +259,7 @@ class TradeDialogTests(unittest.TestCase):
         self.unlock(d, d.preview)
         self.wait(d.start.isVisible)
         self.assertFalse(d.setup.isVisible() or d.access.isVisible())
+        self.assertTrue(d.lock_now.isVisible())
         self.assertIn("Confirm in", d.clock.text())
         self.assertIn("Range 0.95 to 1.07 USDT", d.dashboard.summary.text())
         self.assertIn("TRADE MEXC", d.consent.text())
@@ -296,6 +297,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Bought 1 FIRO at 0.99 USDT on average", d.dashboard.summary.text())
         self.assertIn("Fees paid 0.00099 USDT", d.dashboard.summary.text())
         self.assertTrue(d.return_button.isVisible())
+        self.assertTrue(d.lock_now.isVisible())
         d.return_button.click()
         self.assertTrue(d.setup.isVisible() and d.preview.isVisible())
         self.assertFalse(d.phrase.text() or d.confirm.text())
@@ -468,6 +470,8 @@ class TradeDialogTests(unittest.TestCase):
             edit()
             self.assertFalse(d.status.text())
 
+        self.assertFalse(d.fields["limit"].text())
+        d.fields["limit"].setText("1.10")
         self.unlock(d, d.test_mexc)
         self.wait(lambda: d.control is None)
         self.assertIn("verified", d.status.text())
@@ -529,6 +533,7 @@ class TradeDialogTests(unittest.TestCase):
         # The saved daily limits win over the 9999 left in the form after the preview.
         for name in trade_dialog._LIMITS:
             self.assertEqual(D(restored.fields[name].text()), getattr(limits, name))
+        restored.fields["daily_usdt"].setText("9999")
         for venue, daily in (("NonKYC", "60"), ("Biconomy", "50")):
             restored.exchange.setCurrentText(venue)
             self.assertFalse(restored.test_mexc.isVisible() or restored.test_order.isVisible())
@@ -928,9 +933,14 @@ class TradeDialogTests(unittest.TestCase):
                     self.assertIn(order_id, warning.call_args.args[2])
                     warning.return_value = QMessageBox.Yes
                     d.lock_now.click()
+                    self.assertFalse(d.confirm.text())
+                    self.assertIn(order_id, d.status.text())
+                    self.assertIn("0.001", d.status.text())
+                    d.confirm.setText(f"FEE {asset}")
                     d.external.click()
                     self.assertIsNone(d.control)
                     self.assertEqual(pending(self.profile), bid)
+                    self.assertIn(order_id, d.status.text())
                     self.unlock(d, d.external)
                     self.wait(lambda d=d: d.control is None)
                 self.assertIsNone(pending(self.profile))
@@ -1003,6 +1013,15 @@ class TradeDialogTests(unittest.TestCase):
         vault.lock()
         self.unlock(d, d.preview)
         self.assertIn("MEXC trading", d.status.text())
+        d.lock_now.click()
+        vault.unlock(self.phrase)
+        for venue in TRADING_VENUES:
+            if venue != "MEXC":
+                vault.remove(trading_slot(venue))
+        vault.lock()
+        self.unlock(d, d.unlock_button)
+        self.assertFalse(d.held.unlocked or d.key_timer.isActive() or d.lock_now.isVisible())
+        self.assertIn("No trading keys", d.status.text())
         for factory in self.clients.values():
             factory.assert_not_called()
 
@@ -1078,6 +1097,13 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(d.isVisible() or d.log.toPlainText() or d.status.text())
         self.assertFalse(d.held.unlocked or d.permission.isChecked())
 
+    def test_delayed_passphrase_timer_cannot_unlock(self):
+        d = self.dialog()
+        QTest.keyClicks(d.phrase, self.phrase)
+        with patch("firomm.key_dialog.time.monotonic", return_value=monotonic() + 61):
+            d.unlock_button.click()
+        self.assertFalse(d.phrase.text() or d.held.unlocked)
+
     def test_unconfirmed_preview_expires_even_with_a_healthy_ui(self):
         d = self.dialog()
         self.preview(d)
@@ -1108,6 +1134,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(pending(self.profile), order)
         self.assertTrue(d.held.unlocked and d.lock_now.isVisible())
         d.lock_now.click()
+        self.assertIn("Unresolved sell", d.status.text())
         self.assertFalse(d.held.unlocked or d.permission.isChecked())
         d.cancel.click()
         d.permission.setChecked(True)
@@ -1480,9 +1507,15 @@ class TradeDialogTests(unittest.TestCase):
         QTest.keyClick(d.fields["total"], Qt.Key_1)
         self.assertFalse(d.held.unlocked or d.permission.isChecked() or d.held.consent)
 
-    def test_lock_during_preflight_discards_the_late_preview(self):
+    def test_lock_during_preflight_discards_late_checks(self):
+        for name in ("suggest", "preview", "test_mexc", "test_order"):
+            with self.subTest(action=name):
+                self.check_lock_during_preflight(name)
+
+    def check_lock_during_preflight(self, name):
         d = self.dialog()
-        self.configure(d)
+        if name != "suggest":
+            self.configure(d)
         self.open_keys(d)
         client = self.clients["MEXC"].return_value
         checking, resume = Event(), Event()
@@ -1493,7 +1526,7 @@ class TradeDialogTests(unittest.TestCase):
             return client.preflight.return_value
 
         client.preflight.side_effect = delayed_market
-        d.preview.click()
+        getattr(d, name).click()
         control = d.control
         try:
             self.wait(checking.is_set)
@@ -1505,7 +1538,35 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(lambda: d.control is None or d.start.isVisible())
         self.assertIsNone(d.control)
         self.assertFalse(d.start.isVisible() or d.confirm.isVisible() or control.confirm.is_set())
+        self.assertNotIn("Free", d.status.text())
+        if name == "suggest":
+            self.assertFalse(d.fields["total"].text() or d.fields["daily_usdt"].text())
+        client.test_order.assert_not_called()
         client.submit.assert_not_called()
+        d.close()
+
+    def test_lock_discards_queued_response_and_preserves_a_confirmed_session(self):
+        d = self.dialog()
+        self.open_keys(d)
+        client = self.clients["MEXC"].return_value
+        d.test_mexc.click()
+        d.timer.stop()
+        self.wait(lambda: not d.control.events.empty())
+        d.lock_now.click()
+        d.receive()
+        self.assertIsNone(d.control)
+        self.assertNotIn("Free", d.status.text())
+
+        self.preview(d)
+        d.confirm.setText("TRADE MEXC")
+        d.start.click()
+        self.wait(lambda: client.submit.called)
+        self.assertTrue(d.lock_now.isVisible())
+        d.lock_now.click()
+        self.assertFalse(d.held.unlocked or d.control.abort.is_set())
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        client.cancel.assert_called_once()
 
     def test_confirmation_rechecks_keys_before_authorizing_balance_changes(self):
         d, client, transfer = self.balance_transfer()
@@ -1617,6 +1678,36 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(fresh.preview.isVisible())
         for factory in self.clients.values():
             factory.assert_not_called()
+
+    def test_stopping_during_the_request_wait_does_not_save_suggestions(self):
+        self.enterContext(patch.object(trade_dialog, "INTERVAL", 12))
+        d = self.dialog()
+        d.fields["minutes"].setText("3")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertTrue(d.fields["total"].text() and d.fields["daily_usdt"].text())
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        d.confirm.setText("TRADE MEXC")
+        d.start.click()
+        self.assertTrue(d.control.confirm.is_set())
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+        d.close()
+        again = self.dialog()
+        self.assertEqual(again.fields["minutes"].text(), "3")
+        self.assertFalse(again.fields["total"].text() or again.fields["daily_usdt"].text())
+
+    def test_unsaved_draft_warning_clears_after_retry(self):
+        d = self.dialog()
+        self.configure(d)
+        with patch.object(trade_drafts, "save", return_value=False):
+            d.exchange.setCurrentText("NonKYC")
+            self.assertTrue(d.draft_warning.isVisible())
+        d.exchange.setCurrentText("MEXC")
+        self.assertFalse(d.draft_warning.isVisible())
+        self.assertEqual(trade_drafts.load(self.profile)["MEXC"]["limits"]["daily_usdt"], "75")
 
     def test_generated_values_are_remembered_only_once_a_session_uses_them(self):
         d = self.dialog()
