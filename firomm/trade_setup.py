@@ -99,6 +99,7 @@ class BudgetEditor(QWidget):
         box.setSpacing(6)
         self.amounts = QFormLayout()
         self.amounts.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.amounts.setRowWrapPolicy(QFormLayout.WrapLongRows)
         box.addLayout(self.amounts)
         self.cash, self.inventory = QLineEdit(), QLineEdit()
         self.shortcut_values = {}
@@ -113,14 +114,18 @@ class BudgetEditor(QWidget):
             self.amounts.addRow(title, field)
             field.textChanged.connect(self.edited)
         self.shortcuts = QWidget()
+        self.shortcuts.setStyleSheet("QPushButton { padding: 7px 3px; }")
         row = QHBoxLayout(self.shortcuts)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
         for pct in (10, 25, 50, 75, 100):
             name = "Max" if pct == 100 else f"{pct}%"
             b = button(name, lambda _, p=pct: self.share(p))
+            # Allow the five short labels to share a narrow form even when
+            # the native Windows style suggests wider push buttons.
+            b.setMinimumWidth(50)
             b.setToolTip(f"Use {pct}% of the last checked free balance for each side.")
-            row.addWidget(b)
+            row.addWidget(b, 1)
         box.addWidget(self.shortcuts)
         self.source = label(style="muted", wrap=True)
         box.addWidget(self.source)

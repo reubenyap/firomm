@@ -197,6 +197,11 @@ class BudgetSetupTests(unittest.TestCase):
             self.assertEqual(D(b.inventory.text()), D(60) * D(fraction))
         self.app.processEvents()
         self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
+        for button in buttons:
+            self.assertGreaterEqual(
+                button.width(), button.fontMetrics().horizontalAdvance(button.text()) + 8
+            )
+            self.assertTrue(b.shortcuts.rect().contains(button.geometry()))
         b.inventory.setText("12")
         with patch("firomm.trade_setup.time.time", return_value=0):
             buttons[0].click()
