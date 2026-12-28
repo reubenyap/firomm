@@ -1,7 +1,6 @@
 """The public view has no credentials, trading callbacks or background subscription on startup."""
 
 import os
-import time
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
@@ -42,20 +41,25 @@ class MarketPanelTests(unittest.TestCase):
         self.edits = []
         panel.prices_edited.connect(self.edits.append)
         self.feed_rules = BOOK.rules
-        self.now = time.monotonic()
+        self.clock = self.enterContext(patch.object(trade_market, "time"))
+        # At this start, (now + 5.1) * 1000 falls just below 105132 ms.
+        # Timestamp each snapshot from the same clock the panel reads.
+        self.now = 100.032
+        self.advance(0)
         self.book = Book(
-            "MEXC", ((D("0.5"), D(3)), (D("0.48"), D(9))), ((D("0.52"), D(6)),), int(self.now * 1000)
+            "MEXC", ((D("0.5"), D(3)), (D("0.48"), D(9))), ((D("0.52"), D(6)),), self.book_time()
         )
         self.reader = self.enterContext(patch.object(trade_market, "read_depth", side_effect=self.read))
         self.confirm = self.enterContext(
             patch.object(QMessageBox, "question", return_value=QMessageBox.Yes)
         )
-        self.clock = self.enterContext(patch.object(trade_market, "time"))
-        self.advance(0)
 
     def advance(self, delta):
         self.clock.monotonic.return_value = self.now + delta
         self.clock.time.return_value = 1234567 + self.now + delta
+
+    def book_time(self):
+        return int(self.clock.monotonic() * 1000)
 
     def read(self, venue, cancelled, on_rules):
         on_rules(self.feed_rules)
@@ -150,7 +154,7 @@ class MarketPanelTests(unittest.TestCase):
         self.assertEqual(self.rules[-1], BOOK.rules)
         self.reader.assert_called_once()
         self.advance(5.1)
-        self.book = replace(self.book, at=self.book.at + 5100)
+        self.book = replace(self.book, at=self.book_time())
         p.tick()
         p.thread.join(2)
         p.tick()
@@ -286,7 +290,7 @@ class MarketPanelTests(unittest.TestCase):
         p.tick()
         self.assertFalse(p.presets[5].isEnabled())
         self.advance(5.1)
-        self.book = replace(self.book, at=self.book.at + 5100)
+        self.book = replace(self.book, at=self.book_time())
         p.tick()
         p.thread.join(2)
         p.tick()
