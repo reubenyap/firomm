@@ -1,6 +1,8 @@
 """Explicitly armed real trading. Keep credentials and exchange traffic off the paper worker."""
 
 import time
+from dataclasses import dataclass
+from decimal import Decimal
 from math import ceil
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
@@ -47,7 +49,7 @@ from .reads import ReadError
 from .theme import DeskHeader, restyle
 from .trade_dashboard import SessionSummary, TradeDashboard
 from .trade_form import LIMITS as _LIMITS
-from .trade_form import FieldError, field_names, limit_values, plan_values, strategy_values
+from .trade_form import FieldError, field_names, limit_values, parse_field, plan_values, strategy_values
 from .trade_history import TradeHistory, save_session
 from .trade_market import CheckedMarket, MarketPanel
 from .trade_presets import PresetDialog, preferences
@@ -58,11 +60,11 @@ from .trading import (
     INTERVAL,
     MODES,
     OPEN_WARNING,
+    IncompleteSuggestion,
     Plan,
     Session,
     balance_warning,
     diagnose,
-    preview,
     preview_details,
     resolve,
     suggest,
@@ -70,6 +72,7 @@ from .trading import (
 from .vault import Vault, VaultError, trading_slot
 
 KEY_IDLE = 300
+_BALANCE_FIELDS = {"total", "clip", "target_firo", "skew_bp", *_LIMITS}
 _INPUT = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel)
 
 
@@ -186,7 +189,17 @@ class _Control:
         self.events.put(("progress", (time.strftime("%H:%M:%S", time.gmtime()), message)))
 
 
-def _run(profile, entry, venue, plan, action, control, verification=None):
+@dataclass(frozen=True)
+class _Suggestions:
+    venue: str
+    mode: str
+    fields: dict
+    warning: str
+    refresh: bool
+    bid_quote: Decimal | None
+
+
+def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
     result = "Stopped. Check the exchange for any outstanding orders."
     try:
         if action == "fee" and venue == "Biconomy":
@@ -228,13 +241,34 @@ def _run(profile, entry, venue, plan, action, control, verification=None):
         if diagnostic:
             result = diagnose(client, market, control, plan)
             return
-        if action == "balances_read":
-            result = balance_warning(market) or (None, market)
-            return
-        if action == "suggest":
-            draft = suggest(venue, plan, market, saved(profile, venue=venue))
-            preview(draft, market)  # Check the draft without adopting the proposed limits.
-            result = (draft, market)
+        if action in ("balances_read", "suggest"):
+            if plan is None or balance_warning(market):
+                result = (None, market)
+                return
+            policy = saved(profile, venue=venue)
+            fields, warning = {}, ""
+            bid_quote = None
+            try:
+                draft = suggest(
+                    venue, plan, market, policy, entered=entered, include_target=action == "suggest"
+                )
+                _, orders, _ = preview_details(draft, market)  # No journal writes or authorization.
+                if draft.paired:
+                    bid_quote = orders[0].price
+                fields = {
+                    k: getattr(draft, k)
+                    for k in field_names(plan)
+                    if action == "suggest" or k not in _QUOTE_OPTIONS
+                }
+                fields.update(vars(draft.limits))
+            except IncompleteSuggestion as exc:
+                fields, warning = exc.fields, str(exc)
+            except (TradingError, ReadError) as exc:
+                warning = str(exc)
+            result = (
+                _Suggestions(venue, plan, fields, warning, action == "suggest", bid_quote),
+                market,
+            )
             return
         try:
             summary, tickets, risk = preview_details(plan, market, profile, dashboard=True)
@@ -506,13 +540,15 @@ class TradeDialog(QDialog):
         guide.addStretch()
         self.balances = action_button("Check balances", lambda: self.begin("balances_read"))
         self.balances.setToolTip(
-            "Read free FIRO and USDT for budget shortcuts and check the exchange's size rules."
+            "Read free funds and size rules. In Simple, fill blank Provide liquidity settings "
+            "using your chosen cap or 5% of free funds by default. Review before previewing."
         )
         guide.addWidget(self.balances)
         self.suggest = QPushButton("Suggest from balances")
         self.suggest.setAutoDefault(False)
         self.suggest.setToolTip(
-            "Read balances, fees and market depth. Draft sizes use up to 5% of free funds and 5% of the best level. Keeps your entries and saved limits. No orders are sent."
+            "Use your entered session cap for a range, or start with 5% of free funds. "
+            "The default share of the best level is 5%. Keeps your edits and saved limits. No orders are sent."
         )
         self.suggest.clicked.connect(lambda: self.begin("suggest"))
         guide.addWidget(self.suggest)
@@ -600,6 +636,14 @@ class TradeDialog(QDialog):
         self.key_timer.timeout.connect(self.key_tick)
         self.setup.budget_changed.connect(self._refresh_draft)
         self.setup.draft_edited.connect(self._draft_edited)
+        self.setup.budget.apply.clicked.connect(self._fit_suggestions)
+        for field in (
+            self.fields["total"],
+            self.fields["fee_pct"],
+            self.setup.spread,
+            self.fields["width"],
+        ):
+            field.editingFinished.connect(self._fit_suggestions)
         self.exchange.currentTextChanged.connect(self.change_venue)
         self.change_venue(venue)
 
@@ -795,7 +839,7 @@ class TradeDialog(QDialog):
         for index, name in enumerate(("Strategy", "Limits"), 1):
             issue = problems.get(name)
             item = self.check_buttons[name]
-            hint = self.setup.sizing_issue() if name == "Strategy" and not issue else None
+            hint = None if issue else self.setup.advice(name)
             step = str(index) if issue or hint else "✓"
             item.setText(f"{step}   {name}" + ("  ·  Review" if hint else ""))
             item.setToolTip(
@@ -809,7 +853,7 @@ class TradeDialog(QDialog):
             return
         if name in self.problems:
             self.setup.show_error(self.problems[name])
-        elif name == "Strategy" and (hint := self.setup.sizing_issue()):
+        elif hint := self.setup.advice(name):
             self.setup.focus_field(hint.field)
         else:
             self.setup.focus_field("daily_usdt" if name == "Limits" else "total")
@@ -892,11 +936,62 @@ class TradeDialog(QDialog):
         finally:
             dialog.deleteLater()
 
-    def _clear_suggestions(self):
-        for name, value in self._suggested.items():
-            if self.fields[name].text() == value:
-                self.fields[name].clear()
-        self._suggested.clear()
+    def _clear_suggestions(self, names=None):
+        for name in tuple(self._suggested):
+            if names is not None and name not in names:
+                continue
+            value = self._suggested.pop(name)
+            field = self.fields[name]
+            # Preserve edits without leaving the retired value recoverable by Undo.
+            field.setText("" if field.text() == value else field.text())
+
+    def _fit_suggestions(self):
+        """Only reduce generated values. A manually entered cap always needs review."""
+        mode = self.mode.currentData()
+        clip = self.fields["clip"]
+        if clip.text() == self._suggested.get("clip"):
+            try:
+                total = (
+                    self.setup.budget.quote()[0]
+                    if self.setup.by_budget.isChecked()
+                    else parse_field("total", self.fields["total"].text(), mode)
+                )
+                if parse_field("clip", clip.text(), mode) > total:
+                    # Size and step errors take priority over the cap mismatch.
+                    issue = self.setup.sizing_issue()
+                    if issue and issue.field == "clip":
+                        self._suggested["clip"] = number(total)
+                        clip.setText(number(total))
+            except FieldError:
+                pass  # The user is still entering an amount.
+        skew = self.fields["skew_bp"]
+        if skew.text() == self._suggested.get("skew_bp"):
+            try:
+                strategy_values(mode, self.setup.values())
+            except FieldError as exc:
+                if exc.field == "skew_bp":
+                    del self._suggested["skew_bp"]
+                    skew.setText("")
+
+    def _suggestion_inputs(self, *, refresh):
+        mode = self.mode.currentData()
+        entered = {}
+        names = ("fee_pct",)
+        if not mode.startswith("Limit"):
+            names += ("participation", "clip")
+        if mode == "Two-sided range":
+            names += ("lower", "upper", "width", "total")
+        for name in names:
+            raw = self.fields[name].text().strip()
+            if not raw or refresh and raw == self._suggested.get(name):
+                continue
+            if name == "total" and self.setup.budget_pending():
+                continue
+            try:
+                entered[name] = parse_field(name, raw, mode)
+            except FieldError:
+                pass  # An unfinished entry must not block a balance check.
+        return entered
 
     def _apply_suggestions(self, draft, market):
         if (
@@ -906,47 +1001,64 @@ class TradeDialog(QDialog):
         ):
             self.reset("Balance lookup stopped. No suggestions applied.")
             return
-        applied = self.setup.budget.applied is not None
-        self.setup.set_balances(market)
-        summary = f"Free on {self.venue}: {market.firo:f} FIRO and {market.usdt:f} USDT."
-        if draft is None:
-            message = (
-                f"{summary} Minimum order {market.rules.min_qty:f} FIRO and "
-                f"{market.rules.min_value:f} USDT. Size step {market.rules.step:f} FIRO."
-            )
-            if applied and self.setup.budget_pending():
-                message += " Review the new size rules and apply your budget again."
-            self.reset(message)
+        if missing := balance_warning(market):
+            self._forget_balances(checked_rules=market.rules)
+            self.reset(missing)
             return
+        fields = draft.fields if draft else {}
+        warning = draft.warning if draft else ""
+        refresh = draft is not None and draft.refresh
+        applied = self.setup.budget.applied is not None
+        self.setup.set_balances(market, bid_quote=draft.bid_quote if draft else None)
+        if warning:
+            self._clear_suggestions(_BALANCE_FIELDS.difference(fields))
+        if refresh and self.setup.by_budget.isChecked():
+            # The direct cap is hidden. Never restore a stale suggestion on untick.
+            self._clear_suggestions({"total"})
+        minimums = [
+            f"{number(qty)} {asset}"
+            for asset, qty in (("FIRO", market.rules.min_qty), ("USDT", market.rules.min_value))
+            if qty
+        ]
+        summary = f"Free on {self.venue}: {number(market.firo)} FIRO and {number(market.usdt)} USDT."
+        if minimums:
+            summary += f" Minimum order {' and '.join(minimums)}."
+        summary += f" Size step {number(market.rules.step)} FIRO."
         # Update each generated field in place. Clearing the price and fee
         # transiently would invalidate even an unchanged applied budget.
-        previous, self._suggested = self._suggested, {}
-        for name in (*field_names(draft.mode), *_LIMITS):
+        filled = 0
+        for name, value in fields.items():
             field = self.fields[name]
-            if field.text().strip() and field.text() != previous.get(name):
+            if field.text().strip() and (not refresh or field.text() != self._suggested.get(name)):
                 continue
             if name == "total" and self.setup.by_budget.isChecked():
-                field.clear()
                 continue
-            value = getattr(draft.limits if name in _LIMITS else draft, name)
             text = number(value)
             if field.text() != text:
                 field.setText(text)
+                filled += 1
             self._suggested[name] = text
-        try:
-            strategy_values(draft.mode, self.setup.values())
-        except FieldError as exc:
-            # The draft sized the skew for its own width and fee, not ones you kept.
-            if exc.field == "skew_bp" and "skew_bp" in self._suggested:
-                self.fields["skew_bp"].clear()
-                del self._suggested["skew_bp"]
-        note = (
-            "Check the updated prices, fees and size rules, then apply your budget again."
-            if applied and self.setup.budget_pending()
-            else "Kept your entries and saved limits. Review the values, then preview."
-        )
-        self.reset(f"{summary} Filled {len(self._suggested)} fields. {note}")
-        self.setup.show_step(False)
+        if draft and draft.mode == "Two-sided range" and self.setup.by_budget.isChecked():
+            self.setup.budget.seed_range(fields.get("total"), refresh=refresh)
+        if fields:
+            self._fit_suggestions()
+        if filled:
+            summary += f" Filled {filled} fields. Review Strategy and Limits."
+        if warning:
+            summary += " " + warning
+        if conflict := self.setup.inventory_issue():
+            summary += f" {conflict}"
+        if applied and self.setup.budget_pending():
+            summary += " Review the new size rules and apply your budget again."
+        elif self.setup.by_budget.isChecked() and self.setup.budget.apply.isEnabledTo(self.setup):
+            summary += (
+                " Review both budgets and choose Apply size."
+                if draft and draft.mode == "Two-sided range"
+                else " Review your budget and choose Apply size."
+            )
+        self.reset(summary)
+        if refresh:
+            self.setup.show_step(False)
 
     def _select(self):
         self._clear_result()
@@ -964,16 +1076,17 @@ class TradeDialog(QDialog):
                 self.fields[name].setText(remembered.get(name, ""))
         else:
             # Never turn a buy ceiling into a sell floor or vice versa.
-            self.fields["limit"].clear()
+            self.fields["limit"].setText("")
         paired = mode == "Two-sided range"
         if not paired:
             for name in _QUOTE_OPTIONS:
-                self.fields[name].clear()
+                self.fields[name].setText("")
         self.setup.show_step(False, venue=self.venue)
         hint = (
             "One limit order. A marketable price can fill immediately."
             if mode.startswith("Limit")
-            else "Both buy and sell can fill. Quotes refresh until either side reaches its cap."
+            else "Both sides can fill. Check balances fills blanks in Simple. "
+            "Max per order cannot exceed the session cap per side. Daily limits are separate."
             if paired
             else "The buy ceiling or sell floor applies to every slice. Unfilled amounts can remain."
         )
@@ -1249,8 +1362,10 @@ class TradeDialog(QDialog):
                 self._forget_balances()
         self.refresh_checks()
 
-    def _forget_balances(self):
-        self.setup.forget_balances()
+    def _forget_balances(self, *, checked_rules=None):
+        self.setup.forget_balances(checked_rules=checked_rules)
+        if not self.control or not self.control.confirm.is_set():
+            self._clear_suggestions(_BALANCE_FIELDS)
         if self._showing_result and not self.control and not self.access.isHidden():
             self._clear_result()
 
@@ -1450,6 +1565,12 @@ class TradeDialog(QDialog):
                         "Confirm permissions and unlock your trading keys below, then choose Suggest from balances. Use Set up API keys first if needed."
                     )
                 plan = self.mode.currentData()
+            elif (
+                action == "balances_read"
+                and self.setup.simple.isChecked()
+                and self.mode.currentData() == "Two-sided range"
+            ):
+                plan = self.mode.currentData()
             if action in ("preview", "test_order"):
                 plan = self.read_plan(test_order=testing)
             entry = self.unlock()
@@ -1460,6 +1581,11 @@ class TradeDialog(QDialog):
             self._key_message(str(exc))
             return
         lookup = action in ("balances_read", "suggest")
+        entered = (
+            self._suggestion_inputs(refresh=action == "suggest")
+            if lookup and plan is not None
+            else None
+        )
         self._showing_result = testing or lookup
         if lookup:
             self.setup.set_balances(None)
@@ -1495,6 +1621,7 @@ class TradeDialog(QDialog):
             Thread(
                 target=_run,
                 args=(self.profile, entry, self.venue, plan, action, self.control, verification),
+                kwargs={"entered": entered},
                 name="real-spot",
             ).start()
         except RuntimeError:

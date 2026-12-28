@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from decimal import Decimal as D
@@ -47,8 +48,10 @@ class Market:
     total_firo: D | None = None
     total_usdt: D | None = None
     server_ms: int | None = None
-    # Display-only snapshot. Order validation uses the verified market fields above.
+    # Display-only snapshot. Order validation uses the verified market fields.
     depth: Book | None = field(default=None, compare=False, repr=False)
+    # Venue-specific price and value constraints from this account check.
+    check_order_limits: Callable[["Ticket"], None] | None = None
 
     def __post_init__(self):
         r = self.rules

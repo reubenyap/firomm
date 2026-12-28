@@ -241,7 +241,7 @@ class SessionProgressTests(unittest.TestCase):
         self.assertEqual(orders, ())
         self.assertEqual(risk.orders, ())
         self.assertIn("Waiting for the buy schedule", text)
-        self.assertIn("1.0 FIRO, minimum 1.82 FIRO", text)
+        self.assertIn("Current buy size 1 FIRO, minimum 1.82 FIRO", text)
         self.client.preflight.side_effect = [BOOK, replace(BOOK, bid_qty=D(10))]
         with patch.object(trading.Session, "_wait", side_effect=[True, False]):
             self.run_plan(plan)

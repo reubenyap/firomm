@@ -503,6 +503,385 @@ class TradeDialogTests(unittest.TestCase):
                 self.wait(lambda d=d: d.control is None)
                 d.close()
 
+    def test_nonkyc_simple_balance_check_fills_both_steps_without_arming(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        client.preflight.assert_called_once()
+        self.assertFalse(d.problems)
+        plan = d.read_plan()
+        self.assertEqual((plan.total, plan.clip), (D("2.4"), D("2.4")))
+        self.assertIsNone(plan.target_firo)
+        self.assertEqual(d.setup.spread.text(), "2")
+        self.assertTrue(d.setup.range_note.isVisible())
+        self.assertIn("Session cap", d.setup.labels["total"].text())
+        d.setup.forward.click()
+        self.assertTrue(d.setup.limits_page)
+        self.assertTrue(all(d.fields[k].text() for k in trade_dialog._LIMITS))
+        self.assertIn("2.4 FIRO per order", d.dashboard.metrics[0].note.text())
+        self.assertIsNone(saved(self.profile, venue="NonKYC"))
+        self.assertFalse(d.start.isVisible() or d.confirm.isVisible())
+        client.submit.assert_not_called()
+        d.lock_now.click()
+        for k in ("total", "clip", *trade_dialog._LIMITS):
+            self.assertFalse(d.fields[k].text() or d.fields[k].isUndoAvailable())
+
+    def test_nonkyc_small_balance_keeps_price_help_and_accepts_explicit_budget(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        client.preflight.return_value = replace(
+            client.preflight.return_value,
+            rules=Rules(D(".00001"), D(".0001"), D(0), D(1)),
+            bid=D(".54999"),
+            ask=D(".56"),
+            fee=D(".002"),
+            firo=D(30),
+            total_firo=D(30),
+            usdt=D(50),
+            total_usdt=D(50),
+        )
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertIn("1.4970 FIRO", d.status.text())
+        self.assertIn("1.8201 FIRO", d.status.text())
+        self.assertFalse(d.fields["total"].text() or d.fields["clip"].text())
+        self.assertEqual((d.fields["fee_pct"].text(), d.setup.spread.text()), ("0.2", "2"))
+        self.assertTrue(d.fields["lower"].text() and d.fields["upper"].text())
+        d.setup.by_budget.click()
+        b = d.setup.budget
+        self.assertEqual((b.cash.text(), b.inventory.text()), ("2.5", "1.5"))
+        self.assertFalse(b.apply.isEnabled())
+        b.share(10)
+        b.apply.click()
+        self.assertEqual(d.fields["total"].text(), "2.994")
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().total, D("2.994"))
+        self.assertTrue(d.fields["daily_usdt"].text())
+        before = d.setup.values()
+        d.setup.forward.click()
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.setup.values(), before)
+        self.assertNotIn("1.4970 FIRO", d.status.text())
+        trading.preview(d.read_plan(), client.preflight.return_value, self.profile)
+        self.assertFalse(d.setup.budget_pending())
+        self.assertIsNone(saved(self.profile, venue="NonKYC"))
+        client.submit.assert_not_called()
+
+    def test_balance_check_sizes_missing_controls_for_the_typed_cap(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["total"].setText("10")
+        d.fields["loss_usdt"].setText("1")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        plan = d.read_plan()
+        self.assertEqual((plan.total, plan.clip), (10, 10))
+        self.assertEqual(plan.limits, Limits(D("39.99"), D(60), D("21.4"), D(1)))
+        self.assertIsNone(plan.target_firo)
+        self.assertFalse(d.problems)
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_balance_recheck_flags_retained_limits_using_total_holdings(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        before = d.setup.values()
+        check = d.check_buttons["Limits"]
+        for total, field in ((30, "min_firo"), (60, "max_firo")):
+            with self.subTest(total=total):
+                client.preflight.return_value = replace(
+                    client.preflight.return_value, firo=D(30), total_firo=D(total)
+                )
+                d.balances.click()
+                self.wait(lambda: d.control is None)
+                self.assertEqual(d.setup.values(), before)
+                self.assertIn(f"{total} FIRO are outside", d.status.text())
+                self.assertIn("Review", check.text())
+                check.click()
+                self.assertTrue(d.fields[field].hasFocus())
+                self.assertIn("Suggest from balances", d.setup.sizing_note.text())
+        # Free inventory is still 30, but another 20 is locked on the venue.
+        client.preflight.return_value = replace(client.preflight.return_value, total_firo=D(50))
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertNotIn("Review", check.text())
+        self.assertFalse(d.setup.sizing_note.text())
+        d.fields["min_firo"].setText("51")
+        self.assertIn("Review", check.text())
+        d.setup.budget.expiry.timeout.emit()
+        self.assertNotIn("Review", check.text())
+        self.assertFalse(d.setup.sizing_note.text())
+        self.assertEqual(d.fields["min_firo"].text(), "51")
+        client.submit.assert_not_called()
+
+    def test_correcting_an_invalid_cap_reduces_only_a_valid_generated_maximum(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        cap = d.fields["total"]
+        # 1 FIRO meets the minimum at the ceiling but fails at the actual 0.99 bid.
+        for raw, expected in (
+            ("1.55", "2.4"),
+            ("1.6", "1.6"),
+            ("0.9", "1.6"),
+            ("1", "1.6"),
+            ("1.5", "1.5"),
+        ):
+            with self.subTest(raw=raw):
+                cap.setText(raw)
+                cap.editingFinished.emit()
+                self.assertEqual(d.fields["clip"].text(), expected)
+                if raw == "1":
+                    self.assertIn("minimum of 1.1 FIRO at 0.99 USDT", d.setup.sizing_note.text())
+                    self.assertEqual(d.setup.sizing_issue().field, "total")
+                    self.assertNotIn("or less", str(d.problems["Strategy"]))
+        client = self.clients["NonKYC"].return_value
+        trading.preview(d.read_plan(), client.preflight.return_value, self.profile)
+        client.submit.assert_not_called()
+
+    def test_limits_warn_about_full_range_fills_after_a_fee_edit(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        d.fields["fee_pct"].setText("0.2")
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("Inventory limits may stop fills", d.status.text())
+        self.assertEqual(d.fields["min_firo"].text(), "47.5976")
+        d.setup.advanced.click()
+        d.check_buttons["Limits"].click()
+        self.assertTrue(d.fields["min_firo"].hasFocus())
+        self.assertTrue(d.setup.sizing_note.isVisible())
+        self.assertIn("Suggest from balances", d.setup.sizing_note.text())
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.fields["min_firo"].text(), "47.5952")
+        self.assertNotIn("Review", d.check_buttons["Limits"].text())
+        client = self.clients["NonKYC"].return_value
+        trading.preview(d.read_plan(), client.preflight.return_value, self.profile)
+        client.submit.assert_not_called()
+
+    def test_range_suggestions_keep_the_chosen_depth_share_separate_from_funds(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.advanced.click()
+        d.fields["participation"].setText("1")
+        d.setup.simple.click()
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        client.preflight.return_value = replace(market, ask_qty=D(50))
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertIn("1% of the best ask depth", d.status.text())
+        self.assertEqual(d.fields["total"].text(), "2.4")
+        self.assertFalse(d.fields["clip"].text())
+        client.preflight.return_value = replace(market, ask_qty=D(150))
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        plan = d.read_plan()
+        self.assertEqual((plan.clip, plan.total, plan.participation), (D("1.5"), D("2.4"), 1))
+        trading.preview(plan, client.preflight.return_value, self.profile)
+        client.submit.assert_not_called()
+
+    def test_mexc_suggestion_checks_a_smaller_typed_order_maximum(self):
+        d = self.dialog()
+        d.mode.select("Two-sided range")
+        client = self.clients["MEXC"].return_value
+        client.preflight.return_value = replace(
+            client.preflight.return_value,
+            check_order_limits=trading.mexc_trade._PriceLimits(D(2), None, None),
+        )
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertIn("price or value limits", d.status.text())
+        self.assertIsNotNone(d.setup.budget.balance)
+        d.fields["clip"].setText("1.5")
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().clip, D("1.5"))
+        trading.preview(d.read_plan(), client.preflight.return_value, self.profile)
+        client.submit.assert_not_called()
+
+    def test_lock_keeps_edits_without_restoring_old_suggestions_on_undo(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        total = d.fields["total"]
+        total.selectAll()
+        QTest.keyClicks(total, "1.8")
+        self.assertTrue(total.isUndoAvailable())
+        d.lock_now.click()
+        self.assertFalse(total.isUndoAvailable())
+        total.undo()
+        self.assertEqual(total.text(), "1.8")
+        d.close()
+        draft = trade_drafts.load(self.profile)["NonKYC"]["modes"]["Two-sided range"]
+        self.assertEqual(draft["total"], "1.8")
+
+    def test_balance_check_uses_displayed_fee_and_ignores_optional_skew(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["fee_pct"].setText("0.01")
+        d.setup.spread.setText("0.70246913578246")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertIn("exceeds your maximum fee", d.status.text())
+        self.assertFalse(d.fields["total"].text())
+        d.fields["fee_pct"].setText("0.1")
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().width, D("35.123456789123"))
+        self.assertFalse(d.fields["skew_bp"].text() or d.fields["target_firo"].text())
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_nonkyc_refresh_replaces_pending_budgets_and_retires_hidden_suggested_total(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        b = d.setup.budget
+
+        def refresh(funds, old, new):
+            self.assertEqual(d.fields["total"].text(), old)
+            d.setup.by_budget.click()
+            self.assertEqual(b.quote()[0], D(old))
+            client.preflight.return_value = replace(
+                client.preflight.return_value, firo=D(funds), total_firo=D(funds)
+            )
+            d.suggest.click()
+            self.wait(lambda: d.control is None)
+            self.assertTrue(d.setup.budget_pending())
+            self.assertEqual(d.fields["clip"].text(), new)
+            self.assertEqual(b.quote(), (D(new), D(b.cash.text()), D(b.inventory.text())))
+
+        refresh(30, "2.4", "1.4")
+        d.setup.by_budget.click()
+        self.assertFalse(d.fields["total"].text())
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        refresh(80, "1.4", "3.9")
+        b.apply.click()
+        self.assertEqual(d.read_plan().total, D("3.9"))
+        client.submit.assert_not_called()
+
+    def test_nonkyc_thin_book_retires_generated_order_size_on_refresh(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertTrue(d.fields["clip"].text())
+        client.preflight.return_value = replace(client.preflight.return_value, ask_qty=D(10))
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("ask depth", d.status.text())
+        self.assertIn("0.5 FIRO", d.status.text())
+        self.assertFalse(d.fields["clip"].text())
+        self.assertTrue(d.fields["daily_usdt"].text())
+        self.assertEqual(d.problems["Strategy"].field, "clip")
+        d.preview.click()
+        self.assertIsNone(d.control)
+        self.assertEqual(client.preflight.call_count, 2)
+        client.submit.assert_not_called()
+
+    def test_nonkyc_budget_keeps_edits_and_reduces_only_generated_order_cap(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["lower"].setText("0.9")
+        d.fields["upper"].setText("1.1")
+        d.setup.spread.setText("2.5")
+        d.fields["loss_usdt"].setText("0.6")
+        d.setup.by_budget.click()
+        b = d.setup.budget
+        b.cash.setText("2")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(b.cash.text(), "2")
+        self.assertTrue(b.inventory.text() and b.explanation.isVisible())
+        self.assertIn("Session cap", b.result.text())
+        self.assertIn("Review both budgets and choose Apply size", d.status.text())
+        self.assertTrue(d.setup.budget_pending())
+        self.assertFalse(d.fields["total"].text())
+        self.assertEqual(d.fields["clip"].text(), "1.8")
+        b.apply.click()
+        plan = d.read_plan()
+        self.assertEqual((plan.lower, plan.upper, plan.width), (D(".9"), D("1.1"), 125))
+        self.assertEqual(plan.limits.loss_usdt, D(".6"))
+        b.cash.setText("1.7")
+        b.apply.click()
+        self.assertEqual(d.read_plan().clip, D("1.5"))
+        d.fields["clip"].setText("1.7")
+        b.cash.setText("1.6")
+        b.apply.click()
+        self.assertEqual(d.fields["clip"].text(), "1.7")
+        self.assertIn("1.4 FIRO per side", str(d.problems["Strategy"]))
+        d.lock_now.click()
+        self.assertFalse(b.inventory.text() or b.inventory.isUndoAvailable())
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_advanced_nonkyc_balance_check_leaves_blank_fields_manual(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.advanced.click()
+        before = d.setup.values()
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.setup.values(), before)
+        self.assertIsNotNone(d.setup.budget.balance)
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_nonkyc_saved_limits_bound_generated_budgets_and_survive_lock(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        policy = Limits(D(0), D("51.5"), D(80), D(4))
+        assess(self.profile, policy, market, (), market.fee, commit=True, venue="NonKYC")
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().total, D("1.5"))
+        d.setup.by_budget.click()
+        b = d.setup.budget
+        self.assertEqual(b.quote()[0], D("1.5"))
+        b.share(10)
+        b.apply.click()
+        chosen = d.fields["total"].text()
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("Saved limits allow at most 1.5", d.status.text())
+        self.assertEqual(d.fields["total"].text(), chosen)
+        self.assertEqual(d.problems["Strategy"].field, "clip")
+        d.lock_now.click()
+        self.assertEqual(d.fields["max_firo"].text(), "51.5")
+        self.assertEqual(saved(self.profile, venue="NonKYC"), policy)
+        client.submit.assert_not_called()
+
+    def test_nonkyc_range_suggestions_respect_retained_price_and_fee(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["total"].setText("1.5")
+        d.fields["upper"].setText("1.5")
+        d.fields["fee_pct"].setText("0.3")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        plan = d.read_plan()
+        self.assertEqual((plan.total, plan.clip), (D("1.5"), D("1.5")))
+        self.assertEqual(plan.limits.daily_usdt, D("4.5"))
+        self.assertEqual(plan.limits.min_firo, D("48.4955"))
+        self.assertFalse(d.start.isVisible())
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
     def test_refresh_keeps_edits_and_saved_limits_and_discards_old_suggestions(self):
         venue = "NonKYC"
         client = self.clients[venue].return_value
@@ -2022,6 +2401,38 @@ class TradeDialogTests(unittest.TestCase):
                 self.assertTrue(d.setup.budget.shortcuts.isHidden())
         client.submit.assert_not_called()
 
+    def test_missing_balance_still_retires_applied_size_under_new_step(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["upper"].setText("1.2")
+        d.fields["fee_pct"].setText("0.2")
+        d.setup.by_budget.click()
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        b = d.setup.budget
+        b.cash.setText("7")
+        b.inventory.setText("30")
+        b.apply.click()
+        self.assertEqual(d.fields["total"].text(), "5.8")
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        client.preflight.return_value = replace(
+            market, rules=replace(market.rules, step=D(1)), firo=D(0), total_firo=None
+        )
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("Missing FIRO", d.status.text())
+        self.assertIsNone(b.balance)
+        self.assertTrue(b.shortcuts.isHidden())
+        self.assertEqual(b.quote()[0], 5)
+        self.assertTrue(d.setup.budget_pending())
+        self.assertFalse(d.fields["total"].text())
+        d.exchange.setCurrentText("MEXC")
+        d.exchange.setCurrentText("NonKYC")
+        self.assertFalse(d.fields["total"].text())
+        self.assertNotIn("total", trade_drafts.load(self.profile)["NonKYC"]["modes"]["Two-sided range"])
+        client.submit.assert_not_called()
+
     def test_rejected_preview_retires_size_under_superseded_step(self):
         d = self.dialog()
         self.configure(d)
@@ -2425,6 +2836,24 @@ class TradeDialogTests(unittest.TestCase):
         plan = d.read_plan()
         self.assertEqual((plan.target_firo, plan.skew_bp), (35, 20))
         self.assertFalse(plan.one_sided or plan.private_updates)
+
+    def test_price_undo_cannot_carry_a_limit_between_strategies(self):
+        d = self.dialog("NonKYC")
+        for first, other in (("Limit buy", "Limit sell"), ("Liquidation", "Buyback")):
+            with self.subTest(first=first):
+                d.mode.select(first)
+                price = d.fields["limit"]
+                price.setText("1.01")
+                d.mode.select(other)
+                self.assertFalse(price.isUndoAvailable())
+                price.undo()
+                self.assertFalse(price.text())
+                price.setText("1.25")
+                d.mode.select(first)
+                self.assertEqual(price.text(), "1.01")
+                d.mode.select(other)
+                self.assertEqual(price.text(), "1.25")
+                self.assertFalse(price.isUndoAvailable())
 
     def test_settings_are_remembered_for_each_exchange_and_strategy(self):
         d = self.dialog()

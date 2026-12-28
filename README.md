@@ -40,6 +40,8 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 **Session setup.** Set up orders in [Simple or Advanced](docs/operator.md#set-up-and-review-a-session), review the whole session, then follow each order on the [session monitor](docs/operator.md#session-monitor). Both views use the same draft, exchange checks and trading limits.
 
+For **Simple → Provide liquidity**, choose **Check balances** to fill blank settings and review the limits. The session cap applies separately to buys and sells. Each order must fit within that cap. [Size from budget](docs/operator.md#size-from-budget) uses both a USDT buy budget and a FIRO sell inventory because either order can fill first.
+
 **Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. Authenticated setup checks can trigger an existing loss stop for the rest of the UTC day, even if the price later recovers. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
 **Quote management.** Two-sided range keeps both orders in the queue when prices and sizes still fit. The default refresh tolerance is 10 basis points and the maximum quote age is 180 seconds. Set an optional target FIRO balance to reduce buys above it or sales below it.

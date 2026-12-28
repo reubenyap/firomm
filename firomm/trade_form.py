@@ -96,6 +96,18 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
 
 
 @accounting_precision
+def _order_cap_error(mode, total, clip, *, budget=False):
+    total, clip = total.normalize(), clip.normalize()
+    source = "budget estimate" if budget else "session cap"
+    side = " per side" if mode == "Two-sided range" else ""
+    return FieldError(
+        "clip",
+        f"Max per order is {clip:f} FIRO. Your {source} is {total:f} FIRO{side}. "
+        "Max per order must fit the cap and meet the exchange minimum.",
+    )
+
+
+@accounting_precision
 def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
     """Check the entered sizes against known facts, even on a partially filled form."""
     pair = mode == "Two-sided range"
@@ -104,30 +116,35 @@ def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
     total = values.get("total")
     clip = values.get("clip")
     size_field = "budget" if budget else "total"
-    if clip and total and clip > total:
-        return FieldError(
-            "clip", f"Keep the order cap at or below the total of {total.normalize():f} FIRO."
-        )
     if rules:
         for name in ("lower", "upper") if pair else ("limit",):
             if values.get(name) and values[name] % rules.tick:
                 return FieldError(name, f"Set {FIELDS[name]} in multiples of {rules.tick:f} USDT.")
         # A liquidation can sell above its floor. Only the quantity minimum
         # is conclusive until preview knows the actual ask.
-        check_value = price and mode != "Liquidation"
+        # The last proposed bid may require a larger size than the range ceiling implies.
+        quote = values.get("bid_quote") if pair else None
+        order_price = min(quote, price) if quote and price else price
+        check_value = order_price and mode != "Liquidation"
         for name, title, qty in (
             (size_field, "Budget size" if budget else "Total", total),
             ("clip", "Order cap", clip),
         ):
             if qty and qty % rules.step:
                 return FieldError(name, f"{title} must be a multiple of {rules.step:f} FIRO.")
-            if qty and (qty < rules.min_qty or check_value and qty * price < rules.min_value):
-                value_floor = rules.min_value / price if check_value else 0
+            if qty and (qty < rules.min_qty or check_value and qty * order_price < rules.min_value):
+                value_floor = rules.min_value / order_price if check_value else 0
                 minimum = up(max(rules.min_qty, value_floor), rules.step)
-                at = f" at {price:f} USDT" if check_value else ""
+                at = f" at {order_price:f} USDT" if check_value else ""
+                if quote and order_price == quote:
+                    at += " (last suggested bid)"
+                elif pair and check_value:
+                    at += " (range ceiling). A lower bid may require more FIRO"
                 return FieldError(
                     name, f"{title} is below the exchange minimum of {minimum.normalize():f} FIRO{at}."
                 )
+    if clip and total and clip > total:
+        return _order_cap_error(mode, total, clip, budget=budget)
     if free is not None and total and values.get("fee_pct"):
         fee = 1 + values["fee_pct"] / 100
         cash, inventory = free
@@ -193,7 +210,7 @@ def strategy_values(mode: str, fields: dict[str, str]) -> dict:
         if value is not None:
             values[name] = value
     if "clip" in values and values["clip"] > values["total"]:
-        raise FieldError("clip", "Maximum FIRO per order cannot exceed the session total.")
+        raise _order_cap_error(mode, values["total"], values["clip"])
     if mode == "Two-sided range":
         if values["upper"] <= values["lower"]:
             raise FieldError("upper", "Set the range ceiling above the range floor.")
