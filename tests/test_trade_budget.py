@@ -134,7 +134,16 @@ class BudgetSetupTests(unittest.TestCase):
             d.advanced.click()
             self.app.processEvents()
             self.assertEqual(d.mode.currentText(), "Buyback")
-            self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
+            for option in (d.private_updates, d.notify_end):
+                self.assertTrue(option.isVisible())
+                self.assertGreaterEqual(option.width(), option.sizeHint().width())
+            self.assertEqual(
+                d.scroll.horizontalScrollBar().maximum(),
+                0,
+                f"viewport {d.scroll.viewport().width()}, form {d.form.minimumWidth()}, "
+                f"strategy {d.mode.minimumSizeHint().width()}, limits {d.limit_box.minimumSizeHint().width()}, "
+                f"stream {d.private_updates.sizeHint().width()}, alerts {d.notify_end.sizeHint().width()}",
+            )
 
     def test_range_shows_limiting_asset_unused_amounts_and_fee_reserves(self):
         b = self.editor

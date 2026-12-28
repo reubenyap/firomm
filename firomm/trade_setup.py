@@ -452,15 +452,14 @@ class TradeSetup(QFrame):
                 wrap=True,
             )
         )
-        self.notify_end = QCheckBox("Alert me when a session ends")
+        # Checkboxes do not wrap, and their native width can change after styling.
+        self.notify_end = QCheckBox("Alert me when\na session ends")
         self.notify_end.setToolTip(
             "Remember this desktop preference. Alerts for errors and unresolved orders stay on."
         )
         limits.addRow(self.notify_end)
         form.addRow(self.limit_box)
-        self.private_updates = QCheckBox("Stream private orders and trades\nREST checks continue.")
-        if self.private_updates.sizeHint().width() > 350:
-            self.private_updates.setText("Stream private orders\nand trades\nREST checks continue.")
+        self.private_updates = QCheckBox("Stream private orders\nand trades\nREST checks continue.")
         self.private_updates.setToolTip(
             "Enable private updates for this session only. Tests, previews and recovery use REST."
         )
