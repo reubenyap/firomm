@@ -101,6 +101,8 @@ class StrategyCombo(QComboBox):
 
     def __init__(self, modes):
         super().__init__()
+        # Qt otherwise keeps the widest Simple goal as the minimum even in Advanced.
+        self.setMinimumContentsLength(15)
         for mode in modes:
             self.addItem(_GOALS[mode], mode)
 

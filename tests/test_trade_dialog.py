@@ -273,6 +273,12 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Proposed", sell.title.text())
         d.confirm.setText("TRADE MEXC")
         self.assertTrue(d.start.isEnabled())
+        # The two mocked preflights can finish in the same clock tick on Windows.
+        # Supply distinct book times so the chart can deduplicate repeated updates.
+        market = client.preflight.return_value
+        now = monotonic()
+        books = [market.display_book("MEXC", at) for at in (now - 1, now)]
+        client.preflight.side_effect = [replace(market, depth=book) for book in books]
         d.start.click()
         self.assertEqual(d.stop.text(), "Stop and cancel")
         self.wait(lambda: "Open" in sell.title.text())
@@ -280,7 +286,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("left", d.clock.text())
         self.assertIn("Account checked", d.dashboard.age.text())
         plot = d.checked_market.plot
-        self.assertEqual(len(plot.samples), client.preflight.call_count - 2)
+        self.assertEqual(list(plot.samples), [(book.at / 1000, book.mid) for book in books])
         self.assertEqual(len(plot.markers), 2)
         d.checked_market.view.setCurrentIndex(3)
         self.assertTrue(plot.trend)
@@ -1431,8 +1437,15 @@ class TradeDialogTests(unittest.TestCase):
     def open_desk(self):
         worker = Worker(self.profile)
         w = Window(worker)
+
+        def close_desk():
+            # Finish cancellation before the mock exchange clients are removed.
+            if w.real_dialog and w.real_dialog.control:
+                self.close_dialog(w.real_dialog)
+            w.close()
+
         self.addCleanup(worker.close)
-        self.addCleanup(w.close)
+        self.addCleanup(close_desk)
         worker.start()
         w.resize(1024, 768)
         w.show()

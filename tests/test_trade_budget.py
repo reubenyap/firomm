@@ -120,6 +120,22 @@ class BudgetSetupTests(unittest.TestCase):
                 self.assertEqual(d.mode.currentData(), strategy)
                 self.assertEqual(d.values(), before)
 
+    def test_wide_simple_goal_does_not_force_advanced_form_to_scroll_sideways(self):
+        # Simulate a wide native combo box without depending on the runner's font.
+        with patch.dict("firomm.trade_setup._GOALS", {"Limit sell": "W" * 60}):
+            d = TradeSetup(MODES)
+            self.addCleanup(d.close)
+            d.setStyleSheet(STYLE)
+            d.resize(420, 600)
+            d.mode.select("Buyback")
+            d.show_step(False, venue="MEXC")
+            d.show()
+            self.app.processEvents()
+            d.advanced.click()
+            self.app.processEvents()
+            self.assertEqual(d.mode.currentText(), "Buyback")
+            self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
+
     def test_range_shows_limiting_asset_unused_amounts_and_fee_reserves(self):
         b = self.editor
         b.cash.setText("6.012")
