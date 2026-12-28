@@ -75,9 +75,9 @@ QPushButton#danger:hover { background: #962c42; }
 QPushButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled { background: #202935; color: #8290a5; border-color: #2b3746; }
 QRadioButton { spacing: 10px; padding: 4px 7px; }
 QRadioButton:checked { background: #1c3a38; border-color: #71d9c3; }
-QComboBox QAbstractItemView, QLineEdit, QTextEdit { background: #10171e; selection-background-color: #326359; }
+QComboBox QAbstractItemView, QLineEdit, QTextEdit, QPlainTextEdit { background: #10171e; selection-background-color: #326359; }
 QFileDialog QAbstractItemView { background: #19212b; selection-background-color: #326359; }
-QTextEdit { padding: 6px; border: 1px solid #344150; border-radius: 6px; }
+QTextEdit, QPlainTextEdit { padding: 6px; border: 1px solid #344150; border-radius: 6px; }
 QScrollArea, QScrollArea > QWidget > QWidget { border: 0; background: transparent; }
 QTabWidget::pane { border: 0; background: #151d26; }
 QTabBar::tab { color: #afbed0; padding: 10px; border-bottom: 2px solid #293541; }
@@ -831,7 +831,7 @@ class Window(QMainWindow):
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
         self.last_trading_venue = None
-        self.advanced_trading = False
+        self.trading_display = {}
         self.feed_source.currentIndexChanged.connect(self.enable_trading)
         self.feed_source.currentIndexChanged.connect(self.clear_trading_venue)
         self.feed_source.setToolTip(
@@ -944,7 +944,7 @@ class Window(QMainWindow):
     def restore_display(self):
         prefs = preferences(self.worker.profile)
         self.last_trading_venue = prefs.get("venue")
-        self.advanced_trading = prefs.get("advanced", False)
+        self.trading_display = prefs
         if rect := prefs.get("window"):
             x, y, w, h = rect
             for screen in QApplication.screens():
@@ -954,18 +954,23 @@ class Window(QMainWindow):
                     self.move(min(x, area.right() - w + 1), min(y, area.bottom() - h + 1))
                     break
 
-    def save_display(self):
-        if self.real_dialog and not self.unresolved:
-            self.last_trading_venue = self.real_dialog.venue
-            self.advanced_trading = self.real_dialog.setup.advanced.isChecked()
+    def save_display(self, dialog=None):
+        dialog = dialog or self.real_dialog
+        if dialog and dialog.setup_visited:
+            self.last_trading_venue = dialog.venue
+            self.trading_display = {
+                "advanced": dialog.setup.advanced.isChecked(),
+                "chart": dialog.market.window_size.currentIndex(),
+                "notify_end": dialog.setup.notify_end.isChecked(),
+            }
         geometry = (
             self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
         )
         write_settings(
             self.worker.profile / PREFERENCES,
             {
+                **self.trading_display,
                 "venue": self.last_trading_venue,
-                "advanced": self.advanced_trading,
                 "window": [self.x(), self.y(), geometry.width(), geometry.height()],
             },
         )
@@ -1008,21 +1013,27 @@ class Window(QMainWindow):
         dialog.setMaximumWidth(1024)
         self.real_layout.addWidget(dialog)
         dialog.finished.connect(self.paper_trading)
+        dialog.recovery_finished.connect(self.finish_recovery)
         self.pages.setCurrentWidget(self.real_page)
         self.setWindowTitle(f"{APP_NAME}   /   Real trading")
         dialog.show()
+
+    def finish_recovery(self):
+        self.check_real_orders()
+        # Recovery alone can interrupt a simulation. Recheck before allowing setup.
+        if not self.journal_ok or self.unresolved or not self.real.isEnabled():
+            self.real_dialog.invalidate()
 
     def paper_trading(self):
         if self.real_dialog:
             dialog, self.real_dialog = self.real_dialog, None
             self.real_layout.removeWidget(dialog)
-            if not self.unresolved and not self.view.live_status:
+            if dialog.setup_visited and not self.view.live_status:
                 if dialog.venue in LIVE_VENUES:
                     self.feed_source.setCurrentText(dialog.venue)
                 self.last_trading_venue = dialog.venue
-                self.advanced_trading = dialog.setup.advanced.isChecked()
                 if not self.worker.failed.is_set():
-                    self.save_display()
+                    self.save_display(dialog)
             dialog.deleteLater()
             if self.view.status != "Error":
                 self.check_real_orders()

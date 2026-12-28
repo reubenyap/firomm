@@ -58,11 +58,17 @@ A new profile opens **Real trading** on MEXC with no active session. Later visit
 
 Select **Connect** during setup and confirm eligibility to request public FIRO/USDT prices for this exchange. Each new connection asks for confirmation, as on the paper desk. No vault unlock is needed. This confirmation grants no trading permission. The panel shows best bid and ask, midpoint, percentage spread and up to five levels on each side. Bar lengths compare FIRO quantities against the largest displayed level. Hover over the book for exact values. Choose **1 min**, **5 min** or **15 min** to change the chart window. It fills from midpoint samples collected since connecting.
 
+**Edit the draft on the chart.** While the book is live and the price tick is known, click a bid or ask price to set a limit, buy ceiling or sell floor. For a two-sided range, a bid sets the floor and an ask sets the ceiling. Drag a line to try a different price and release it to update the form. You can also type all prices. Editing on the chart pauses when prices become stale.
+
+**±2%**, **±5%** and **±10%** set both bounds around the current midpoint, rounding outward to the exchange tick. **Recenter** moves an existing valid range to the nearest tick alignment around the midpoint and preserves its width. These controls set the outer bounds. **Target spread** still determines the intended distance between quotes. Prices stay fixed in your draft as the market moves. Review any changed budget and apply the size again if prompted. Preview and the running monitor are read-only.
+
 The panel requests a snapshot about every five seconds. The age includes request time. Prices are marked **Stale** after two seconds, so this can happen between ordinary updates. Delayed or failed checks can leave the last snapshot visible. Exchange cooldowns can delay other requests. **Disconnect**, F12 during setup, minimizing, switching exchange or leaving setup clears the chart. Account checks and preview disconnect the panel too. A request already in flight can finish. Choose **Connect** to start sampling again.
 
 ### Set up and review a session
 
 New profiles start in **Simple**. **Advanced** shows all fields for the selected strategy on one form. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Each exchange keeps [its own draft](#remembered-settings). Switching exchanges restores that venue's settings and saved limits, if any. Confirm permissions once per exchange after unlocking.
+
+Simple labels the strategies by goal. **Buy at a specific price** and **Sell at a specific price** use one limit order. **Accumulate FIRO** uses Buyback, **Sell FIRO gradually** uses Liquidation and **Provide liquidity** uses Two-sided range. Switching to Advanced shows the strategy name and keeps the same values.
 
 1. **Strategy.** Choose an order type. Set duration, prices and maximum fee. Enter total FIRO directly or [size from a budget](#size-from-budget). For automated strategies, also set maximum FIRO per order. Check the estimated buy budget including fees or the gross sale value at your floor. To start with an editable draft, use [Suggest from balances](#suggested-settings).
 2. **Limits.** Choose **Next · Set limits** in Simple. Review minimum and maximum FIRO held, daily order value and daily loss stop. Both views require a fee ceiling and all [four limits](#mexc-diagnostics-and-daily-limits). Use **Back to strategy** to revise your order.
@@ -79,6 +85,8 @@ In review, compare **Your buy** or **Your sell** with the last checked external 
 In **Simple**, tick **Size from budget**. Enter a buy budget in USDT, sell inventory in FIRO, or both for a two-sided range. Set the price limit or range bounds and maximum fee. **Check balances** requires your trading key and permission confirmation. It reads free funds and size rules. If the exchange omits a balance, the desk names the missing asset and disables the percentage shortcuts. An explicit zero is a valid balance. On MEXC it resets the private stream option. For up to one minute, use **10%**, **25%**, **50%**, **75%** or **Max** to fill the budget from free funds. Max uses all available funds for the calculation. Daily and inventory limits still apply.
 
 The calculator allows for buy fees in USDT and sell fees in FIRO. It uses the buy ceiling for purchases and rounds down to the available quantity step. A range takes the smaller independently funded FIRO amount as its cap per side. Without exchange rules, the estimate uses up to 12 decimal places and may need adjustment. Check balances for the venue's current step and minimums.
+
+The estimate shows the fee reserve and unused amount in each budget. For a range, **Limited by** identifies which budget sets the size per side. **Strategy · Review** points to a possible issue with the amount, order cap, price tick or available funds. These hints use the latest available rules and balance check. Preview checks the actual plan again.
 
 Choose **Apply size** to use the resulting FIRO total. Check the per-order cap separately. Refreshing suggestions keeps your applied size if the calculation still matches. If a new price, fee ceiling, budget or exchange rule invalidates the size, review the estimate and select **Apply size** again. A rejected preview can still update the price tick or quantity step. Both ends of a range must match the price tick. Disconnecting or letting the balance shortcuts expire cannot restore an invalid amount. Editing the budget clears any previous order test result. Switching to Advanced keeps an active budget visible. Turn off budget sizing to edit the total directly. Only the applied FIRO amount can carry over into a draft or preset. A restored amount is fixed and will not recalculate from the original budget.
 
@@ -98,11 +106,21 @@ Check the settings shown with the draft. In either view, a blank **Share of best
 
 After confirmation, follow the time left, working orders and cumulative FIRO on each side. Totals include reported partial fills. The app still has to verify those fills and their fees against trade history. A waiting strategy may need more time or depth to meet the exchange minimum. Check the status message before changing settings. Daily turnover includes working orders at their limit prices.
 
+Recent activity is timestamped in UTC and clears when the session ends. The estimated distance to the daily loss stop uses settled holdings at the last checked bid. It excludes possible fills on working orders. When fills still need to settle, the desk shows the configured stop instead. On the Limits step, **Alert me when a session ends** enables an additional desktop alert. Alerts for problems remain enabled independently.
+
 The book and midpoint chart update on price checks, including while a limit order rests. The account age resets only on a full account check. **Levels** shows tracked prices beside the last external book. Switch to **1 min**, **5 min** or **15 min** to chart the midpoints from this session's checks. The chart starts empty for each session and makes no extra requests. Check the separate ages for the book and balances. Free and locked FIRO and USDT can lag order updates, especially after a submission, fill or cancellation. Check the exchange directly for the latest account state.
 
 Select **Stop and cancel** or press **F12** while FiroMM has focus to stop new submissions and request cancellation. A stop request does not confirm closure. When orders need attention, FiroMM can sound an alert or, in the background on supported systems, show a generic desktop notification. Alerts can be delayed or suppressed. Keep monitoring the app and exchange.
 
 The desk checks active orders about every 12 seconds and checks the range midpoint after allowing for its own resting quotes. When fills race the snapshot, it checks the full range of possible midpoints with or without the remaining size at a shared price. If either external side disappears, the midpoint leaves the band or an order closes unexpectedly before filling, the desk stops quoting and tries to cancel the remaining orders. Paced orders are normally canceled for replacement after about 24 seconds. Range orders can stay longer. After cancellation and settlement, automated sessions wait about 12 seconds before another cycle. Network time adds to these intervals. Manual orders stay open until filled, stopped or the session expires. No order has an exchange-enforced expiry. A failed check, stale submission snapshot, clock interruption or stop ends new submissions and triggers a cancellation attempt. Cancellation is never guaranteed. Delays can leave orders working beyond a price move or deadline. **Check the exchange directly** after a disconnect, F12, shutdown or interrupted cancellation.
+
+### Session performance
+
+Performance uses verified fills from closed orders. **Settled volume** adds the USDT value of purchases and sales before fees. Maker and taker counts refer to fills. The average price for each side is the total USDT traded divided by FIRO traded. Open partial fills appear in order progress and enter performance once the order closes and its fees are reconciled.
+
+**Matched net** uses the smaller of the bought and sold FIRO quantities at each side's average execution price. It deducts the corresponding share of each side’s fees, valuing FIRO fees at their fill prices. For example, buying 2 FIRO at 0.99 and selling 1 at 1.03 matches 1 FIRO for 0.04 USDT gross. With 0.1% fees paid in USDT, matched net is 0.03798 USDT. A single buy or sale has no matched result. This measure excludes unmatched inventory and historical acquisition costs.
+
+**Est. equity change** starts at the account check behind the first order reservation, including locked funds. It applies settled trades, deducts each fee once in its actual asset and values FIRO at the last checked bid. **Vs holding** compares that estimate with the original FIRO and USDT balances valued at the same bid. It ignores transfers and outside trades. Neither estimate guarantees a price for selling your holdings. Missing records, unpriced fees, pending fills or an interrupted session can leave values unavailable. A dash means unavailable.
 
 Review the **Session receipt** for quantities bought and sold, average fill prices and fees by asset when available. If an order remains unresolved, follow [recovery](#recover-actual-orders) first. After a restart, completing recovery shows the result of the order check. Select **Return to setup** to review the remembered settings and limits before preparing another session. Trading never restarts automatically.
 
@@ -122,7 +140,7 @@ FiroMM stores this draft as plain text in `real-drafts.json` in the profile, wit
 
 Check remembered prices before previewing. The market may have moved since you entered them. A new strategy starts with a blank limit price until it has its own price. Settings belong to the exchange in this profile. Review them again after changing API keys. If you stop while the app is waiting to start, it discards generated values when you leave the form. If a save fails, the previous draft may return on your next visit.
 
-Window position, size, selected exchange and Simple or Advanced view are saved in `real-preferences.json`. A saved preference cannot reconnect a feed, unlock keys or bypass pending order recovery.
+Window position, size, selected exchange, Simple or Advanced view, public chart window and session-end alert choice are saved in `real-preferences.json`. A saved preference cannot reconnect a feed, unlock keys or bypass pending order recovery.
 
 ### Strategy presets
 
@@ -131,6 +149,12 @@ Choose **Presets** → **Save current** to name a complete strategy for this exc
 Use **Rename**, **Duplicate** or **Delete** to manage presets. **Export** writes the selected strategy to a new JSON file. **Import** checks the exchange and fields before asking for a name. Importing leaves the current form unchanged until you load the preset. The file and the local `real-presets.json` store strategy values in plain text. Keep names free of secrets.
 
 ### Real order history
+
+After a session with orders finishes reconciliation, FiroMM saves the start time, strategy fields and exact order links in the local order journal. Choose a session in **History** to filter orders, fills and CSV exports. The session totals cover all its orders, even when you narrow the table to a single side or date. In setup, select a session from the current exchange and choose **Use settings** to load a fixed FIRO size and strategy values. Check the current limits and prices again. Reuse excludes credentials, permissions, private updates, one-sided quoting and daily limits.
+
+Older orders and sessions interrupted by an app restart before the receipt remain in **All orders** without a group. Clearing drafts leaves this financial history intact.
+
+If FiroMM cannot verify the exact set of orders for a saved session, it hides the session totals and disables grouped exports and settings reuse. Select **All sessions and ungrouped orders** to review the individual orders. This also applies to groups saved by development builds that did not record a membership checksum.
 
 Open **History** while idle to inspect the local order journal. Filter by exchange, side, closed or unresolved state, and UTC order creation date. Select an order to view its identifiers, fills and recorded fees. For an order awaiting reconciliation, the log shows how much of the reported quantity the recorded fills cover. Older orders may lack settlement details. For a settled order with missing or contradictory execution records, the desk withholds unreliable totals and stops the affected export. A fill with no matching order blocks history and export for that exchange, even with a date or side filter. If the desk cannot verify daily activity, it blocks trading on that exchange. Check the original journal and compare it with exchange records. Check unresolved orders on the exchange and use [order recovery](#recover-actual-orders) to reconcile them.
 
@@ -192,11 +216,17 @@ These checks run locally in one profile. The exchange does not enforce them. A b
 
 Daily turnover and the loss reference reset at midnight UTC. Expected FIRO and USDT carry over, including fills on orders submitted before midnight. If balances disagree, wait for updates and compare the journal with the exchange. Never confirm a delayed or unexplained balance.
 
+FiroMM checks new executions against the exchange clock before submission and again when it retrieves the trades. It allows two seconds of clock difference at either end. An execution outside that interval prevents settlement. Verify the exchange trade times and retry **Check status** when the exchange records agree.
+
 If you independently verified a transfer between sessions, **Preview real orders** can offer **Confirm balances** on a later UTC day before trading, with no pending orders or executions that day. Check both totals including locked funds. Type the displayed phrase (`BALANCES MEXC`, `BALANCES NonKYC` or `BALANCES Biconomy`) and click **Confirm balances** within 60 seconds. FiroMM rechecks the account and records the matching totals locally. This action cannot place an order. Preview again and separately authorize trading. You cannot use this to override a discrepancy during an active trading day.
 
 ### Recover actual orders
 
-The dashboard shows unresolved buys and sells separately. One side can be closed and waiting for fill details while the other can still trade. If either side may still be live, check that exchange immediately and use **Cancel pending** where available. **Check status** reads order and trade details without requesting cancellation. Each action needs the permission check and the original key, unlocked once. New sessions on every exchange remain blocked until all tracked orders are resolved.
+Starting with the approved preview, FiroMM compares each MEXC order book with the last one it checked. If MEXC returns an older book or changes the levels for the same update ID, the session stops and attempts to cancel working orders. Check for outstanding orders before previewing again.
+
+**Disputed fill** means the exchange indicated an execution without a consistent quantity for the identified order. A later report of zero fills cannot resolve it. Check the order and trades on the exchange. FiroMM needs a fresh positive execution report and matching trades that cover any recorded gross amount and fee.
+
+The dashboard shows unresolved buys and sells separately. For potentially live orders it shows the maximum remaining FIRO based on the last reported fill. **Copy ID** copies the exchange order ID if available or the local ticket otherwise. Be mindful of clipboard history. One side can be closed and waiting for fill details while the other can still trade. If either side may still be live, check that exchange immediately and use **Cancel pending** where available. **Check status** reads order and trade details without requesting cancellation. Each action needs the permission check and the original key, unlocked once. New sessions on every exchange remain blocked until all tracked orders are resolved.
 
 The separate local file `real-orders.sqlite` records intent before submission, including venue, side, quantity, price, a random client ID, a key fingerprint and later order IDs and cumulative filled size. It is private financial history stored in plain SQLite. The vault protects the actual keys. Keep the original profile and vault together. The paper Orders tab, simulation checkpoints and CSV cannot reconcile this account.
 

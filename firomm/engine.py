@@ -15,11 +15,41 @@ from .risk import Fee, check_book, depth, down, exit_room, positive, up
 from .store import HISTORY_LIMIT, dumps
 from .strategy import Shock, range_plan, reference, scan, scheduled_plan, spread_shortfall
 
+_EVENT_LIMIT = 10_000
+
+
+def _bounded_replay(events, saved_count):
+    """Check each timestamp before exposing any of its trades to the broker."""
+    batch = []
+    try:
+        # Recovery hashes the saved prefix without trading it again. Older
+        # versions could checkpoint groups larger than the current limit.
+        yield from islice(events, saved_count)
+        while True:
+            try:
+                event = next(events, None)
+            except (OSError, ValueError, ArithmeticError):
+                # Keep the valid prefix when a later line fails to decode.
+                yield from batch
+                raise
+            if event is None:
+                yield from batch
+                return
+            if batch and event.at != batch[0].at:
+                yield from batch
+                batch.clear()
+            if len(batch) >= _EVENT_LIMIT:
+                raise ValueError(f"More than {_EVENT_LIMIT:,} events in one millisecond.")
+            batch.append(event)
+    finally:
+        if hasattr(events, "close"):
+            events.close()
+
 
 class Tape:
     """One scheduling lookahead. Verify the recording and consumed prefix separately."""
 
-    def __init__(self, config, events=None):
+    def __init__(self, config, events=None, *, saved_count=0):
         if config.live and events is None:
             raise ValueError(f"Live paper requires a fresh {config.venue} opening snapshot.")
         self.demo = events is None and not config.replay
@@ -30,6 +60,8 @@ class Tape:
                 venues.replay(config.replay, fingerprint=source) if config.replay else venues.demo()
             )
         self.stream = iter(events)
+        if not self.demo and not config.live:
+            self.stream = _bounded_replay(self.stream, saved_count)
         self.count = 0
         self._digest = sha256()
         self._archived_digest = None
@@ -271,13 +303,11 @@ class Engine:
     def _read_opening(self, config):
         while self.tape.next:
             self.now = self.tape.next.at
-            self._consume()
+            self._consume(opening=True)
             need = 3 if config.cross else 1 if config.single else 2
             available = {v for v, b in self.books.items() if b.healthy and 0 <= self.now - b.at <= 2000}
             if config.venue in available and len(available) >= need:
                 break
-            if self.tape.count > 10000:
-                raise ValueError("Missing opening snapshots in the first 10,000 events.")
         else:
             if len(self.books) == 1 and not config.single:
                 raise ValueError("Only one book found. Single-book paper mode requires opt-in.")
@@ -524,7 +554,7 @@ class Engine:
             outcome = state.get("replay_outcome") or store.replay_outcome(state)
             self.tape = Tape.stopped(self.config, state, outcome)
         else:
-            self.tape = Tape(self.config)
+            self.tape = Tape(self.config, saved_count=state["count"])
             if self.config.replay:
                 previous = state.get("recording_hash")
                 if previous is None and self.broker.active:
@@ -732,8 +762,10 @@ class Engine:
         if c.cross and orders:
             self.pair.append(orders[0].id)
 
-    def _consume(self):
+    def _consume(self, *, opening=False):
         while self.tape.next and self.tape.next.at == self.now:
+            if opening and self.tape.count >= _EVENT_LIMIT:
+                raise ValueError(f"Opening must fit in the first {_EVENT_LIMIT:,} events.")
             event = self.tape.pop()
             if self.tape.record_error:
                 self.log("recording error", self.tape.record_error)

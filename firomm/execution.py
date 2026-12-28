@@ -219,6 +219,7 @@ def outstanding(profile, key=None):
 _SETTLING = ("Awaiting fills", "Awaiting fee")
 _FILL_STATUSES = (
     *_SETTLING,
+    "Disputed fill",
     "FILLED",
     "Filled",
     "PARTIALLY_FILLED",
@@ -342,6 +343,12 @@ def _ensure_fills(db, ledger):
     db.execute(f"CREATE INDEX IF NOT EXISTS {prefix}_by_time ON {ledger.fills}(time_ms)")
 
 
+# A seconds timestamp interpreted as milliseconds would put a real trade in 1970.
+# This broad lower bound also protects older journals without a venue clock sample.
+_MIN_VENUE_MS = 1_000_000_000_000  # September 2001
+_FILL_SKEW_MS = 2_000
+
+
 def _validate_fill(ticket, fill, seen):
     """Require the same execution evidence on import and when reading the journal."""
     if not (
@@ -349,7 +356,7 @@ def _validate_fill(ticket, fill, seen):
         and _valid_id(fill.trade_id)
         and fill.trade_id not in seen
         and type(fill.time_ms) is int
-        and 0 < fill.time_ms < 32503680000000
+        and _MIN_VENUE_MS <= fill.time_ms < 32503680000000
         and positive(fill.qty)
         and positive(fill.price)
         and positive(fill.quote)
@@ -400,7 +407,18 @@ def _fills(db, ledger, ticket):
     return _read_fills(ticket, rows)
 
 
-def _merge_fills(db, ticket, report, fills):
+def _check_fill_time(row, fill, server_ms=None):
+    # Compare venue clocks, never the operator's local wall clock. Allow for
+    # small differences between the time endpoint and the matching engine.
+    columns = row.keys() if row is not None else ()
+    reserved = row["reserved_ms"] if "reserved_ms" in columns else None
+    if reserved is not None and fill.time_ms < reserved - _FILL_SKEW_MS:
+        raise TradingError("Execution predates the order. Verify the exchange trade times.")
+    if server_ms is not None and not _MIN_VENUE_MS <= fill.time_ms <= server_ms + _FILL_SKEW_MS:
+        raise TradingError("Execution time disagrees with the exchange clock.")
+
+
+def _merge_fills(db, ticket, report, fills, row):
     """Match a complete per-order trade snapshot. Never infer a price from the limit."""
     ledger = Ledger(ticket.venue)
     _ensure_fills(db, ledger)
@@ -409,6 +427,7 @@ def _merge_fills(db, ticket, report, fills):
     qty = quote = D(0)
     for fill in fills:
         _validate_fill(ticket, fill, seen)
+        _check_fill_time(row, fill)
         seen.add(fill.trade_id)
         qty += fill.qty
         quote += fill.quote
@@ -443,7 +462,7 @@ DAY_MS = 86_400_000
 
 
 def exchange_day(server_ms):
-    if type(server_ms) is not int or not 0 < server_ms < 32503680000000:
+    if type(server_ms) is not int or not _MIN_VENUE_MS <= server_ms < 32503680000000:
         raise TradingError("Missing exchange server time. Cannot apply daily limits.")
     return server_ms // DAY_MS
 
@@ -511,8 +530,10 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled
         _closure_day(server_ms, sampled_at)
 
 
-def reserve(profile, ticket, key, allow=None):
+def reserve(profile, ticket, key, allow=None, *, server_ms=None):
     """Commit the exact intent before the first byte of the order can go out."""
+    if server_ms is not None:
+        exchange_day(server_ms)
     with _journal(profile, create=True) as db:
         db.execute("BEGIN IMMEDIATE")
         rows = _unresolved(db)
@@ -525,12 +546,14 @@ def reserve(profile, ticket, key, allow=None):
             and ticket.price > allow.price
             and rows[0]["key_hash"] == _fingerprint(key)
             and rows[0]["order_id"]
-            and rows[0]["status"] not in ("Unknown", *_SETTLING)
+            and rows[0]["status"] not in ("Unknown", "Disputed fill", *_SETTLING)
         ):
             raise TradingError("Resolve outstanding orders before submitting another.")
+        if not _has_column(db, "orders", "reserved_ms"):
+            db.execute("ALTER TABLE orders ADD COLUMN reserved_ms INTEGER")
         db.execute(
-            """INSERT INTO orders(client_id,venue,side,price,qty,maker,key_hash,created)
-                      VALUES(?,?,?,?,?,?,?,?)""",
+            """INSERT INTO orders(client_id,venue,side,price,qty,maker,key_hash,created,reserved_ms)
+                      VALUES(?,?,?,?,?,?,?,?,?)""",
             (
                 ticket.client_id,
                 ticket.venue,
@@ -540,6 +563,7 @@ def reserve(profile, ticket, key, allow=None):
                 int(ticket.maker),
                 _fingerprint(key),
                 int(time.time()),
+                server_ms,
             ),
         )
 
@@ -579,8 +603,8 @@ def _check_identity(db, ticket, order_id):
         raise TradingError("Exchange order ID already belongs to a different ticket.")
 
 
-def record_identity(profile, ticket, order_id):
-    """Keep a verified exchange POST identity even if the status request fails."""
+def record_identity(profile, ticket, order_id, *, disputed_quote=None, disputed_fee=None):
+    """Keep an identified order and any fill evidence without a known quantity."""
     if not _valid_id(order_id):
         raise TradingError("Invalid exchange order identity.")
     with _journal(profile) as db:
@@ -588,13 +612,36 @@ def record_identity(profile, ticket, order_id):
             raise TradingError("Missing real order journal.")
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            "SELECT * FROM orders WHERE client_id=? AND terminal=0 AND status='Unknown'",
+            "SELECT * FROM orders WHERE client_id=? AND terminal=0",
             (ticket.client_id,),
         ).fetchone()
         if not row or _ticket(row) != ticket or row["order_id"] not in ("", order_id):
             raise TradingError("Order changed. Check the exchange.")
         _check_identity(db, ticket, order_id)
-        db.execute("UPDATE orders SET order_id=? WHERE client_id=?", (order_id, ticket.client_id))
+        if disputed_quote is None and disputed_fee is None:
+            if row["status"] != "Unknown":
+                raise TradingError("Order changed. Check the exchange.")
+            db.execute("UPDATE orders SET order_id=? WHERE client_id=?", (order_id, ticket.client_id))
+            return
+        if row["status"] == "Awaiting fee" or (disputed_fee and ticket.venue != "Biconomy"):
+            raise TradingError("Invalid execution evidence.")
+        # Zero means a fill status or fee was present without a usable gross. Never
+        # invent a FIRO quantity from a dollar amount or assume the limit price.
+        columns = row.keys()
+        bounds = []
+        for name, value in (("disputed_quote", disputed_quote), ("disputed_fee", disputed_fee)):
+            if value is not None and (not value.is_finite() or value < 0):
+                raise TradingError("Invalid execution evidence.")
+            if name not in columns:
+                db.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
+            elif row[name] is not None:
+                value = max(value or D(0), D(row[name]))
+            bounds.append(str(value or D(0)))
+        db.execute(
+            """UPDATE orders SET order_id=?, disputed_quote=?, disputed_fee=?, status='Disputed fill'
+               WHERE client_id=?""",
+            (order_id, *bounds, ticket.client_id),
+        )
 
 
 def _valid_id(value):
@@ -692,12 +739,21 @@ def _merge_fee(row, filled, fee, *, settling):
 class TradeBatch:
     """Keep evidence from damaged pages, but only return complete, matching trades."""
 
-    def __init__(self):
+    def __init__(self, profile, ticket):
+        self._profile, self._ticket = profile, ticket
+        self._reservation = None
+        if profile is not None:
+            with _journal(profile) as db:
+                if db is not None:
+                    self._reservation = db.execute(
+                        "SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)
+                    ).fetchone()
         self._trades = {}
         self._fees = {}
         self._complete = True
 
-    def collect(self, rows, parse, *, limit):
+    def collect(self, rows, parse, *, limit, server_ms):
+        exchange_day(server_ms)
         if not isinstance(rows, list):
             self._complete = False
             return
@@ -706,6 +762,8 @@ class TradeBatch:
         for row in rows[:limit]:
             try:
                 fill = parse(row)
+                # Invalid dates must not contribute even to a lower bound.
+                _check_fill_time(self._reservation, fill, server_ms)
             except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
                 self._complete = False
                 continue
@@ -720,7 +778,8 @@ class TradeBatch:
             if fill.fee and fill.fee > self._fees.get(key, 0):
                 self._fees[key] = fill.fee
 
-    def verified(self, profile, ticket, report, *, changed=False):
+    def verified(self, report, *, changed=False):
+        profile, ticket = self._profile, self._ticket
         trades = self._trades.values()
         qty = sum((f.qty for f in trades), D(0))
         gross = sum((f.quote for f in trades), D(0))
@@ -801,7 +860,7 @@ def reconcile(profile, ticket, report, *, fills=None):
         if fills is not None:
             if not isinstance(fills, tuple):
                 raise TradingError("Unexpected trade history.")
-            quote = _merge_fills(db, ticket, report, fills)
+            quote = _merge_fills(db, ticket, report, fills, row)
             if ticket.venue == "Biconomy":
                 paid = sum((f.fee for f in fills), D(0))
                 if fee is not None and fee != paid:
@@ -813,6 +872,20 @@ def reconcile(profile, ticket, report, *, fills=None):
         # Preserve the quantity a known total describes. After more fills it
         # becomes a strict lower bound until a new total or trade list arrives.
         columns = row.keys()
+        if "disputed_quote" in columns and row["disputed_quote"] is not None:
+            low_quote = (quote or D(0)) < D(row["disputed_quote"])
+            low_fee = "disputed_fee" in columns and (fee or D(0)) < D(row["disputed_fee"] or 0)
+            below_bound = low_quote or low_fee
+            if (report.terminal and not report.filled) or (fills is not None and below_bound):
+                raise TradingError(f"{ticket.venue} executions disagree. Check the order and trades.")
+            # Biconomy and NonKYC recheck the order when reading trades. Let
+            # matching terminal reports enter the normal Awaiting fills state.
+            if not report.terminal or (fills is None and (ticket.venue == "MEXC" or below_bound)):
+                report = replace(report, terminal=False, status="Disputed fill")
+                if low_quote:
+                    quote = None
+                if low_fee:
+                    fee = None
         if "quote" not in columns:
             db.execute("ALTER TABLE orders ADD COLUMN quote TEXT")
         if "quote_filled" not in columns:
@@ -927,6 +1000,10 @@ def _has_table(db, name):
     )
 
 
+def _has_column(db, table, name):
+    return any(row["name"] == name for row in db.execute(f"PRAGMA table_info({table})"))
+
+
 def _consistent_total(qty, total, recorded, *, allow_flat=False):
     """A larger execution quantity increases gross, but its fees can stay flat."""
     prior, basis = recorded
@@ -952,6 +1029,7 @@ def _fill_totals(row, fills):
     fees = {}
     qty = quote = D(0)
     for fill in fills.values():
+        _check_fill_time(row, fill)
         qty += fill.qty
         quote += fill.quote
         fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
@@ -1102,32 +1180,49 @@ def _order_record(db, ledger, row, *, strict=True) -> OrderRecord:
         fills = {}
         filled = None
     else:
-        if status == "Operator verified closed":
-            filled = None
-        elif terminal and qty == filled:
+        if terminal and qty == filled and status != "Operator verified closed":
             # Older orders may have no trades. Never estimate proceeds from the limit
             # price or use a partial trade list as the final value for a receipt.
             gross = quote
             fees = tuple((asset, value) for asset, value in paid if value)
-    order = OrderRow(
+    order = _display_row(row, ticket, filled, fees, gross)
+    return OrderRecord(row["created"], order, tuple(fills.values()))
+
+
+def _display_row(row, ticket, filled, fees=(), gross=None):
+    return OrderRow(
         row["rowid"],
         ticket.venue,
         ticket.side,
         ticket.price,
         ticket.qty,
-        filled,
-        status,
-        bool(terminal),
+        None if row["status"] == "Operator verified closed" else filled,
+        row["status"],
+        bool(row["terminal"]),
         ticket.client_id,
         row["order_id"],
         fees,
         gross,
     )
-    return OrderRecord(row["created"], order, tuple(fills.values()))
+
+
+def recovery_rows(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
+    """Show outstanding tickets and the latest order per session side without reading fills."""
+    with _journal(profile) as db:
+        if db is None:
+            return ()
+        rows = db.execute(
+            """SELECT rowid,* FROM orders WHERE venue=? AND (
+                   terminal IS NOT 1 OR rowid IN (
+                       SELECT MAX(rowid) FROM orders WHERE venue=? AND rowid>? GROUP BY side
+                   )) ORDER BY rowid DESC""",
+            (venue, venue, since),
+        )
+        return tuple(_display_row(row, _checked_ticket(row), D(row["filled"])) for row in rows)
 
 
 @accounting_precision
-def dashboard_orders(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
+def dashboard_records(profile, venue, *, since=None) -> tuple[OrderRecord, ...]:
     """Show pending orders plus ten recent closures, or every order after a session cursor."""
     ledger = Ledger(venue)
     with _journal(profile) as db:
@@ -1150,7 +1245,7 @@ def dashboard_orders(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
                 (venue, since),
             )
         return tuple(
-            _order_record(db, ledger if has_fills else None, row, strict=False).order for row in rows
+            _order_record(db, ledger if has_fills else None, row, strict=False) for row in rows
         )
 
 
@@ -1163,6 +1258,33 @@ class OrderFilter:
     terminal: bool | None = None
     since: int | None = None
     until: int | None = None
+    session: int | None = None
+
+
+def session_membership(client_ids):
+    """Checksum the exact ticket set so a damaged mapping cannot silently change a receipt."""
+    return hashlib.sha256("\n".join(sorted(client_ids)).encode()).hexdigest()
+
+
+def _check_session(db, session):
+    error = "Incomplete session. Check individual orders in the full history."
+    if not _has_column(db, "sessions", "membership") or not _has_table(db, "session_orders"):
+        raise TradingError(error)
+    group = db.execute("SELECT venue, membership FROM sessions WHERE id=?", (session,)).fetchone()
+    if not group or not group["membership"]:
+        raise TradingError(error)
+    members = db.execute(
+        """SELECT s.client_id, o.venue, o.terminal FROM session_orders s
+           LEFT JOIN orders o USING(client_id) WHERE s.session_id=?""",
+        (session,),
+    )
+    ids = []
+    for row in members:
+        if row["venue"] != group["venue"] or row["terminal"] != 1:
+            raise TradingError(error)
+        ids.append(row["client_id"])
+    if not ids or session_membership(ids) != group["membership"]:
+        raise TradingError(error)
 
 
 def order_records(profile, filters: OrderFilter, *, limit=-1, offset=0):
@@ -1189,12 +1311,19 @@ def order_records(profile, filters: OrderFilter, *, limit=-1, offset=0):
             ).fetchone():
                 raise TradingError("Cannot match execution to its order. Check the real order journal.")
             available[venue] = ledger
+        scope = ""
+        if filters.session is not None:
+            if not _has_table(db, "sessions") and not _has_table(db, "session_orders"):
+                return
+            _check_session(db, filters.session)
+            scope = "AND client_id IN (SELECT client_id FROM session_orders WHERE session_id=:session)"
         rows = db.execute(
-            """SELECT rowid,*
+            f"""SELECT rowid,*
                FROM orders
                WHERE (:venue IS NULL OR venue=:venue) AND (:side IS NULL OR side=:side)
                  AND (:terminal IS NULL OR terminal=:terminal)
                  AND (:since IS NULL OR created>=:since) AND (:until IS NULL OR created<:until)
+                 {scope}
                ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
             {**vars(filters), "limit": limit, "offset": offset},
         )

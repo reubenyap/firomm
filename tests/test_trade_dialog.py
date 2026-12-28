@@ -1,6 +1,7 @@
 """Exercise the real trading UI and journal against in-process exchange doubles."""
 
 import os
+import sqlite3
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -14,9 +15,9 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QScrollArea
 
-from firomm import trade_dialog, trade_drafts
+from firomm import trade_dialog, trade_drafts, trade_presets, trading
 from firomm.execution import (
     Fill,
     Market,
@@ -121,8 +122,8 @@ class TradeDialogTests(unittest.TestCase):
     def configure(self, d, mode="Limit buy"):
         # These tests fill the entire manual form in one pass.
         d.setup.advanced.click()
-        d.mode.setCurrentText(mode)
-        self.assertEqual(d.mode.currentText(), mode)
+        d.mode.select(mode)
+        self.assertEqual(d.mode.currentData(), mode)
         for name, value in {
             "total": "10",
             "limit": "1.01",
@@ -162,7 +163,7 @@ class TradeDialogTests(unittest.TestCase):
         d = self.dialog()
         setup = d.setup
         self.assertTrue(setup.simple.isChecked())
-        d.mode.setCurrentText("Two-sided range")
+        d.mode.select("Two-sided range")
         self.assertTrue(d.fields["clip"].isVisible())
         self.assertFalse(d.limit_box.isVisible() or d.fields["participation"].isVisible())
         setup.forward.click()
@@ -217,7 +218,7 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_simple_limits_feedback_and_advanced_disclosure(self):
         d = self.dialog()
-        d.mode.setCurrentText("Buyback")
+        d.mode.select("Buyback")
         self.unlock(d, d.suggest)
         self.wait(lambda: d.control is None)
         self.assertFalse(d.fields["daily_usdt"].isVisible())
@@ -230,7 +231,7 @@ class TradeDialogTests(unittest.TestCase):
         d.fields["daily_usdt"].setText("100")
         self.assertFalse(d.setup.feedback.isVisible())
         d.setup.back.click()
-        self.assertEqual(d.mode.currentText(), "Buyback")
+        self.assertEqual(d.mode.currentData(), "Buyback")
         self.assertFalse(d.setup.limits_page)
         self.clients["MEXC"].return_value.preflight.assert_called_once()
         self.clients["MEXC"].return_value.submit.assert_not_called()
@@ -251,7 +252,7 @@ class TradeDialogTests(unittest.TestCase):
             TimeoutError(),
             Report("ask1", D(0), True, "Canceled"),
         ]
-        d.mode.setCurrentText("Two-sided range")
+        d.mode.select("Two-sided range")
         self.unlock(d, d.suggest)
         self.wait(lambda: d.control is None)
         d.setup.forward.click()
@@ -272,6 +273,12 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Proposed", sell.title.text())
         d.confirm.setText("TRADE MEXC")
         self.assertTrue(d.start.isEnabled())
+        # The two mocked preflights can finish in the same clock tick on Windows.
+        # Supply distinct book times so the chart can deduplicate repeated updates.
+        market = client.preflight.return_value
+        now = monotonic()
+        books = [market.display_book("MEXC", at) for at in (now - 1, now)]
+        client.preflight.side_effect = [replace(market, depth=book) for book in books]
         d.start.click()
         self.assertEqual(d.stop.text(), "Stop and cancel")
         self.wait(lambda: "Open" in sell.title.text())
@@ -279,7 +286,7 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("left", d.clock.text())
         self.assertIn("Account checked", d.dashboard.age.text())
         plot = d.checked_market.plot
-        self.assertEqual(len(plot.samples), client.preflight.call_count - 2)
+        self.assertEqual(list(plot.samples), [(book.at / 1000, book.mid) for book in books])
         self.assertEqual(len(plot.markers), 2)
         d.checked_market.view.setCurrentIndex(3)
         self.assertTrue(plot.trend)
@@ -287,6 +294,9 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(plot.grab().isNull())
         self.assertIn("locked", d.dashboard.metrics[0].note.text())
         self.assertEqual(d.dashboard.metrics[2].value.text(), "4.848 / 5.136")
+        self.assertIn("to loss stop", d.dashboard.metrics[2].note.text())
+        self.assertRegex(d.activity.toPlainText(), r"\d\d:\d\d:\d\d UTC   buy ")
+        self.assertFalse(d.log.isVisible())
         self.assertTrue(d.stop.isVisible())
         with patch.object(d, "alert_operator") as alert:
             QTest.keyClick(d.stop, Qt.Key_F12)
@@ -297,6 +307,12 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Partially filled, remainder canceled", buy.title.text())
         self.assertIn("1 fill, average 0.99,", d.log.toPlainText())
         self.assertIn("May still be live", sell.title.text())
+        self.assertIn("Up to 2.4 FIRO remaining", sell.note.text())
+        self.assertTrue(sell.copy_id.isVisible())
+        with patch.object(QApplication, "clipboard") as clipboard:
+            sell.copy_id.click()
+            clipboard.return_value.setText.assert_called_once_with("ask1")
+        self.assertFalse(d.activity.toPlainText())
         self.assertFalse(d.return_button.isVisible() or d.preview.isVisible())
         # Stopping a running session keeps the keys, so recovery needs no retyping.
         self.assertTrue(d.held.unlocked and d.permission.isChecked())
@@ -305,16 +321,110 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(d.dashboard.heading.text(), "Session receipt")
         self.assertIn("Bought 1 FIRO at 0.99 USDT on average", d.dashboard.summary.text())
         self.assertIn("Fees paid 0.00099 USDT", d.dashboard.summary.text())
+        self.assertEqual([t.value.text() for t in d.dashboard.results], ["0.99", "—", "—"])
+        self.assertIn("Cash change -0.99099 USDT", d.dashboard.breakdown.text())
+        self.assertFalse(sell.copy_id.isVisible())
         self.assertTrue(d.return_button.isVisible())
         self.assertTrue(d.lock_now.isVisible())
         d.return_button.click()
         self.assertTrue(d.setup.isVisible() and d.preview.isVisible())
         self.assertFalse(d.phrase.text() or d.confirm.text())
         # The session's settings come back, including the values that were suggested.
-        self.assertEqual(d.mode.currentText(), "Two-sided range")
+        self.assertEqual(d.mode.currentData(), "Two-sided range")
         self.assertEqual(d.fields["total"].text(), "2.4")
         self.assertTrue(d.fields["daily_usdt"].text())
         self.assertEqual(client.submit.call_count, 2)
+
+    def test_session_receipt_and_settings_reuse_do_not_authorize_more_orders(self):
+        d = self.dialog()
+        d.setup.notify_end.setChecked(True)
+        client = self.clients["MEXC"].return_value
+        client.submit.return_value = Report("bid1", D(10), True, "FILLED", D("10.1"))
+        client.fills.return_value = (
+            Fill("trade1", EPOCH, D("1.01"), D(10), D("10.1"), D("0.01"), "USDT", False),
+        )
+        self.preview(d)
+        d.confirm.setText("TRADE MEXC")
+        with patch.object(d, "alert_operator") as alert:
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            alert.assert_called_once_with(completed=True)
+        volume, matched, equity = d.dashboard.results
+        self.assertEqual((volume.value.text(), matched.value.text()), ("10.1", "—"))
+        self.assertIn("1 taker", volume.note.text())
+        self.assertEqual(equity.value.text(), "-0.11")
+        self.assertIn("-0.11 vs holding", equity.note.text())
+        d.return_button.click()
+        d.lock_now.click()
+        d.fields["total"].setText("5")
+        d.fields["daily_usdt"].setText("60")
+
+        def reuse(dialog):
+            dialog.session.setCurrentIndex(1)
+            self.assertTrue(dialog.use_settings.isEnabled())
+            dialog.use_settings.click()
+            return dialog.result()
+
+        with patch.object(trade_dialog.TradeHistory, "exec", reuse):
+            d.show_history()
+        self.assertEqual(d.fields["total"].text(), "10")
+        self.assertEqual(d.fields["daily_usdt"].text(), "60")
+        self.assertFalse(d.held.unlocked or d.permission.isChecked() or d.control)
+        self.assertTrue(volume.isHidden())
+        client.submit.assert_called_once()
+
+    def check_throttle_alert(self, notify_end):
+        d = self.dialog()
+        self.configure(d)
+        d.private_updates.setChecked(True)
+        d.setup.notify_end.setChecked(notify_end)
+        client = self.clients["MEXC"].return_value
+        client.submit.return_value = Report("bid1", D(10), True, "FILLED", D("10.1"))
+        client.fills.return_value = (
+            Fill("trade1", EPOCH, D("1.01"), D(10), D("10.1"), D("0.01"), "USDT", False),
+        )
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        d.confirm.setText("TRADE MEXC")
+        with (
+            patch.object(trading, "PrivateStream") as stream,
+            patch.object(d, "alert_operator") as alert,
+        ):
+            stream.return_value.throttled = False
+
+            def throttle_on_close():
+                stream.return_value.throttled = True
+                stream.call_args.args[1].set()
+
+            stream.return_value.close.side_effect = throttle_on_close
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            alert.assert_called_once_with()
+        self.assertIn(trading.THROTTLED, d.status.text())
+        self.assertIsNone(pending(self.profile))
+        self.assertEqual(d.dashboard.results[0].value.text(), "10.1")
+        self.assertEqual(d.dashboard.results[2].value.text(), "—")
+
+    def test_private_throttle_alerts_even_with_end_alerts_disabled(self):
+        self.check_throttle_alert(False)
+
+    def test_private_throttle_takes_priority_over_end_alerts(self):
+        self.check_throttle_alert(True)
+
+    def test_grouping_failure_does_not_obscure_the_journal_or_receipt(self):
+        d = self.dialog()
+        self.preview(d)
+        client = self.clients["MEXC"].return_value
+        client.submit.return_value = Report("bid1", D(0), True, "Canceled")
+        d.confirm.setText("TRADE MEXC")
+        with patch.object(trade_dialog, "save_session", side_effect=TradingError("group")):
+            d.start.click()
+            self.wait(lambda: d.control is None)
+        self.assertEqual(d.dashboard.heading.text(), "Session receipt")
+        self.assertIn("Could not group", d.status.text())
+        self.assertIn("bid1", d.log.toPlainText())
+        self.assertIsNone(pending(self.profile))
+        self.assertTrue(d.return_button.isVisible())
 
     def test_generic_background_notification_does_not_include_financial_details(self):
         d = self.dialog()
@@ -326,12 +436,27 @@ class TradeDialogTests(unittest.TestCase):
             tray.return_value.showMessage.assert_called_once_with(
                 "FiroMM", "Trading needs attention. Check your orders.", tray.Warning
             )
+            d.alert_operator(completed=True)
+            tray.return_value.showMessage.assert_called_with(
+                "FiroMM", "Session ended. Review the receipt.", tray.Information
+            )
+
+    def test_fresh_profile_offers_public_prices_paper_and_key_setup(self):
+        self.profile = Path(self.enterContext(TemporaryDirectory()))
+        d = self.dialog()
+        self.assertIn("Paper trading", d.access_title.text())
+        self.assertIn("Connect", d.access_title.text())
+        self.assertFalse(d.setup.notify_end.isChecked() or d.market.timer.isActive())
+        with patch.object(d, "manage_keys") as keys:
+            d.check_buttons["Access"].click()
+            keys.assert_called_once()
+        self.clients["MEXC"].assert_not_called()
 
     def test_suggestions_are_read_only_and_require_a_separate_preview(self):
         for venue in TRADING_VENUES:
             with self.subTest(venue=venue):
                 d = self.dialog(venue)
-                d.mode.setCurrentText("Two-sided range")
+                d.mode.select("Two-sided range")
                 for field in (
                     *d.fields.values(),
                     d.mode,
@@ -371,7 +496,7 @@ class TradeDialogTests(unittest.TestCase):
         limits = Limits(D(0), D(100), D(80), D(4))
         assess(self.profile, limits, market, (), market.fee, commit=True, venue=venue)
         d = self.dialog(venue)
-        d.mode.setCurrentText("Two-sided range")
+        d.mode.select("Two-sided range")
         d.fields["width"].setText("125")
         self.unlock(d, d.suggest)
         self.wait(lambda: d.control is None)
@@ -394,7 +519,7 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(lambda: d.control is None)
         self.assertEqual(d.read_plan().total, D("1.9"))
         self.assertEqual(d.read_plan().minutes, 8)
-        d.mode.setCurrentText("Buyback")
+        d.mode.select("Buyback")
         self.assertFalse(d.fields["total"].text() or d.fields["target_firo"].text())
         self.assertEqual(d.fields["minutes"].text(), "8")
         self.assertEqual(d.fields["daily_usdt"].text(), "80")
@@ -471,7 +596,7 @@ class TradeDialogTests(unittest.TestCase):
         self.configure(d)
         for edit in (
             lambda: d.fields["total"].setText("25"),
-            lambda: d.mode.setCurrentText("Limit sell"),
+            lambda: d.mode.select("Limit sell"),
         ):
             self.unlock(d, d.test_order)
             self.wait(lambda: d.control is None)
@@ -677,6 +802,9 @@ class TradeDialogTests(unittest.TestCase):
             d.start.click()
             self.wait(lambda: d.control is None)
             session.assert_called_once()
+            self.assertIs(
+                session.call_args.kwargs["preview_depth"], self.clients["MEXC"].return_value.last_depth
+            )
             plan = session.call_args.args[2]
             self.assertTrue(plan.private_updates)
             self.assertEqual(plan.max_age, 120)
@@ -847,6 +975,29 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(lambda: d.control is None)
         self.assertEqual(client.preflight.call_count, 3)
         client.submit.assert_not_called()
+
+    def test_broken_recent_fill_log_does_not_hide_recovery_for_a_live_order(self):
+        old = Ticket("NonKYC", "buy", D(1), D(3), new_id())
+        reserve(self.profile, old, self.entries["NonKYC"].key)
+        reconcile(self.profile, old, Report("old", D(0), True, "Canceled"), fills=())
+        order = Ticket("MEXC", "buy", D(1), D(10), new_id())
+        reserve(self.profile, order, self.entries["MEXC"].key)
+        with closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as db, db:
+            db.execute("ALTER TABLE nonkyc_fills DROP COLUMN quote")
+
+        d = self.dialog()
+        self.assertEqual(d.stage.text(), "Recovery")
+        self.assertTrue(d.cancel.isVisible() and d.query.isVisible())
+        self.assertIn("Recent order log unavailable", d.status.text())
+        self.assertFalse(d.log.isVisible() or d.preview.isVisible())
+        self.unlock(d, d.cancel)
+        self.wait(lambda: d.control is None)
+        self.clients["MEXC"].return_value.cancel.assert_called_once_with(order)
+        self.assertIsNone(pending(self.profile))
+        self.assertIn("Recent order log unavailable", d.status.text())
+        d.return_button.click()
+        self.assertEqual(d.stage.text(), "Check orders")
+        self.assertFalse(d.preview.isVisible())
 
     def test_recovery_prioritizes_live_sell_over_earlier_closed_buy(self):
         bid = Ticket("MEXC", "buy", D(1), D(10), new_id())
@@ -1286,8 +1437,15 @@ class TradeDialogTests(unittest.TestCase):
     def open_desk(self):
         worker = Worker(self.profile)
         w = Window(worker)
+
+        def close_desk():
+            # Finish cancellation before the mock exchange clients are removed.
+            if w.real_dialog and w.real_dialog.control:
+                self.close_dialog(w.real_dialog)
+            w.close()
+
         self.addCleanup(worker.close)
-        self.addCleanup(w.close)
+        self.addCleanup(close_desk)
         worker.start()
         w.resize(1024, 768)
         w.show()
@@ -1340,7 +1498,7 @@ class TradeDialogTests(unittest.TestCase):
         # NonKYC has no draft yet. MEXC keeps its own.
         self.assertFalse(any(f.text() for f in d.fields.values()))
         d.exchange.setCurrentText("MEXC")
-        self.assertEqual((d.mode.currentText(), d.fields["total"].text()), ("Buyback", "10"))
+        self.assertEqual((d.mode.currentData(), d.fields["total"].text()), ("Buyback", "10"))
         d.exchange.setCurrentText("NonKYC")
         self.assertFalse(any(f.text() for f in d.fields.values()))
 
@@ -1389,6 +1547,46 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("Unresolved", d.status.text())
         for client in self.clients.values():
             client.assert_not_called()
+
+    def test_completed_startup_recovery_restores_saving_setup_preferences(self):
+        order = Ticket("MEXC", "buy", D(1), D(3), new_id())
+        reserve(self.profile, order, self.entries["MEXC"].key)
+        w = self.open_desk()
+        d = w.real_dialog
+        self.unlock(d, d.cancel)
+        self.wait(d.return_button.isVisible)
+        self.assertIsNone(w.unresolved)
+        self.assertEqual(w.real.text(), "Real trading")
+        d.return_button.click()
+        d.exchange.setCurrentText("Biconomy")
+        d.setup.advanced.click()
+        d.setup.notify_end.setChecked(True)
+        d.market.window_size.setCurrentIndex(2)
+        w.close()
+        w.worker.close()
+        again = self.open_desk().real_dialog
+        self.assertEqual(again.venue, "Biconomy")
+        self.assertTrue(again.setup.advanced.isChecked())
+        self.assertTrue(again.setup.notify_end.isChecked())
+        self.assertEqual(again.market.window_size.currentIndex(), 2)
+
+    def test_recovery_during_simulation_returns_to_paper_and_preserves_venue(self):
+        order = Ticket("MEXC", "buy", D(1), D(3), new_id())
+        reserve(self.profile, order, self.entries["MEXC"].key)
+        worker = Mock(profile=self.profile, failed=Event())
+        worker.poll.return_value = View("PAPER", "Running", False, Config(), (), ())
+        w = Window(worker)
+        self.addCleanup(w.close)
+        w.show()
+        w.poll()
+        w.last_trading_venue = "Biconomy"
+        self.unlock(w.real_dialog, w.real_dialog.cancel)
+        self.wait(lambda: w.real_dialog is None)
+        self.assertTrue(w.paper_page.isVisible())
+        self.assertIsNone(w.unresolved)
+        self.assertFalse(w.real.isEnabled())
+        w.close()
+        self.assertEqual(trade_presets.preferences(self.profile)["venue"], "Biconomy")
 
     def test_switch_back_from_paper_and_f12_cancels_the_order(self):
         w = self.open_desk()
@@ -1641,6 +1839,71 @@ class TradeDialogTests(unittest.TestCase):
             self.assertTrue(d.market.isVisible() and d.orders.isVisible())
             self.assertFalse(d.market.timer.isActive() or d.checked_market.isVisible())
 
+    def test_chart_edits_only_change_draft_and_require_new_budget_approval(self):
+        d = self.dialog()
+        self.configure(d)
+        d.setup.simple.click()
+        d.setup.by_budget.click()
+        budget = d.setup.budget
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+
+        def read(venue, stop, on_rules):
+            on_rules(market.rules)
+            return market.display_book(venue, monotonic())
+
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.Yes),
+            patch("firomm.trade_market.read_depth", side_effect=read) as depth,
+        ):
+            d.market.toggle.click()
+            d.market.thread.join(2)
+            d.market.tick()
+            self.app.processEvents()
+            d.fields["limit"].setText("1.0000")
+            budget.cash.setText("10")
+            budget.apply.click()
+            self.assertEqual(d.read_plan().total, D("9.9"))
+            d.setup.forward.click()
+            plot = d.market.plot
+            for side in (0, 1):
+                pos = plot._price_rect(side, 0).center().toPoint()
+                QTest.mouseClick(plot, Qt.LeftButton, pos=pos)
+                if side == 0:  # Same number with a different format should be a no-op.
+                    self.assertEqual(d.fields["limit"].text(), "1.0000")
+                    self.assertTrue(d.setup.limits_page)
+                    self.assertFalse(d.setup.budget_pending())
+            self.assertFalse(d.setup.limits_page)
+            self.assertTrue(d.setup.budget_pending())
+            self.assertEqual(d.fields["limit"].text(), "1.02")
+            self.assertEqual(d.dashboard.metrics[0].value.text(), "—")
+            self.clients["MEXC"].assert_not_called()
+            depth.assert_called_once()
+            budget.apply.click()
+            self.assertEqual(d.read_plan().total, D("9.7"))
+            self.unlock(d, d.preview)
+            self.wait(d.start.isVisible)
+            d.market.prices_edited.emit({"limit": "0.99"})
+            self.assertEqual(d.plan.limit, D("1.02"))
+            self.assertEqual(d.fields["limit"].text(), "1.02")
+            client.submit.assert_not_called()
+
+    def test_sizing_advice_expires_on_lock_and_does_not_become_a_field_error(self):
+        d = self.dialog()
+        self.configure(d)
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        d.fields["total"].setText("120")
+        check = d.check_buttons["Strategy"]
+        self.assertIn("Review", check.text())
+        self.assertIn("100 USDT free", check.toolTip())
+        check.click()
+        self.assertTrue(d.fields["total"].hasFocus())
+        self.assertIsNone(d.setup.invalid)
+        d.lock_now.click()
+        self.assertNotIn("100 USDT free", check.toolTip())
+        self.assertNotIn("100 USDT free", d.setup.sizing_note.text())
+
     def test_check_balances_sizes_a_budget_without_applying_a_suggestion(self):
         d = self.dialog()
         self.assertEqual(set(d.problems), {"Strategy", "Limits"})
@@ -1799,7 +2062,7 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_applied_budget_survives_identical_suggestion_refresh_and_exchange_change(self):
         d = self.dialog()
-        d.mode.setCurrentText("Limit buy")
+        d.mode.select("Limit buy")
         self.unlock(d, d.suggest)
         self.wait(lambda: d.control is None)
         suggested = d.fields["total"].text()
@@ -1825,7 +2088,7 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_changed_suggested_price_requires_a_new_applied_size(self):
         d = self.dialog()
-        d.mode.setCurrentText("Limit buy")
+        d.mode.select("Limit buy")
         self.unlock(d, d.suggest)
         self.wait(lambda: d.control is None)
         d.setup.by_budget.click()
@@ -1928,8 +2191,8 @@ class TradeDialogTests(unittest.TestCase):
         d.setup.budget.apply.click()
         size = d.fields["total"].text()
         self.assertEqual(d.dashboard.metrics[0].value.text(), size)
-        d.mode.setCurrentText("Limit sell")
-        d.mode.setCurrentText("Limit buy")
+        d.mode.select("Limit sell")
+        d.mode.select("Limit buy")
         self.assertTrue(size)
         self.assertEqual(d.fields["total"].text(), size)
 
@@ -1949,7 +2212,7 @@ class TradeDialogTests(unittest.TestCase):
                 "fields": {"limit": "1.1", "total": "2", "minutes": "15", "fee_pct": "0.2"},
             }
         )
-        self.assertEqual((d.mode.currentText(), d.read_plan().total), ("Limit sell", D(2)))
+        self.assertEqual((d.mode.currentData(), d.read_plan().total), ("Limit sell", D(2)))
         self.assertFalse(d.private_updates.isChecked() or d.setup.one_sided.isChecked())
         self.assertEqual(d.read_plan().limits, limits)
         d.apply_preset("clear")
@@ -1982,16 +2245,72 @@ class TradeDialogTests(unittest.TestCase):
         d = w.real_dialog
         d.exchange.setCurrentText("Biconomy")
         d.setup.advanced.click()
+        d.setup.notify_end.setChecked(True)
+        d.market.window_size.setCurrentIndex(2)
         self.open_keys(d)
         w.close()
         w.worker.close()
         again = self.open_desk()
         self.assertTrue(again.real_dialog.setup.advanced.isChecked())
+        self.assertTrue(again.real_dialog.setup.notify_end.isChecked())
+        self.assertEqual(again.real_dialog.market.window_size.currentIndex(), 2)
         self.assertEqual(again.real_dialog.venue, "Biconomy")
         self.assertFalse(again.real_dialog.held.unlocked or again.real_dialog.permission.isChecked())
         self.assertFalse(again.real_dialog.market.timer.isActive())
         for factory in self.clients.values():
             factory.assert_not_called()
+
+    def test_selling_available_inventory_has_an_advisory_fee_buffer(self):
+        d = self.dialog()
+        self.configure(d, "Limit sell")
+        d.setup.simple.click()
+        market = self.clients["MEXC"].return_value.preflight.return_value
+        for free, advice in (
+            ("9.99", "Reduce the sell size"),
+            ("10", "Consider keeping 10.02 FIRO free"),
+            ("10.02", ""),
+        ):
+            with self.subTest(free=free):
+                book = replace(market, firo=D(free), total_firo=D(11))
+                d.setup.set_balances(book)
+                if advice:
+                    self.assertIn(advice, d.setup.sizing_note.text())
+                else:
+                    self.assertIsNone(d.setup.sizing_issue())
+                if D(free) >= 10:
+                    trading.preview_details(d.read_plan(), book, self.profile)
+
+    def test_preset_rechecks_budget_after_market_rule_change_even_during_naming(self):
+        d = self.dialog()
+        self.configure(d)
+        d.setup.simple.click()
+        d.setup.by_budget.click()
+        d.fields["limit"].setText("1.00")
+        d.setup.budget.cash.setText("10")
+        rules = self.clients["MEXC"].return_value.preflight.return_value.rules
+
+        def name(*args):
+            d.market.rules_changed.emit(rules)
+            return "Stale", True
+
+        def save(dialog):
+            if not during_name:
+                d.market.rules_changed.emit(rules)
+            with patch.object(QInputDialog, "getText", side_effect=name) as prompt:
+                dialog.save_current()
+                self.assertEqual(prompt.called, during_name)
+            self.assertIn("Apply the budget", dialog.notice.text())
+            return 0
+
+        for during_name in (False, True):
+            with self.subTest(during_name=during_name):
+                d.market.rules_changed.emit(replace(rules, step=D("0.01")))
+                d.setup.budget.apply.click()
+                self.assertEqual(d.read_plan().total, D("9.98"))
+                with patch.object(trade_dialog.PresetDialog, "exec", save):
+                    d.open_presets()
+                self.assertTrue(d.setup.budget_pending())
+                self.assertFalse(trade_presets.read_presets(self.profile))
 
     def test_confirmation_rechecks_keys_before_authorizing_balance_changes(self):
         d, client, transfer = self.balance_transfer()
@@ -2058,21 +2377,21 @@ class TradeDialogTests(unittest.TestCase):
         d = self.dialog()
         self.configure(d, "Two-sided range")
         d.fields["width"].setText("125")
-        d.mode.setCurrentText("Limit sell")
+        d.mode.select("Limit sell")
         # An entry shared by two strategies carries over until the second has its own.
         self.assertEqual(d.fields["total"].text(), "10")
         d.fields["total"].setText("3")
         d.fields["limit"].setText("1.5")
         d.exchange.setCurrentText("NonKYC")
         self.assertFalse(any(f.text() for f in d.fields.values()))
-        d.mode.setCurrentText("Buyback")
+        d.mode.select("Buyback")
         d.fields["total"].setText("7")
         d.fields["minutes"].setText("soon")
         d.exchange.setCurrentText("MEXC")
-        self.assertEqual(d.mode.currentText(), "Limit sell")
+        self.assertEqual(d.mode.currentData(), "Limit sell")
         self.assertEqual((d.fields["total"].text(), d.fields["limit"].text()), ("3", "1.5"))
         self.assertEqual(d.fields["daily_usdt"].text(), "75")
-        d.mode.setCurrentText("Two-sided range")
+        d.mode.select("Two-sided range")
         self.assertEqual((d.fields["total"].text(), d.fields["width"].text()), ("10", "125"))
         d.exchange.setCurrentText("NonKYC")
         # Within one visit even a mistyped entry comes back as it was left.
@@ -2084,14 +2403,14 @@ class TradeDialogTests(unittest.TestCase):
             self.assertNotIn(secret, stored)
         self.assertNotIn("soon", stored)
         again = self.dialog("NonKYC")
-        self.assertEqual(again.mode.currentText(), "Buyback")
+        self.assertEqual(again.mode.currentData(), "Buyback")
         self.assertEqual((again.fields["total"].text(), again.fields["minutes"].text()), ("7", ""))
         again.exchange.setCurrentText("MEXC")
         again.setup.advanced.click()
-        self.assertEqual(again.mode.currentText(), "Two-sided range")
+        self.assertEqual(again.mode.currentData(), "Two-sided range")
         plan = again.read_plan()
         self.assertEqual((plan.total, plan.width, plan.limits.daily_usdt), (10, 125, 75))
-        again.mode.setCurrentText("Limit sell")
+        again.mode.select("Limit sell")
         self.assertEqual(again.read_plan().limit, D("1.5"))
         self.assertFalse(again.held.unlocked or again.permission.isChecked())
         again.close()

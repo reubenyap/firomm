@@ -661,6 +661,58 @@ class BiconomyTradeTests(unittest.TestCase):
         self.assertEqual(self.conn.request.call_args.args, ("POST", "/api/v3/trade/cancelOrder"))
         self.assertEqual(outstanding(self.profile), (BUY,))
 
+    def test_unquantified_create_fill_needs_matching_history_trades_and_fee(self):
+        missing = dict(NEW, filledTotal="0.54")
+        del missing["filledAmount"]
+        zero = dict(HISTORY, filledAmount="0", filledTotal="0", fee="0")
+        for ack in (
+            missing,
+            dict(NEW, status="FILLED"),
+            dict(NEW, filledAmount="4", status="PARTIALLY_FILLED"),
+            dict(NEW, filledAmount="4", fee="0.00054"),
+        ):
+            with self.subTest(ack=ack), TemporaryDirectory() as td:
+                profile = Path(td)
+                client = trade.Client(self.entry, self.stop, profile)
+                self.ready(ack)
+                client.preflight()
+                reserve(profile, BUY, self.entry.key)
+                with self.assertRaises(BiconomyError):
+                    client.submit(BUY)
+                self.replies(CLOCK, 400103, zero)
+                with self.assertRaises(TradingError):
+                    trading.resolve(profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(last_report(profile, BUY).status, "Disputed fill")
+                self.replies(CLOCK, 400103, HISTORY, CLOCK, HISTORY, [TRADE])
+                with self.assertRaisesRegex(TradingError, "fee currency"):
+                    trading.resolve(profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(pending_fee(profile, BUY), D(TRADE["fee"]))
+                confirm_fee(profile, self.entry.key, BUY, "USDT")
+                self.assertFalse(outstanding(profile))
+
+    def test_bad_cancel_ack_preserves_independent_gross_and_fee_before_stale_history(self):
+        zero = dict(HISTORY, filledAmount="0", filledTotal="0", fee="0")
+        for ack, lower in (
+            (dict(NEW, fee="0.00054"), dict(HISTORY, fee="0")),
+            (dict(NEW, filledAmount="4", filledTotal="0.54"), dict(HISTORY, filledTotal="0.53")),
+        ):
+            with self.subTest(ack=ack), TemporaryDirectory() as td:
+                self.profile = Path(td)
+                self.prior()
+                self.replies(CLOCK, NEW, ack, zero)
+                with self.assertRaises(TradingError):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
+                self.assertEqual(len(self.writes()), 1)
+                self.assertEqual(last_report(self.profile, BUY).status, "Disputed fill")
+                self.replies(CLOCK, 400103, lower)
+                with self.assertRaises(TradingError):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(last_report(self.profile, BUY).status, "Disputed fill")
+                self.replies(CLOCK, 400103, HISTORY, CLOCK, HISTORY, [TRADE])
+                with self.assertRaisesRegex(TradingError, "fee currency"):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+                self.assertEqual(pending_fee(self.profile, BUY), D(TRADE["fee"]))
+
     def test_invalid_quote_does_not_discard_known_execution(self):
         self.prior()
         self.replies(CLOCK, dict(PARTIAL, filledTotal="0"))
@@ -706,6 +758,16 @@ class BiconomyTradeTests(unittest.TestCase):
         with self.assertRaises(BiconomyError):
             self.client.query(BUY)
         self.assertEqual(last_report(self.profile, BUY).filled, D(1))
+
+    def test_future_finish_and_trade_dates_cannot_confirm_a_fill(self):
+        self.prior(CLOSED)
+        tomorrow = EPOCH + 86_400_000
+        self.replies(CLOCK, dict(HISTORY, finishTime=tomorrow), [dict(TRADE, time=tomorrow)])
+        with self.assertRaises(BiconomyError):
+            self.client.fills(BUY, CLOSED)
+        self.assertEqual(outstanding(self.profile), (BUY,))
+        self.replies(CLOCK, HISTORY, [TRADE])
+        self.assertEqual(self.client.fills(BUY, CLOSED)[0].time_ms, EPOCH + 1)
 
     def test_per_order_totals_and_unknown_fees(self):
         self.prior(CLOSED)

@@ -25,7 +25,7 @@ from firomm.execution import (
     Ticket,
     TradingError,
     confirm_fee,
-    dashboard_orders,
+    dashboard_records,
     history,
     mark_unsent,
     new_id,
@@ -290,7 +290,7 @@ class HistoryTests(unittest.TestCase):
             db.execute("UPDATE mexc_fills SET quote='40' WHERE trade_id='trade1'")
         self.assertIn("Inconsistent fill history", history(self.profile))
         self.assertNotIn("41.01", history(self.profile))
-        current, damaged = dashboard_orders(self.profile, self.bid.venue)
+        current, damaged = (r.order for r in dashboard_records(self.profile, self.bid.venue))
         self.assertTrue(current.possibly_live)
         self.assertEqual(pending(self.profile), active)
         self.assertIsNone(damaged.gross)
@@ -368,7 +368,7 @@ class HistoryTests(unittest.TestCase):
                 log = history(self.profile)
                 self.assertIn("Inconsistent fill history", log)
                 self.assertNotIn("USDT gross", log)
-                (damaged,) = dashboard_orders(self.profile, self.bid.venue)
+                damaged = dashboard_records(self.profile, self.bid.venue)[0].order
                 self.assertIsNone(damaged.gross)
                 self.assertIsNone(damaged.filled)
                 for fills in (True, False):

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from firomm import trading
 from firomm.execution import Report, TradingError, history, last_report, pending, reconcile, reserve
 from firomm.mexc_trade import Client
+from firomm.model import EPOCH
 from firomm.vault import Entry
 from tests.test_mexc_trade import BUY, order, trade
 
@@ -30,6 +31,7 @@ class MexcReconciliationTests(unittest.TestCase):
         )
         self.enterContext(patch.object(trading, "can_poll_orders", return_value=True))
         self.enterContext(patch.object(Client, "_authorize", return_value=None))
+        self.enterContext(patch.object(Client, "_timestamp", return_value=EPOCH))
         self.enterContext(patch.object(Client, "_signed", side_effect=self.read))
 
     def read(self, method, ticket=None, order_id=None):

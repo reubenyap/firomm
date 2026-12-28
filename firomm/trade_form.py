@@ -5,7 +5,7 @@ from decimal import Decimal as D
 
 from .execution import TradingError
 from .live_limits import Limits
-from .risk import BP, accounting_precision
+from .risk import BP, accounting_precision, up
 
 FIELDS = {
     "total": "Total FIRO",
@@ -96,6 +96,61 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
 
 
 @accounting_precision
+def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
+    """Check the entered sizes against known facts, even on a partially filled form."""
+    pair = mode == "Two-sided range"
+    key = "upper" if pair else "limit"
+    price = values.get(key)
+    total = values.get("total")
+    clip = values.get("clip")
+    size_field = "budget" if budget else "total"
+    if clip and total and clip > total:
+        return FieldError(
+            "clip", f"Keep the order cap at or below the total of {total.normalize():f} FIRO."
+        )
+    if rules:
+        for name in ("lower", "upper") if pair else ("limit",):
+            if values.get(name) and values[name] % rules.tick:
+                return FieldError(name, f"Set {FIELDS[name]} in multiples of {rules.tick:f} USDT.")
+        # A liquidation can sell above its floor. Only the quantity minimum
+        # is conclusive until preview knows the actual ask.
+        check_value = price and mode != "Liquidation"
+        for name, title, qty in (
+            (size_field, "Budget size" if budget else "Total", total),
+            ("clip", "Order cap", clip),
+        ):
+            if qty and qty % rules.step:
+                return FieldError(name, f"{title} must be a multiple of {rules.step:f} FIRO.")
+            if qty and (qty < rules.min_qty or check_value and qty * price < rules.min_value):
+                value_floor = rules.min_value / price if check_value else 0
+                minimum = up(max(rules.min_qty, value_floor), rules.step)
+                at = f" at {price:f} USDT" if check_value else ""
+                return FieldError(
+                    name, f"{title} is below the exchange minimum of {minimum.normalize():f} FIRO{at}."
+                )
+    if free is not None and total and values.get("fee_pct"):
+        fee = 1 + values["fee_pct"] / 100
+        cash, inventory = free
+        if price and (pair or mode in ("Limit buy", "Buyback")) and total * price * fee > cash:
+            return FieldError(
+                "cash" if budget else "total",
+                f"Only {cash:f} USDT free at last check. Reduce the buy size to cover fees.",
+            )
+        if (pair or mode in ("Limit sell", "Liquidation")) and total * fee > inventory:
+            if total <= inventory:
+                return FieldError(
+                    "inventory" if budget else "total",
+                    f"{inventory:f} FIRO free at last check. Consider keeping "
+                    f"{(total * fee).normalize():f} FIRO free if fees are charged in FIRO.",
+                )
+            return FieldError(
+                "inventory" if budget else "total",
+                f"Only {inventory:f} FIRO free at last check. Reduce the sell size.",
+            )
+    return None
+
+
+@accounting_precision
 def budget_size(mode, fields, cash, inventory, rules=None):
     """Convert independent spending caps to the common FIRO total, rounding down once.
 
@@ -122,15 +177,11 @@ def budget_size(mode, fields, cash, inventory, rules=None):
     if qty >= 10**12:
         raise FieldError("budget", "Reduce the budget to fit the 12-digit FIRO quantity limit.")
     if rules:
-        if price % rules.tick:
-            raise FieldError(key, f"Use a price in multiples of {rules.tick:f} USDT.")
-        if pair and fields.get("lower") and parse_field("lower", fields["lower"], mode) % rules.tick:
-            raise FieldError("lower", f"Use a range floor in multiples of {rules.tick:f} USDT.")
-        if qty < rules.min_qty or (mode != "Liquidation" and qty * price < rules.min_value):
-            raise FieldError(
-                "budget",
-                f"Below the exchange minimum of {rules.min_qty:f} FIRO and {rules.min_value:f} USDT.",
-            )
+        values = {key: price, "total": qty}
+        if pair and fields.get("lower"):
+            values["lower"] = parse_field("lower", fields["lower"], mode)
+        if issue := sizing_issue(mode, values, rules, budget=True):
+            raise issue
     return qty, qty * price * fee if buy else None, qty * fee if sell else None
 
 

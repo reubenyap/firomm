@@ -36,6 +36,8 @@ from .risk import accounting_precision
 _PERMISSIONS = {"SPOT_ACCOUNT_READ", "SPOT_DEAL_READ", "SPOT_DEAL_WRITE"}
 _FILL_LIMIT = 1000
 _OPEN_STATUSES = ("NEW", "PARTIALLY_FILLED")
+_FILL_STATUSES = ("FILLED", "PARTIALLY_FILLED", "PARTIALLY_CANCELED")
+_QUOTE_FIELDS = ("cumulativeQuoteQty", "cummulativeQuoteQty")
 
 
 def _kind(ticket):
@@ -102,13 +104,27 @@ def _status(row, ticket, order_id, filled, acknowledgement):
 
 def _quote(row, filled):
     quote = None
-    for field in ("cumulativeQuoteQty", "cummulativeQuoteQty"):
+    for field in _QUOTE_FIELDS:
         if field in row:
             value = _amount(row[field])
             if bool(value) != bool(filled) or (quote is not None and value != quote):
                 raise MexcError("Inconsistent MEXC quote total.")
             quote = value
     return quote
+
+
+def _fill_hint(row):
+    """Retain the strongest usable gross even if another field is corrupt."""
+    floor = D(0) if row.get("status") in _FILL_STATUSES else None
+    for field in _QUOTE_FIELDS:
+        if field in row:
+            try:
+                value = _amount(row[field])
+            except (ArithmeticError, ValueError):
+                continue
+            if value:
+                floor = max(floor or D(0), value)
+    return floor
 
 
 def _book(rules, data):
@@ -145,6 +161,7 @@ class Client:
         self._entry = entry
         self._cancelled = cancelled
         self._ready = None
+        self.last_depth = None
         self._listen_key = None
         self.post_attempted = False
         self.cancel_attempted = False
@@ -371,6 +388,12 @@ class Client:
         self._depth_at = time.monotonic()
         book = Context().run(_book, rules, api._get("depth", account_time=self._depth_time))
         self._depth_time()
+        # REST has no source timestamp. Compare the complete raw levels before
+        # removing our working orders or truncating depth for the dashboard.
+        prior = self.last_depth
+        if prior and (book.seq < prior.seq or (book.seq == prior.seq and book != prior)):
+            raise MexcError("MEXC depth changed inconsistently. Stop and preview again.")
+        self.last_depth = book
         return book
 
     def prices(self, active=(), bounds=None, *, rules=None):
@@ -384,6 +407,7 @@ class Client:
 
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
+        self.post_attempted = False
         with self._operation():
             self._check_sync()
             if allow is not None:
@@ -495,19 +519,29 @@ class Client:
         return self._execution(row, ticket, order_id, acknowledgement)
 
     def _execution(self, row, ticket, order_id, acknowledgement=None):
-        if acknowledgement == "POST" and "executedQty" not in row:
-            # Identity only. The following GET must match this ID.
-            return Report(order_id, D(0), False, "Unknown")
         filled = None
         try:
-            filled = _amount(row["executedQty"])
+            if "executedQty" in row:
+                filled = _amount(row["executedQty"])
+            if not filled:
+                # A zero or absent quantity must agree with both gross fields
+                # and cannot explain an explicit fill status.
+                _quote(row, D(0))
+                if filled is None:
+                    if acknowledgement and row.get("status") not in _FILL_STATUSES:
+                        return Report(order_id, D(0), False, "Unknown")
+                    raise MexcError("Missing MEXC execution quantity.")
             return _status(row, ticket, order_id, filled, acknowledgement)
         except (ArithmeticError, ValueError):
             # A contradictory status cannot establish closure. Keep the quantity
             # as a lower bound until a matching lookup and trades resolve it.
             if self._profile is not None:
                 if filled and filled <= ticket.qty:
-                    reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
+                    self._report(
+                        row, ticket, Report(order_id, filled, False, "Check status"), remember=True
+                    )
+                elif (floor := _fill_hint(row)) is not None:
+                    record_identity(self._profile, ticket, order_id, disputed_quote=floor)
                 elif acknowledgement == "POST":
                     record_identity(self._profile, ticket, order_id)
             raise
@@ -611,9 +645,14 @@ class Client:
             rows = self._signed("GET", order_id=report.order_id)
             if not isinstance(rows, list) or not rows:
                 raise MexcError("Missing or excessive MEXC fills. Check the exchange.")
-            history = TradeBatch()
-            history.collect(rows, lambda row: self._trade(ticket, report, row), limit=_FILL_LIMIT)
-            trades = history.verified(self._profile, ticket, report)
+            history = TradeBatch(self._profile, ticket)
+            history.collect(
+                rows,
+                lambda row: self._trade(ticket, report, row),
+                limit=_FILL_LIMIT,
+                server_ms=self._timestamp(),
+            )
+            trades = history.verified(report)
             if not trades:
                 raise MexcError("MEXC fills do not match the order totals. Retry Check status.")
             return trades
@@ -665,7 +704,7 @@ class Client:
             if exc.retry_after or self._cancelled.is_set():
                 raise
             return previous
-        if "executedQty" not in row:
+        if "executedQty" not in row and _fill_hint(row) is None:
             return previous
         ack = self._order(row, ticket, acknowledgement="DELETE", previous=previous)
         if ack.filled < previous.filled:

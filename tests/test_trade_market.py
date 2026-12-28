@@ -9,9 +9,13 @@ from threading import Event
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from firomm import trade_market
+from firomm.execution import Fill, Ticket, new_id
+from firomm.live_limits import Exposure
 from firomm.model import Book
 from firomm.reads import ReadError
 from firomm.trade_dashboard import TradeDashboard
@@ -34,6 +38,9 @@ class MarketPanelTests(unittest.TestCase):
         self.app.processEvents()
         self.rules = []
         panel.rules_changed.connect(self.rules.append)
+        self.edits = []
+        panel.prices_edited.connect(self.edits.append)
+        self.feed_rules = BOOK.rules
         self.now = time.monotonic()
         self.book = Book(
             "MEXC", ((D("0.5"), D(3)), (D("0.48"), D(9))), ((D("0.52"), D(6)),), int(self.now * 1000)
@@ -50,7 +57,7 @@ class MarketPanelTests(unittest.TestCase):
         self.clock.time.return_value = 1234567 + self.now + delta
 
     def read(self, venue, cancelled, on_rules):
-        on_rules(BOOK.rules)
+        on_rules(self.feed_rules)
         return self.book
 
     def connect(self):
@@ -81,6 +88,41 @@ class MarketPanelTests(unittest.TestCase):
         self.assertEqual(checked.plot.levels, (books[-1].bids, books[-1].asks))
         self.reader.assert_not_called()
 
+    def test_performance_uses_first_reservation_and_excludes_open_partial_fills(self):
+        dash = TradeDashboard()
+        self.addCleanup(dash.close)
+        plan = replace(MANUAL, mode="Buyback", clip=D(3), participation=D(5))
+        book = price_book("0.55", "0.56")
+        account = replace(BOOK, bid=D("0.55"), ask=D("0.56"))
+        risk = Exposure(0, plan.limits, D(155), D(100), D(100), D(0), (), account.fee)
+        waiting = SessionUpdate(0, 1, account, risk, D(0), D(0), (), book=book)
+        dash.running(plan, waiting)
+        # A transfer before the first slice changes the opening balance to 130.
+        ticket = Ticket("MEXC", "buy", D(".55"), D(3), new_id())
+        reserved = replace(
+            waiting,
+            market=replace(account, usdt=D(75), total_usdt=D(75)),
+            exposure=replace(risk, opening=D(130), usdt=D(75), orders=(ticket,)),
+            active=(ticket,),
+            active_reports=(None,),
+        )
+        dash.running(plan, reserved)
+        self.assertIn("to loss stop 10 USDT", dash.metrics[2].note.text())
+        dash.running(plan, replace(reserved, bought=D(1)))
+        self.assertIn("order closure", dash.breakdown.text())
+        self.assertTrue(dash.results[0].isHidden())
+        fill = Fill("a", 1, D(".55"), D(1), D(".55"), D(".001"), "USDT", True)
+        settled = replace(reserved, active=(), active_reports=(), bought=D(1))
+        dash.running(plan, replace(settled, settled=(("buy", fill),)))
+        dash.running(plan, settled)
+        volume, matched, change = dash.results
+        self.assertEqual((volume.value.text(), matched.value.text()), ("0.55", "—"))
+        self.assertEqual(change.value.text(), "-0.001")
+        dash.running(plan, replace(settled, bought=D(2)))
+        self.assertEqual(change.value.text(), "—")
+        self.assertIn("Estimates paused", dash.breakdown.text())
+        self.reader.assert_not_called()
+
     def test_explicit_connection_ages_and_disconnect_erases_prices(self):
         p = self.panel
         self.reader.assert_not_called()
@@ -109,6 +151,118 @@ class MarketPanelTests(unittest.TestCase):
         self.assertFalse(p.timer.isActive() or p.ticker.text() or p.plot.samples)
         self.assertIsNone(p.book)
         self.assertIsNone(self.rules[-1])
+
+    def test_only_public_price_cells_request_draft_edits(self):
+        p = self.panel
+        self.connect()
+        self.app.processEvents()
+        bid = p.plot._price_rect(0, 1).center().toPoint()
+        ask = p.plot._price_rect(1, 0).center().toPoint()
+        for mode in ("Limit buy", "Limit sell", "Buyback", "Liquidation"):
+            p.set_draft(mode, {"limit": "0.49"})
+            self.assertIn("Draft Limit 0.49", p.plot.accessibleName())
+            self.assertTrue(p.recenter.isHidden())
+            QTest.mouseClick(p.plot, Qt.LeftButton, pos=bid)
+            QTest.mouseClick(p.plot, Qt.LeftButton, pos=ask)
+            QTest.mouseClick(p.plot, Qt.RightButton, pos=bid)
+            QTest.mouseClick(p.plot, Qt.LeftButton, pos=QPoint(p.plot.width() - 5, bid.y()))
+            self.assertEqual(self.edits, [{"limit": "0.48"}, {"limit": "0.52"}])
+            self.edits.clear()
+        p.set_draft("Two-sided range", {"lower": "bad", "upper": ""})
+        self.assertFalse(p.plot.draft)
+        QTest.mouseClick(p.plot, Qt.LeftButton, pos=bid)
+        QTest.mouseClick(p.plot, Qt.LeftButton, pos=ask)
+        self.assertEqual(self.edits, [{"lower": "0.48"}, {"upper": "0.52"}])
+        p.set_draft("Two-sided range", {"upper": "0.47"})
+        QTest.mouseClick(p.plot, Qt.LeftButton, pos=bid)
+        self.assertEqual(len(self.edits), 2)  # Cannot cross the ceiling.
+        self.reader.assert_called_once()
+
+    def test_quick_ranges_round_outward_and_recenter_preserves_width(self):
+        p = self.panel
+        p.resize(440, 325)
+        p.set_draft("Two-sided range", {})
+        self.feed_rules = replace(BOOK.rules, tick=D(".005"))
+        self.connect()
+        self.app.processEvents()
+        self.assertLessEqual(p.minimumSizeHint().width(), 440)
+        self.assertTrue(p.recenter.isVisible())
+        self.assertFalse(p.recenter.isEnabled())
+        for pct, low, high in ((2, "0.495", "0.525"), (5, "0.48", "0.54"), (10, "0.455", "0.565")):
+            p.presets[pct].click()
+            self.assertEqual(self.edits.pop(), {"lower": low, "upper": high})
+        p.set_draft("Two-sided range", {"lower": "0.44", "upper": "0.51"})
+        p.recenter.click()
+        self.assertEqual(self.edits, [{"lower": "0.475", "upper": "0.545"}])
+        self.assertIn("Draft Floor 0.44", p.plot.accessibleName())
+        self.reader.assert_called_once()
+
+    def test_range_drag_previews_locally_and_commits_once_on_release(self):
+        p = self.panel
+        p.set_draft("Two-sided range", {"lower": "0.48", "upper": "0.54"})
+        self.connect()
+        plot = p.plot
+        self.assertFalse(p.grab().isNull())
+        for key, x, dy in (("lower", 5, -10), ("upper", int(plot.width() * 0.48) - 20, 10)):
+            pos = QPoint(x, round(plot.handles[key]))
+            end = pos + QPoint(0, dy)
+            QTest.mousePress(plot, Qt.LeftButton, pos=pos)
+            QTest.mouseMove(plot, end)
+            self.assertFalse(self.edits)
+            trial = plot.trial[key]
+            self.assertTrue(D(".48") < trial < D(".54"))
+            self.assertEqual(trial % BOOK.rules.tick, 0)
+            QTest.mouseRelease(plot, Qt.LeftButton, pos=end)
+            self.assertEqual(self.edits.pop(), {key: trade_market.number(trial)})
+            self.assertFalse(plot.trial)
+            plot.grab()
+
+    def test_stale_switch_or_disconnected_feed_cannot_complete_a_gesture(self):
+        p = self.panel
+        p.set_draft("Two-sided range", {"lower": "0.48", "upper": "0.54"})
+        self.connect()
+        p.grab()
+        bid = p.plot._price_rect(0, 0).center().toPoint()
+        QTest.mousePress(p.plot, Qt.LeftButton, pos=bid)
+        p.set_draft("Limit buy", {})
+        QTest.mouseRelease(p.plot, Qt.LeftButton, pos=bid)
+        p.set_draft("Two-sided range", {"lower": "0.48", "upper": "0.54"})
+        p.grab()
+        pos = QPoint(5, round(p.plot.handles["lower"]))
+        QTest.mousePress(p.plot, Qt.LeftButton, pos=pos)
+        self.advance(2.1)  # The price expired between UI ticks.
+        QTest.mouseRelease(p.plot, Qt.LeftButton, pos=pos - QPoint(0, 10))
+        p.presets[5].click()
+        p.recenter.click()
+        QTest.mouseClick(p.plot, Qt.LeftButton, pos=bid)
+        p.tick()
+        self.assertFalse(p.presets[5].isEnabled())
+        self.advance(5.1)
+        self.book = replace(self.book, at=self.book.at + 5100)
+        p.tick()
+        p.thread.join(2)
+        p.tick()
+        self.assertTrue(p.presets[5].isEnabled())
+        self.clock.time.return_value += 60
+        p.presets[5].click()
+        self.advance(5.1)
+        p.venue = "NonKYC"
+        p.recenter.click()
+        p.venue = "MEXC"
+        QTest.mousePress(p.plot, Qt.LeftButton, pos=bid)
+        p.disconnect_feed()
+        QTest.mouseRelease(p.plot, Qt.LeftButton, pos=bid)
+        self.assertFalse(self.edits or p.tools.isVisible() or p.plot.accessibleName())
+
+    def test_prices_without_a_verified_tick_are_read_only(self):
+        self.feed_rules = None
+        p = self.panel
+        p.set_draft("Two-sided range", {})
+        self.connect()
+        self.assertTrue(p.plot.isVisible())
+        self.assertFalse(p.presets[5].isEnabled())
+        QTest.mouseClick(p.plot, Qt.LeftButton, pos=p.plot._price_rect(1, 0).center().toPoint())
+        self.assertFalse(self.edits)
 
     def test_public_consent_is_venue_specific_and_repeated_on_reconnect(self):
         panel = self.panel

@@ -28,9 +28,17 @@ from .trade_form import (
     budget_size,
     field_names,
     parse_field,
+    sizing_issue,
     strategy_values,
 )
 
+_GOALS = {
+    "Limit buy": "Buy at a specific price",
+    "Limit sell": "Sell at a specific price",
+    "Buyback": "Accumulate FIRO",
+    "Liquidation": "Sell FIRO gradually",
+    "Two-sided range": "Provide liquidity",
+}
 _QUOTE_OPTIONS = {
     "tolerance_bp": "10 (0 to 100)",
     "max_age": "180 (24 to 600)",
@@ -83,13 +91,40 @@ def number(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+@accounting_precision
+def estimate(value):
+    return "—" if value is None else number(round(value, 12) or 0)
+
+
+class StrategyCombo(QComboBox):
+    """Display goals in Simple while keeping stable strategy names for drafts and plans."""
+
+    def __init__(self, modes):
+        super().__init__()
+        # Qt otherwise keeps the widest Simple goal as the minimum even in Advanced.
+        self.setMinimumContentsLength(15)
+        for mode in modes:
+            self.addItem(_GOALS[mode], mode)
+
+    def select(self, mode):
+        index = self.findData(mode)
+        if index >= 0:
+            self.setCurrentIndex(index)
+
+    def show_goals(self, simple):
+        with QSignalBlocker(self):
+            for index in range(self.count()):
+                mode = self.itemData(index)
+                self.setItemText(index, _GOALS[mode] if simple else mode)
+
+
 class BudgetEditor(QWidget):
     """An optional local calculator. Only an explicitly applied FIRO total enters the plan."""
 
     def __init__(self, setup):
         super().__init__()
         self.setup = setup
-        self.mode = setup.mode.currentText()
+        self.mode = setup.mode.currentData()
         self.rules = self.balance = self.applied = None
         self._rules_from_balance = False
         self.expiry = QTimer(self, singleShot=True, interval=60_000)
@@ -137,7 +172,7 @@ class BudgetEditor(QWidget):
 
     def configure(self):
         # Keep sizing tied to the displayed inputs through a strategy switch.
-        mode = self.mode = self.setup.mode.currentText()
+        mode = self.mode = self.setup.mode.currentData()
         self.amounts.setRowVisible(self.cash, mode not in ("Limit sell", "Liquidation"))
         self.amounts.setRowVisible(self.inventory, mode not in ("Limit buy", "Buyback"))
         self.refresh()
@@ -159,29 +194,35 @@ class BudgetEditor(QWidget):
     def set_rules(self, rules, *, from_balance=False):
         # Keep only the newest rules. Disconnecting a feed or expiring the
         # balance shortcuts can retire its own rules, never the other source's.
-        if rules is None and from_balance != self._rules_from_balance:
-            return
-        self.rules = rules
-        self._rules_from_balance = from_balance
-        if not self.setup.by_budget.isChecked():
-            return
-        # An expired snapshot can keep a valid quantity, but it must never
-        # reinstate a size that a newer step, tick or minimum invalidated.
-        if self.applied and self.setup.budget_pending():
-            self.applied = None
-            self.setup.fields["total"].setText("")
-        self.refresh()
+        if rules is not None or from_balance == self._rules_from_balance:
+            self.rules = rules
+            self._rules_from_balance = from_balance
+            # An expired snapshot can keep a valid quantity, but it must never
+            # reinstate a size that a newer step, tick or minimum invalidated.
+            if self.applied and self.setup.budget_pending():
+                self.applied = None
+                self.setup.fields["total"].setText("")
+            self.refresh()
+        # Direct FIRO edits also need updated rules and expiring balance checks.
         self.setup.budget_changed.emit()
 
-    @accounting_precision
-    def share(self, percent):
+    def free_balances(self):
         if not self.balance:
-            return
+            return None
         cash, firo, checked, wall = self.balance
         elapsed = time.monotonic() - checked
         if not 0 <= elapsed < 60 or abs(time.time() - wall - elapsed) > 3:
-            self.set_balances(None)
+            return None
+        return cash, firo
+
+    @accounting_precision
+    def share(self, percent):
+        free = self.free_balances()
+        if free is None:
+            if self.balance:
+                self.set_balances(None)
             return
+        cash, firo = free
         for field, available in ((self.cash, cash), (self.inventory, firo)):
             if not field.isHidden():
                 value = down(available * percent / 100, Decimal("1e-12"))
@@ -233,20 +274,39 @@ class BudgetEditor(QWidget):
             self.apply.setEnabled(False)
             return
         self.result.setStyleSheet("")
-        qty, cost, inventory = sizing
-        amounts = []
-        if cost is not None:
-            amounts.append(f"{number(up(cost, Decimal('1e-12')))} USDT")
-        if inventory is not None:
-            amounts.append(f"{number(up(inventory, Decimal('1e-12')))} FIRO")
-        prefix = "Estimate " if self.rules is None else ""
-        side = " per side" if len(amounts) == 2 else ""
-        self.result.setText(
-            f"{prefix}{number(qty)} FIRO{side}  ·  {' and '.join(amounts)} including fees."
-        )
+        self.result.setText(self.summary(sizing))
         applied = self.matches(sizing)
         self.apply.setText("Size applied" if applied else "Apply size")
         self.apply.setEnabled(not applied)
+
+    @accounting_precision
+    def summary(self, sizing):
+        qty, cost, inventory = sizing
+        prefix = "Estimate " if self.rules is None else ""
+        heading = f"{prefix}{number(qty)} FIRO"
+        if cost is not None:
+            key = "upper" if inventory is not None else "limit"
+            price = Decimal(self.setup.fields[key].text())
+        if cost is not None and inventory is not None:
+            cash, stock = Decimal(self.cash.text()), Decimal(self.inventory.text())
+            limit = "USDT" if cash < stock * price else "FIRO" if cash > stock * price else "both"
+            heading += f" per side  ·  Limited by {limit}"
+        lines = [heading]
+
+        def allowance(unit, used, base, field):
+            step = Decimal("1e-12")
+            reserve = up(used - base, step)
+            unused = down(Decimal(field.text()) - used, step)
+            lines.append(
+                f"{number(up(used, step))} {unit} incl. {number(reserve)} fee reserve"
+                f"  ·  {number(unused)} unused"
+            )
+
+        if cost is not None:
+            allowance("USDT", cost, qty * price, self.cash)
+        if inventory is not None:
+            allowance("FIRO", inventory, qty, self.inventory)
+        return "\n".join(lines)
 
     def apply_size(self):
         try:
@@ -296,12 +356,11 @@ class TradeSetup(QFrame):
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setSizeConstraint(QFormLayout.SetMinimumSize)
-        self.mode = QComboBox()
+        self.mode = StrategyCombo(modes)
         self.mode.setToolTip(
             "Place one limit order, buy or sell gradually, or quote both sides of the market."
         )
-        self.mode.addItems(modes)
-        form.addRow("Strategy", self.mode)
+        form.addRow("Goal", self.mode)
         self.hint = label(style="muted", wrap=True)
         form.addRow(self.hint)
         self.fields = {}
@@ -393,10 +452,14 @@ class TradeSetup(QFrame):
                 wrap=True,
             )
         )
+        # Checkboxes do not wrap, and their native width can change after styling.
+        self.notify_end = QCheckBox("Alert me when\na session ends")
+        self.notify_end.setToolTip(
+            "Remember this desktop preference. Alerts for errors and unresolved orders stay on."
+        )
+        limits.addRow(self.notify_end)
         form.addRow(self.limit_box)
-        self.private_updates = QCheckBox("Stream private orders and trades\nREST checks continue.")
-        if self.private_updates.sizeHint().width() > 350:
-            self.private_updates.setText("Stream private orders\nand trades\nREST checks continue.")
+        self.private_updates = QCheckBox("Stream private orders\nand trades\nREST checks continue.")
         self.private_updates.setToolTip(
             "Enable private updates for this session only. Tests, previews and recovery use REST."
         )
@@ -413,6 +476,12 @@ class TradeSetup(QFrame):
         self.help = label(style="muted", wrap=True)
         self.help.hide()
         layout.addWidget(self.help)
+        self.sizing_note = label(style="warning", wrap=True)
+        self.sizing_note.hide()
+        layout.addWidget(self.sizing_note)
+        self.draft_edited.connect(self._show_sizing_note)
+        self.budget_changed.connect(self._show_sizing_note)
+        self.step_changed.connect(self._show_sizing_note)
         self.feedback = label(style="warning", wrap=True)
         self.feedback.hide()
         layout.addWidget(self.feedback)
@@ -508,8 +577,34 @@ class TradeSetup(QFrame):
                 "budget", "Choose Apply size before continuing, or turn off budget sizing."
             )
 
+    def sizing_issue(self):
+        """Advisory only. Preview rechecks actual balances, prices and trading rules."""
+        mode = self.mode.currentData()
+        active = self.by_budget.isChecked()
+        values = {}
+        for name in field_names(mode):
+            if name in ("total", "limit", "lower", "upper", "fee_pct", "clip"):
+                try:
+                    values[name] = parse_field(name, self.fields[name].text(), mode)
+                except FieldError:
+                    continue
+        if active:
+            try:
+                values["total"] = self.budget.quote()[0]
+            except FieldError:
+                # The calculator already identifies the missing or invalid input.
+                return None
+        return sizing_issue(mode, values, self.budget.rules, self.budget.free_balances(), budget=active)
+
+    def _show_sizing_note(self):
+        issue = None if self.limits_page or self.invalid else self.sizing_issue()
+        self.sizing_note.setText(str(issue) if issue else "")
+        self.sizing_note.setVisible(issue is not None)
+        if issue:
+            self.help.hide()
+
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.FocusIn and self.invalid is None:
+        if event.type() == QEvent.FocusIn and self.invalid is None and self.sizing_note.isHidden():
             self.help.setText(obj.toolTip())
             self.help.show()
         elif event.type() == QEvent.FocusOut:
@@ -519,7 +614,7 @@ class TradeSetup(QFrame):
     def next_step(self):
         try:
             self.check_budget()
-            strategy_values(self.mode.currentText(), self.values())
+            strategy_values(self.mode.currentData(), self.values())
         except FieldError as exc:
             self.show_error(exc)
             return
@@ -539,7 +634,11 @@ class TradeSetup(QFrame):
             "2 / 3   Limits" if self.limits_page else "1 / 3   Strategy" if simple else "Settings"
         )
         form = self.form.layout()
-        mode = self.mode.currentText()
+        title = "Goal" if simple else "Strategy"
+        self.mode.show_goals(simple)
+        self.mode.setAccessibleName(title)
+        form.labelForField(self.mode).setText(title)
+        mode = self.mode.currentData()
         relevant = field_names(mode)
         for widget in (self.mode, self.hint):
             form.setRowVisible(widget, not self.limits_page)
@@ -590,7 +689,7 @@ class TradeSetup(QFrame):
         if not self.isEnabled() or self.fields[name].isHidden() or not self.fields[name].text():
             return
         try:
-            parse_field(name, self.fields[name].text(), self.mode.currentText())
+            parse_field(name, self.fields[name].text(), self.mode.currentData())
         except FieldError as exc:
             self.show_error(exc, focus=False)
 
@@ -627,6 +726,7 @@ class TradeSetup(QFrame):
             self.focus_field(name)
         field = self.invalid = self._field(name)
         self.help.hide()
+        self.sizing_note.hide()
         field.setStyleSheet("QLineEdit { border: 1px solid #ff967c; }")
         self.feedback.setText(
             "Set a target spread below 200% and above twice the maximum fee."
@@ -642,7 +742,7 @@ class TradeSetup(QFrame):
             self.scroll.ensureWidgetVisible(self.invalid)
 
     def rules_text(self):
-        mode = self.mode.currentText()
+        mode = self.mode.currentData()
         if mode.startswith("Limit"):
             return "Enter your own settings or use Suggest from balances to fill in a draft."
         data = self.values()

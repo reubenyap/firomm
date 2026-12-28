@@ -10,6 +10,7 @@ from .execution import (
     _activity_fills,
     _check_day,
     _ensure_days,
+    _has_column,
     _has_table,
     _journal,
     _legacy_closure,
@@ -137,10 +138,6 @@ def _sequence(db, ledger):
     if not _has_table(db, ledger.fills):
         return 0
     return db.execute(f"SELECT COALESCE(MAX(seq),0) FROM {ledger.fills}").fetchone()[0]
-
-
-def _has_column(db, table, name):
-    return any(row["name"] == name for row in db.execute(f"PRAGMA table_info({table})"))
 
 
 def _manual_closures(db, ledger, since, day):
@@ -281,10 +278,13 @@ class Exposure:
                 db.execute(f"ALTER TABLE {ledger.days} ADD COLUMN pending_bid TEXT")
             db.execute(f"UPDATE {ledger.days} SET pending_bid=? WHERE day=?", (str(bid), self.day))
 
+    @accounting_precision
     def after_partial(self, profile, ticket, filled):
         """Mark the confirmed position, reserving only the remainder of this order."""
         remaining = tuple(
-            replace(ticket, qty=ticket.qty - filled) if t.client_id == ticket.client_id else t
+            replace(ticket, qty=(ticket.qty - filled).normalize())
+            if t.client_id == ticket.client_id
+            else t
             for t in self.orders
             if t.client_id != ticket.client_id or filled < ticket.qty
         )

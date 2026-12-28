@@ -77,7 +77,7 @@ class BudgetSetupTests(unittest.TestCase):
         self.addCleanup(d.close)
         d.setStyleSheet(STYLE)
         d.resize(380, 600)
-        d.mode.setCurrentText(RANGE)
+        d.mode.select(RANGE)
         d.show_step(False, venue="MEXC")
         d.show()
         self.app.processEvents()
@@ -94,6 +94,134 @@ class BudgetSetupTests(unittest.TestCase):
             d.fields[name].setText(value)
         d.by_budget.click()
         d.set_balances(BOOK)
+
+    def test_goals_keep_one_strategy_and_one_draft_across_views(self):
+        d = self.setup
+        for strategy, goal in (
+            (RANGE, "Provide liquidity"),
+            ("Buyback", "Accumulate FIRO"),
+            ("Liquidation", "Sell FIRO gradually"),
+            ("Limit buy", "Buy at a specific price"),
+            ("Limit sell", "Sell at a specific price"),
+        ):
+            with self.subTest(strategy=strategy):
+                d.mode.select(strategy)
+                d.show_step(False)
+                self.assertEqual(d.mode.accessibleName(), "Goal")
+                self.assertEqual(d.mode.currentText(), goal)
+                self.assertEqual(d.mode.currentData(), strategy)
+                self.app.processEvents()
+                self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
+                before = d.values()
+                d.advanced.click()
+                self.assertEqual(d.mode.currentText(), strategy)
+                d.simple.click()
+                self.assertEqual(d.mode.currentText(), goal)
+                self.assertEqual(d.mode.currentData(), strategy)
+                self.assertEqual(d.values(), before)
+
+    def test_wide_simple_goal_does_not_force_advanced_form_to_scroll_sideways(self):
+        # Simulate a wide native combo box without depending on the runner's font.
+        with patch.dict("firomm.trade_setup._GOALS", {"Limit sell": "W" * 60}):
+            d = TradeSetup(MODES)
+            self.addCleanup(d.close)
+            d.setStyleSheet(STYLE)
+            d.resize(420, 600)
+            d.mode.select("Buyback")
+            d.show_step(False, venue="MEXC")
+            d.show()
+            self.app.processEvents()
+            d.advanced.click()
+            self.app.processEvents()
+            self.assertEqual(d.mode.currentText(), "Buyback")
+            for option in (d.private_updates, d.notify_end):
+                self.assertTrue(option.isVisible())
+                self.assertGreaterEqual(option.width(), option.sizeHint().width())
+            self.assertEqual(
+                d.scroll.horizontalScrollBar().maximum(),
+                0,
+                f"viewport {d.scroll.viewport().width()}, form {d.form.minimumWidth()}, "
+                f"strategy {d.mode.minimumSizeHint().width()}, limits {d.limit_box.minimumSizeHint().width()}, "
+                f"stream {d.private_updates.sizeHint().width()}, alerts {d.notify_end.sizeHint().width()}",
+            )
+
+    def test_range_shows_limiting_asset_unused_amounts_and_fee_reserves(self):
+        b = self.editor
+        b.cash.setText("6.012")
+        b.inventory.setText("100")
+        self.assertIn("Limited by USDT", b.result.text())
+        self.assertIn("6.012 USDT incl. 0.012 fee", b.result.text())
+        self.assertIn("10.02 FIRO incl. 0.02 fee", b.result.text())
+        self.assertIn("89.98 unused", b.result.text())
+        b.inventory.setText("10.02")
+        self.assertIn("Limited by both", b.result.text())
+        b.cash.setText("7")
+        self.assertIn("Limited by FIRO", b.result.text())
+        self.assertIn("0.988 unused", b.result.text())
+
+    def test_free_balance_advice_uses_actual_size_and_expires_even_with_public_rules(self):
+        d, b = self.setup, self.editor
+        b.cash.setText("100")
+        b.inventory.setText("10.02")
+        b.apply.click()
+        before = d.values()
+        market = replace(BOOK, usdt=D("6.012"), firo=D("10.02"))
+        d.set_balances(market)
+        self.assertIsNone(d.sizing_issue())
+        d.set_balances(replace(market, usdt=D("6.011999999999")))
+        self.assertEqual(d.sizing_issue().field, "cash")
+        self.assertIn("USDT free", d.sizing_note.text())
+        d.set_balances(replace(market, firo=D(10)))
+        self.assertEqual(d.sizing_issue().field, "inventory")
+        self.assertIn("FIRO free", d.sizing_note.text())
+        d.set_rules(BOOK.rules)
+        b.expiry.timeout.emit()
+        self.assertFalse(d.sizing_note.isVisible())
+        self.assertIsNone(d.sizing_issue())
+        self.assertEqual(b.rules, BOOK.rules)
+        self.assertEqual(d.values(), before)
+        d.check_budget()
+
+    def test_order_cap_advice_checks_candidate_before_applying_and_direct_entries(self):
+        d, b = self.setup, self.editor
+        b.cash.setText("6.012")
+        b.inventory.setText("10.02")
+        d.fields["clip"].setText("11")
+        self.assertIn("10 FIRO", d.sizing_note.text())
+        self.assertEqual(d.sizing_issue().field, "clip")
+        self.assertFalse(d.fields["total"].text())
+        d.fields["clip"].setText("1.66")
+        self.assertIn("minimum of 1.67 FIRO", d.sizing_note.text())
+        d.fields["clip"].setText("1.67")
+        self.assertIsNone(d.sizing_issue())
+        b.apply.click()
+        d.by_budget.click()
+        for name, value, hint in (
+            ("total", "10.001", "0.01 FIRO"),
+            ("clip", "1.673", "0.01 FIRO"),
+            ("lower", "0.45001", "0.0001 USDT"),
+            ("upper", "0.60001", "0.0001 USDT"),
+            ("total", "100", "FIRO free"),
+        ):
+            with self.subTest(name=name, value=value):
+                previous = d.fields[name].text()
+                d.fields[name].setText(value)
+                self.assertEqual(d.sizing_issue().field, name)
+                self.assertIn(hint, d.sizing_note.text())
+                d.fields[name].setText(previous)
+                self.assertIsNone(d.sizing_issue())
+
+    def test_liquidation_does_not_treat_the_floor_as_an_execution_price(self):
+        d = self.setup
+        d.mode.select("Liquidation")
+        d.show_step(False)
+        d.fields["total"].setText("10")
+        d.fields["clip"].setText("1")
+        self.assertIsNone(d.sizing_issue())
+        d.mode.select("Limit sell")
+        d.show_step(False)
+        d.fields["total"].setText("1")
+        self.assertIn("minimum of 2 FIRO", d.sizing_note.text())
 
     def test_apply_is_explicit_and_leaves_order_caps_and_daily_limits_alone(self):
         d = self.setup
@@ -240,7 +368,7 @@ class BudgetSetupTests(unittest.TestCase):
         b.share(10)
         b.apply.click()
         for mode in ("Limit sell", "Buyback"):
-            d.mode.setCurrentText(mode)
+            d.mode.select(mode)
             d.show_step(False)
             self.assertFalse(d.by_budget.isChecked() or b.cash.text() or b.inventory.text())
             d.by_budget.click()
@@ -295,7 +423,7 @@ class BudgetSetupTests(unittest.TestCase):
         self.assertEqual(d.fields["total"].text(), "9.98")
         d.set_rules(replace(BOOK.rules, step=D("0.1")))
         self.assertTrue(d.budget_pending())
-        d.mode.setCurrentText("Limit sell")
+        d.mode.select("Limit sell")
         self.assertFalse(d.by_budget.isChecked() or d.fields["total"].text())
 
     def test_spread_and_duration_round_trip_without_changing_advanced_settings(self):

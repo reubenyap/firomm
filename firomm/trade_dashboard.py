@@ -9,11 +9,12 @@ from decimal import Decimal as D
 from math import ceil
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from .risk import accounting_precision
 from .trade_form import FieldError, parse_field
-from .trade_setup import label, number
+from .trade_performance import SessionPerformance, performance
+from .trade_setup import button, estimate, label, number
 
 
 def duration(seconds):
@@ -33,13 +34,20 @@ class Tile(QFrame):
         self.note = label(style="muted", wrap=True)
         for widget in (self.title, self.value, self.note):
             box.addWidget(widget)
+        self.copy_id = None
         box.addStretch()
 
-    def display(self, title, value, note=""):
+    def display(self, title, value, note="", *, order_id=None):
         self.title.setText(title)
         self.value.setText(value)
         self.note.setText(note)
         self.note.setVisible(bool(note))
+        self.order_id = order_id
+        if order_id and self.copy_id is None:
+            self.copy_id = button("Copy ID", lambda: QApplication.clipboard().setText(self.order_id))
+            self.layout().addWidget(self.copy_id, alignment=Qt.AlignLeft)
+        if self.copy_id:
+            self.copy_id.setVisible(bool(order_id))
 
 
 def tiles(layout, count):
@@ -68,7 +76,7 @@ def receipt(rows):
         line = f"{verb} {number(volume)} FIRO"
         if volume and all(r.gross is not None for r in orders):
             avg = sum(r.gross for r in orders) / volume
-            line += f" at {number(round(avg, 12))} USDT on average"
+            line += f" at {estimate(avg)} USDT on average"
         parts.append(line)
     if not parts:
         return "No orders recorded for this session."
@@ -102,20 +110,26 @@ class TradeDashboard(QWidget):
         self.summary = label(wrap=True)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.addWidget(self.summary)
-        self.checked_at = self.book_at = None
-        self.deadline = None
+        self.results = tiles(box, 3)
+        self.breakdown = label(wrap=True)
+        self.breakdown.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.addWidget(self.breakdown)
+        self.stats = SessionPerformance()
+        self.start = self.bid = None
+        self.reset("")
 
     def reset(self, title):
         self.heading.setText(title)
         self.age.clear()
         self.checked_at = self.book_at = self.deadline = None
         self.summary.clear()
-        for tile in (*self.metrics, *self.sides.values()):
+        self.breakdown.hide()
+        for tile in (*self.metrics, *self.sides.values(), *self.results):
             tile.hide()
 
     @accounting_precision
     def draft(self, setup):
-        mode = setup.mode.currentText()
+        mode = setup.mode.currentData()
         self.reset(mode)
         data = setup.values()
 
@@ -206,6 +220,8 @@ class TradeDashboard(QWidget):
             tile.display(f"{side.upper()}   /   {status}", value, note)
 
     def review(self, plan, market, tickets, risk):
+        self.stats = SessionPerformance()
+        self.start = self.bid = None
         self.reset("Review the whole session")
         self._orders(plan, tickets)
         self._account(market, risk.used, plan)
@@ -225,6 +241,64 @@ class TradeDashboard(QWidget):
             )
         self.summary.setText("\n".join(lines))
 
+    @accounting_precision
+    def _results(self, p, *, live=False, pending=False):
+        self.breakdown.show()
+        if p is None:
+            for tile in self.results:
+                tile.hide()
+            self.breakdown.setText("Performance unavailable. Check the fills and fees in History.")
+            return
+        if not p.volume:
+            self.breakdown.setText(
+                "Waiting for order closure and final fees…" if pending else "No settled fills"
+            )
+            return
+
+        volume, matched, equity = self.results
+        volume.display(
+            "Settled volume · USDT", number(p.volume), f"{p.makers} maker   /   {p.takers} taker fills"
+        )
+        matched.display(
+            "Matched net · USDT",
+            estimate(p.net),
+            f"{number(p.matched)} FIRO   ·   {estimate(p.gross)} USDT gross"
+            if p.matched
+            else "No matching buy and sell",
+        )
+        matched.setToolTip(
+            "Uses each side’s average price and proportional fees. FIRO fees are valued at execution prices."
+        )
+        equity.display(
+            "Est. equity change · USDT",
+            estimate(None if pending else p.equity_change),
+            "Fills pending"
+            if pending
+            else f"{estimate(p.vs_hold)} vs holding   ·   Bid {number(self.bid)}"
+            if p.equity_change is not None
+            else "No reliable estimate",
+        )
+        equity.setToolTip(
+            "Opening balances adjusted for settled trades and fees, valued at the last checked bid. "
+            "The holding comparison values the original balances at that same bid."
+        )
+        for tile in self.results:
+            tile.show()
+        lines = [
+            f"Inventory change {number(p.firo_change)} FIRO   ·   Cash change {number(p.usdt_change)} USDT"
+        ]
+        if live:
+            fees = ", ".join(f"{number(fee)} {asset}" for asset, fee in p.fees)
+            lines.append(
+                f"Avg buy {estimate(p.buy_vwap)}   /   sell {estimate(p.sell_vwap)} USDT   ·   Fees {fees or '0'}"
+            )
+        if pending:
+            lines.append("Additional fills pending reconciliation. Estimates paused.")
+        elif any(asset not in ("FIRO", "USDT") for asset, _ in p.fees):
+            lines.append("Net and estimates unavailable for fees paid in another currency.")
+        self.breakdown.setText("\n".join(lines))
+
+    @accounting_precision
     def running(self, plan, update):
         if update.started is not None:
             self.deadline = update.deadline
@@ -240,12 +314,26 @@ class TradeDashboard(QWidget):
         self._account(update.market, update.turnover, plan)
         book = update.book
         if book:
+            self.bid = book.bids[0][0]
             self.book_at = book.at / 1000
             self.summary.setText(
                 f"Last market check    Bid {number(book.bids[0][0])}   /   Ask {number(book.asks[0][0])} USDT"
                 f"     •     Inventory limits {number(plan.limits.min_firo)} to {number(plan.limits.max_firo)} FIRO"
                 "\nBalances reflect the last account check. Turnover includes working orders at their limits."
             )
+        # A paced strategy can wait through several account checks before its
+        # first reservation. Only then are balances and the daily policy fixed.
+        if self.start is None and update.active:
+            self.start = update.market
+        self.stats.add(update.settled)
+        p = self.stats.snapshot(start=self.start, bid=self.bid)
+        pending = p is None or (p.bought, p.sold) != (update.bought, update.sold)
+        if not pending and p.equity_change is not None and update.exposure is not None:
+            opening = self.start.total_usdt + self.start.total_firo * self.start.bid
+            room = plan.limits.loss_usdt + opening + p.equity_change - update.exposure.opening
+            self.metrics[2].note.setText(f"Est. to loss stop {number(max(0, room))} USDT at bid")
+        if pending or p.volume:
+            self._results(p, live=True, pending=pending)
 
     def tick(self, now):
         if self.checked_at is not None:
@@ -255,7 +343,9 @@ class TradeDashboard(QWidget):
             self.age.setText(age)
         return duration(self.deadline - now) + " left" if self.deadline is not None else "Rechecking…"
 
+    @accounting_precision
     def recovery(self, rows, *, session):
+        self.start = self.bid = None
         self.reset("Check outstanding orders")
         for row in rows:
             tile = self.sides[row.side]
@@ -274,17 +364,21 @@ class TradeDashboard(QWidget):
                 if row.filled
                 else "No confirmed fills"
             )
+            if row.possibly_live:
+                remaining = row.qty - row.filled if row.filled is not None else row.qty
+                reported += f"   ·   Up to {number(remaining)} FIRO remaining"
             tile.display(
                 f"{row.side.upper()}   /   {state}",
                 f"{number(row.qty)} FIRO at {number(row.price)} USDT",
                 f"{reported}   ·   {row.order_id or row.client_id}",
+                order_id=row.order_id or row.client_id,
             )
             tile.show()
         self.summary.setText(
             "All exchanges are blocked until every order is reconciled. Check open orders and trades directly on the exchange."
         )
 
-    def finished(self, rows, *, session):
+    def finished(self, rows, *, session, records=(), interrupted=False):
         self.reset("Session receipt" if session else "Order check complete")
         for side, tile in self.sides.items():
             orders = [r for r in rows if r.side == side]
@@ -305,3 +399,5 @@ class TradeDashboard(QWidget):
             if session
             else "No tracked orders remain unresolved. Review the order log before starting again."
         )
+        if session and records:
+            self._results(performance(records, start=None if interrupted else self.start, bid=self.bid))
