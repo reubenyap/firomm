@@ -243,7 +243,6 @@ class Client:
                 ticket = expected.get(row.get("userProvidedId"))
                 if ticket is None:
                     continue
-                filled = _amount(row["executedQuantity"])
                 if not (
                     row["symbol"] == api._PAIR
                     and row["side"] == ticket.side.upper()
@@ -251,7 +250,6 @@ class Client:
                     and row.get("triggerType") is None
                     and _amount(row["price"]) == ticket.price
                     and _amount(row["quantity"]) == ticket.qty
-                    and filled <= ticket.qty
                 ):
                     continue
                 order_id = self._identifier(row["id"])
@@ -259,6 +257,8 @@ class Client:
                     prior = last_report(self._profile, ticket)
                     if not prior or prior.order_id != order_id:
                         raise TradingError("NonKYC open order conflicts with the recorded order.")
+                filled = self._quantity(ticket, row, order_id)
+                if self._profile is not None:
                     # Keep a partial even if another row or a trigger blocks the next quote.
                     if filled:
                         reconcile(
@@ -406,17 +406,29 @@ class Client:
         order_id = self._identity(ticket, row, market_id)
         return self._execution(ticket, row, order_id, creating=market_id is not None)
 
-    def _execution(self, ticket, row, order_id, *, creating=False):
-        filled = None
+    def _quantity(self, ticket, row, order_id, *, creating=False):
+        """Only call after matching identity, including for open-order snapshots."""
+        indicates_fill = row.get("status") in ("Filled", "Partly Filled")
         try:
             filled = _amount(row["executedQuantity"])
-            if filled > ticket.qty:
+            if filled > ticket.qty or (indicates_fill and not filled):
                 raise ValueError
+            return filled
+        except (KeyError, TypeError, ArithmeticError, ValueError):
+            if self._profile is not None and (creating or indicates_fill):
+                record_identity(
+                    self._profile, ticket, order_id, disputed_quote=D(0) if indicates_fill else None
+                )
+            raise
+
+    def _execution(self, ticket, row, order_id, *, creating=False):
+        filled = self._quantity(ticket, row, order_id, creating=creating)
+        try:
             report = _report(ticket, row, filled)
         except (KeyError, TypeError, ArithmeticError, ValueError):
             # A bad status cannot establish closure or erase a verified fill.
             if self._profile is not None:
-                if filled and filled <= ticket.qty:
+                if filled:
                     reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
                 elif creating:
                     record_identity(self._profile, ticket, order_id)
@@ -454,9 +466,12 @@ class Client:
             order_id = self._identity(ticket, row)
             if order_id != report.order_id:
                 raise NonKycError("NonKYC trade history belongs to another order.")
-            history = TradeBatch()
+            history = TradeBatch(self._profile, ticket)
             history.collect(
-                row.get("trades"), lambda trade: self._trade(ticket, report, trade), limit=_FILL_LIMIT
+                row.get("trades"),
+                lambda trade: self._trade(ticket, report, trade),
+                limit=_FILL_LIMIT,
+                server_ms=_ms() + self._offset,
             )
             # The summary and the list advance independently. If the status
             # is invalid, matching trades can still raise the known quantity.
@@ -468,7 +483,7 @@ class Client:
                 if changed and not report.terminal:
                     observed = replace(observed, terminal=False, status="Check status")
             finally:
-                trades = history.verified(self._profile, ticket, observed, changed=changed)
+                trades = history.verified(observed, changed=changed)
             if not trades:
                 raise NonKycError("NonKYC order changed or trades do not match. Retry Check status.")
             return trades

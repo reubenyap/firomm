@@ -414,6 +414,39 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertEqual((saved.order_id, saved.filled), (NEW["id"], known))
                 self.assertEqual(outstanding(profile), (BUY,))
 
+    def test_status_only_fill_on_create_or_open_check_blocks_zero_closure(self):
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        for stage in ("create", "open"):
+            for status, qty in (("Filled", None), ("Partly Filled", "0"), ("Filled", "4")):
+                with self.subTest(stage=stage, status=status, qty=qty):
+                    row = dict(NEW if stage == "create" else OPEN, status=status)
+                    if qty is None:
+                        del row["executedQuantity"]
+                    else:
+                        row["executedQuantity"] = qty
+                    if stage == "create":
+                        profile = Path(self.enterContext(TemporaryDirectory()))
+                        reserve(profile, BUY, self.entry.key)
+                        client = trade.Client(self.entry, self.stop, profile)
+                        self.ready()
+                        client.preflight()
+                        self.replies(row)
+                        with self.assertRaises(api.NonKycError):
+                            client.submit(BUY)
+                    else:
+                        profile = self.reserve_bid()
+                        client = trade.Client(self.entry, self.stop, profile)
+                        self.ready(orders=[row])
+                        with self.assertRaises(api.NonKycError):
+                            client.preflight(allow=BUY)
+                    self.replies(TIME, dict(closed, executedQuantity="0", remainQuantity="0"))
+                    with self.assertRaises(TradingError):
+                        trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                    self.assertEqual(last_report(profile, BUY).status, "Disputed fill")
+                    self.replies(TIME, closed, TIME, dict(closed, trades=[TRADE]))
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                    self.assertFalse(outstanding(profile))
+
     def test_range_does_not_rebid_after_open_order_partial_and_stale_zero_fill(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         plan = replace(RANGE, total=D(3), clip=D(3))
@@ -530,6 +563,16 @@ class NonKycTradeTests(unittest.TestCase):
                 trading.resolve(profile, self.entry, "NonKYC", cancel=True)
                 self.assertEqual(cancelled, [ORDER["id"], "ask"])
                 self.assertFalse(outstanding(profile))
+
+    def test_future_fill_needs_a_fresh_exchange_time_before_settlement(self):
+        report = Report(ORDER["id"], D(1), False, "Partly Filled")
+        tomorrow = EPOCH + 86_400_000
+        order = dict(ORDER, trades=[dict(TRADE, createdAt=tomorrow)])
+        self.replies(TIME, order)
+        with self.assertRaises(api.NonKycError):
+            self.client.fills(BUY, report)
+        self.replies(dict(TIME, serverTime=tomorrow), order)
+        self.assertEqual(self.client.fills(BUY, report)[0].time_ms, tomorrow)
 
     def test_order_history_proves_gross_fee_and_maker_status(self):
         report = Report(ORDER["id"], D(3), True, "Filled")

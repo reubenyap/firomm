@@ -256,9 +256,43 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT stopped FROM mexc_days").fetchone(), (0,))
         self.assertEqual(assess(self.profile, LIMITS, BOOK, (), BOOK.fee, venue="NonKYC").used, 0)
 
+    def test_unusable_fill_times_cannot_clear_the_order_or_advance_the_day(self):
+        self.assess()
+        reserve(self.profile, self.ticket, self.entry.key, server_ms=EPOCH)
+        reconcile(self.profile, self.ticket, self.order)
+        for stamp in ((EPOCH + DAY_MS) // 1000, EPOCH - DAY_MS, EPOCH - 2_001):
+            with self.subTest(stamp=stamp):
+                with self.assertRaisesRegex(TradingError, "execution|predates"):
+                    reconcile(
+                        self.profile,
+                        self.ticket,
+                        self.order,
+                        fills=(self.first, replace(self.second, time_ms=stamp)),
+                    )
+                self.assertEqual(pending(self.profile), self.ticket)
+        # Corrected venue data can still settle an order after a restart.
+        recent = replace(self.first, time_ms=EPOCH - 2_000)
+        reconcile(self.profile, self.ticket, self.order, fills=(recent, self.second))
+        self.assertIsNone(pending(self.profile))
+
+    def test_rollover_revalidates_stored_times_even_if_balances_match(self):
+        self.assess()
+        reserve(self.profile, self.ticket, self.entry.key, server_ms=EPOCH)
+        reconcile(self.profile, self.ticket, self.order, fills=(self.first, self.second))
+        tomorrow = replace(
+            BOOK, total_firo=D("104.998"), total_usdt=D("97.267"), usdt=D(97), server_ms=EPOCH + DAY_MS
+        )
+        with closing(sqlite3.connect(self.path)) as db:
+            for bad in (EPOCH - DAY_MS, (EPOCH + DAY_MS) // 1000):
+                with db:
+                    db.execute("UPDATE mexc_fills SET time_ms=? WHERE trade_id='b'", (bad,))
+                with self.assertRaisesRegex(TradingError, "execution|predates"):
+                    self.assess(tomorrow)
+                self.assertEqual(db.execute("SELECT count(*) FROM mexc_days").fetchone(), (1,))
+
     def test_one_order_spanning_midnight_counts_only_todays_fills_after_rollover(self):
         self.assess()
-        reserve(self.profile, self.ticket, self.entry.key)
+        reserve(self.profile, self.ticket, self.entry.key, server_ms=EPOCH)
         tomorrow = replace(self.second, time_ms=self.second.time_ms + DAY_MS)
         reconcile(self.profile, self.ticket, self.order, fills=(self.first, tomorrow))
         updated = replace(

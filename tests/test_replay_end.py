@@ -7,10 +7,11 @@ from decimal import Decimal as D
 from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from firomm.broker import Latency
 from firomm.engine import Engine
-from firomm.model import EPOCH, Quote, preset
+from firomm.model import EPOCH, Quote, Trade, preset
 from firomm.store import Store
 from firomm.venues import demo, record
 
@@ -85,6 +86,68 @@ class ReplayEndTests(unittest.TestCase):
         engine.command("stop")
         restored = self.check_archive(engine, engine.tape.error)
         self.assertEqual(restored.tape.error, engine.tape.error)
+
+    def test_opening_limit_includes_the_entire_successful_timestamp(self):
+        books = list(islice(demo(), 3))
+        trade = Trade("MEXC", "sell", D(".54"), D(5), EPOCH)
+        with patch("firomm.engine._EVENT_LIMIT", 4):
+            with closing(Engine(preset("Observe"), events=books + [trade]).tape) as tape:
+                self.assertEqual(tape.count, 4)
+            with self.assertRaisesRegex(ValueError, "one millisecond"):
+                Engine(preset("Observe"), self.store, events=books + [trade] * 2)
+            earlier = replace(trade, at=EPOCH - 1)
+            with self.assertRaisesRegex(ValueError, "first 4 events"):
+                Engine(preset("Observe"), self.store, events=[earlier] * 2 + books)
+        self.assertIsNone(self.store.read())
+
+    def test_oversized_replay_group_keeps_only_complete_timestamps_across_restart(self):
+        trade = Trade("MEXC", "sell", D(".54"), D(100), EPOCH + 1000)
+        self.path.unlink()
+        record(
+            self.path,
+            list(islice(demo(), 3)) + [trade] * 4 + [replace(trade, at=EPOCH + 2000)] * 5,
+            permitted=True,
+        )
+        with patch("firomm.engine._EVENT_LIMIT", 4):
+            engine = self.start("Protected range")
+            engine.advance(EPOCH + 5000)
+            self.assertIn("one millisecond", engine.tape.error)
+            self.assertEqual((engine.status, engine.tape.count), ("Paused", 7))
+            self.assertEqual(engine.last_trade, {"MEXC": EPOCH + 1000})
+            self.assertFalse(engine.broker.active)
+            self.assertEqual(
+                self.store.db.execute("SELECT COUNT(*) FROM journal WHERE kind='input'").fetchone()[0],
+                7,
+            )
+            restored = self.recover()
+            self.assertEqual(restored.tape.error, engine.tape.error)
+            self.assertEqual(restored.tape.preview_digest, engine.tape.preview_digest)
+            restored.command("stop")
+            self.check_archive(restored, engine.tape.error)
+
+    def test_recovery_streams_old_groups_but_limits_unconsumed_events(self):
+        trade = Trade("MEXC", "sell", D(".54"), D(5), EPOCH + 1000)
+        self.path.unlink()
+        record(
+            self.path,
+            list(islice(demo(), 3))
+            + [trade] * 5
+            + [replace(trade, at=EPOCH + 2000)]
+            + [replace(trade, at=EPOCH + 3000)] * 5,
+            permitted=True,
+        )
+        engine = self.start()
+        engine.advance(EPOCH + 1000)
+        self.assertEqual((engine.status, engine.tape.count), ("Running", 8))
+        engine.tape.close()
+        with patch("firomm.engine._EVENT_LIMIT", 4):
+            restored = self.recover()
+            self.assertEqual((restored.status, restored.tape.count), ("Paused", 8))
+            self.assertEqual(restored.tape.preview_digest, engine.tape.preview_digest)
+            restored.advance(EPOCH + 5000)
+            self.assertEqual(restored.tape.count, 9)
+            self.assertEqual(restored.last_trade, {"MEXC": EPOCH + 2000})
+            self.assertIn("one millisecond", restored.tape.error)
 
     def test_eof_waits_for_unknown_orders_even_across_restart(self):
         engine = self.start("Protected range", latency=Latency(cancel=4000))

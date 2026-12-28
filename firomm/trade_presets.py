@@ -35,6 +35,10 @@ def preferences(profile):
     if raw.get("venue") in TRADING_VENUES:
         prefs["venue"] = raw["venue"]
     prefs["advanced"] = raw.get("advanced") is True
+    if type(raw.get("chart")) is int and 0 <= raw["chart"] < 3:
+        prefs["chart"] = raw["chart"]
+    if raw.get("notify_end") is True:
+        prefs["notify_end"] = True
     rect = raw.get("window")
     if (
         isinstance(rect, list)
@@ -113,7 +117,7 @@ def read_presets(profile):
 class PresetDialog(QDialog):
     """A choice edits the form only. No profile-derived name is ever used as a file path."""
 
-    def __init__(self, parent, profile, venue, mode, values, *, budget_pending=False):
+    def __init__(self, parent, profile, venue, mode, values, *, budget_pending):
         super().__init__(parent)
         self.setWindowTitle(f"{venue} · Strategy presets")
         self.resize(590, 470)
@@ -225,10 +229,15 @@ class PresetDialog(QDialog):
         self.notice.hide()
         self.refresh(name)
 
-    def name_item(self, item, *, rename=False):
+    def name_item(self, item=None, *, rename=False):
         name, ok = QInputDialog.getText(self, "Strategy name", "Unique name (up to 48 characters)")
         if not ok:
             return
+        # New exchange rules may invalidate an applied size even during naming.
+        if item is None:
+            if not self.budget_ready():
+                return
+            item = self.current
         name = name.strip()
         if not _valid_name(name) or any(n.casefold() == name.casefold() for n in self.items):
             self.feedback("Choose a new name with 1 to 48 printable characters.")
@@ -239,9 +248,14 @@ class PresetDialog(QDialog):
         updated[name] = item
         self.commit(updated, name)
 
-    def save_current(self):
-        if self.budget_pending:
+    def budget_ready(self):
+        if self.budget_pending():
             self.feedback("Apply the budget size in setup before saving.")
+            return False
+        return True
+
+    def save_current(self):
+        if not self.budget_ready():
             return
         try:
             validated(self.current, self.venue)
@@ -251,7 +265,7 @@ class PresetDialog(QDialog):
         except ValueError:
             self.feedback("Complete the strategy fields first.")
             return
-        self.name_item(self.current)
+        self.name_item()
 
     def remove(self):
         if (

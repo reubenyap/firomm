@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QMessageBox, QVBox
 from .market_data import read_depth
 from .reads import ReadError
 from .refresh import access_refused
-from .risk import accounting_precision
+from .risk import accounting_precision, down, positive, up
+from .trade_form import FieldError, parse_field
 from .trade_setup import button, label, number
 
 _BUY, _SELL = "#7ae3cf", "#ff98ab"
@@ -21,6 +22,7 @@ _POLL = 5
 _LEVELS = 5
 _WINDOWS = (60, 300, 900)
 _LABELS = [f"{span // 60} min" for span in _WINDOWS]
+_PRICES = {"lower": ("Floor", _BUY), "upper": ("Ceiling", _SELL), "limit": ("Limit", "#ffcd86")}
 
 
 def feed_prompt(venue, *, paper=False):
@@ -32,7 +34,9 @@ def feed_prompt(venue, *, paper=False):
     elif paper:
         purpose = "Orders and balances on the desk are simulated."
     else:
-        purpose = "This connection only displays prices and depth. It cannot access your account or place orders."
+        purpose = (
+            "You can use prices in your draft. This feed cannot access your account or place orders."
+        )
     exclusions = (
         "Malaysia and all other restricted locations"
         if venue in ("MEXC", "Compare")
@@ -69,6 +73,7 @@ class MarketPlot(QWidget):
         self.setMinimumWidth(320)
         self.samples = deque(maxlen=200)
         self.span = 300
+        self.draft = {}
         self.clear()
 
     def clear(self):
@@ -77,6 +82,8 @@ class MarketPlot(QWidget):
         self.levels = ()
         self.markers = set()
         self.lines = ()
+        self.handles = {}
+        self.trial = {}
         self.setAccessibleName("")
         self.setToolTip("")
         self.hide()
@@ -96,27 +103,49 @@ class MarketPlot(QWidget):
             for t in tickets:
                 lines.append((t.price, "Your " + t.side, _BUY if t.side == "buy" else _SELL))
             self.lines = sorted(lines, reverse=True)
+        self.describe()
+        self.show()
+        self.update()
+
+    def describe(self):
         description = [
             f"{side} {number(p)} USDT × {number(q)} FIRO"
             for side, levels in zip(("Bid", "Ask"), self.levels, strict=True)
             for p, q in levels
         ]
         description += [f"{title} {number(p)} USDT" for p, title, _ in self.lines]
+        description += [f"Draft {_PRICES[key][0]} {number(p)} USDT" for key, p in self.draft.items()]
         self.setAccessibleName(". ".join(description))
         self.setToolTip("\n".join(description))
-        self.show()
-        self.update()
 
     def _chart(self, painter, w, h):
         end = self.samples[-1][0]
         data = [(at, value) for at, value in self.samples if at >= end - self.span]
         lo, hi = min(v for _, v in data), max(v for _, v in data)
         _draw(painter, 0, 0, w, "Midpoint · USDT", _MUTED)
-        _draw(painter, 0, 20, w, number(hi))
-        _draw(painter, 0, h - 35, w, number(lo) if lo != hi else "", _MUTED)
+        if self.draft:
+            lo, hi = min(lo, *self.draft.values()), max(hi, *self.draft.values())
+            padding = (hi - lo) / 4 or hi / 100
+            lo, hi = lo - padding, hi + padding
+        else:
+            _draw(painter, 0, 20, w, number(hi))
+            _draw(painter, 0, h - 35, w, number(lo) if lo != hi else "", _MUTED)
         _draw(painter, 0, h - 16, w, f"−{self.span // 60} min", _MUTED)
         _draw(painter, 0, h - 16, w, "Latest", _MUTED, right=True)
         top, base = 41, h - 40
+
+        def ordinate(price):
+            return base - (base - top) * (float((price - lo) / (hi - lo)) if hi != lo else 0.5)
+
+        prices = self.draft | self.trial
+        if prices:
+            self.per_pixel = (hi - lo) / (base - top)
+            self.handles = {key: ordinate(price) for key, price in prices.items()}
+            if len(self.handles) == 2:
+                start = self.handles["upper"]
+                painter.fillRect(
+                    QRectF(0, start, w, self.handles["lower"] - start), QColor(122, 227, 207, 22)
+                )
         painter.setPen(QColor(_LINE))
         for y in (top, (base + top) // 2, base):
             painter.drawLine(0, y, int(w), y)
@@ -127,7 +156,7 @@ class MarketPlot(QWidget):
         gradient.setColorAt(1, QColor(122, 227, 207, 3))
         for at, value in data:
             x = 3 + (w - 6) * (1 - (end - at) / self.span)
-            y = base - (base - top) * (float((value - lo) / (hi - lo)) if hi != lo else 0.5)
+            y = ordinate(value)
             point = QPointF(x, y)
             painter.setPen(QColor(_BUY))
             max_gap = 30 if self.lines else 2.5 * _POLL
@@ -144,8 +173,26 @@ class MarketPlot(QWidget):
             previous = at, point
         painter.setBrush(QColor(_BUY))
         painter.drawEllipse(point, 2.5, 2.5)
-        if len(data) == 1:
+        if len(data) == 1 and not self.draft:
             _draw(painter, 0, top + 8, w, "Collecting samples…", _MUTED)
+        for key, y in self.handles.items():
+            title, color = _PRICES[key]
+            painter.setPen(QColor(color))
+            painter.drawLine(QPointF(0, y), QPointF(w, y))
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(w - 5 if key == "upper" else 5, y), 4, 4)
+            text = f"{title}  {number(prices[key])}"
+            width = min(w, painter.fontMetrics().horizontalAdvance(text) + 6)
+            x, y = w - width if key == "upper" else 0, y + 3 if key == "lower" else y - 20
+            painter.fillRect(QRectF(x, y, width, 17), QColor(25, 33, 43, 224))
+            _draw(painter, x + 3, y, width - 5, text, color)
+
+    def _price_rect(self, side, index):
+        middle = (self.height() + 21) // 2
+        height = (self.height() - 25) // (2 * _LEVELS)
+        y = middle - 2 - (index + 1) * height if side else middle + 2 + index * height
+        left = int(self.width() * 0.48) + 12
+        return QRectF(left, y, (self.width() - left) * 0.55, height - 1)
 
     def paintEvent(self, event):
         if not self.levels:
@@ -173,24 +220,101 @@ class MarketPlot(QWidget):
             _draw(painter, left + width * 0.6, 0, width * 0.4, "FIRO", _MUTED, right=True)
             peak = max(q for levels in self.levels for _, q in levels)
             middle = (h + 21) // 2
-            height = (h - 25) // (2 * _LEVELS)
             for side, levels in enumerate(self.levels):
                 for i, (price, qty) in enumerate(levels):
-                    y = middle + 2 + i * height if side == 0 else middle - 2 - (i + 1) * height
+                    rect = self._price_rect(side, i)
+                    y = rect.y()
                     length = width * float(qty / peak)
                     painter.fillRect(
-                        QRectF(w - length, y, length, height - 1),
+                        QRectF(w - length, y, length, rect.height()),
                         QColor("#20443f" if side == 0 else "#482e3b"),
                     )
                     color = _SELL if side else _BUY
                     if ("sell" if side else "buy", price) in self.markers:
-                        painter.fillRect(QRectF(left - 7, y, 3, height - 1), QColor(color))
-                    _draw(painter, left, y, width * 0.55, number(price), color)
+                        painter.fillRect(QRectF(left - 7, y, 3, rect.height()), QColor(color))
+                    _draw(painter, left, y, rect.width(), number(price), color)
                     _draw(painter, left + width * 0.55, y, width * 0.45, number(qty), right=True)
             painter.setPen(QColor(_LINE))
             painter.drawLine(left, middle, w, middle)
         finally:
             painter.end()
+
+
+class DraftPlot(MarketPlot):
+    """Only the opt-in public plot can request a local price edit."""
+
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.setMinimumHeight(185)
+        self.setMouseTracking(True)
+        self.cancel()
+
+    def cancel(self):
+        self.press = None
+        self.unsetCursor()
+        if self.trial:
+            self.trial.clear()
+            self.update()
+
+    def _hit(self, pos):
+        if not self.panel.live_tick():
+            return None
+        for side, levels in enumerate(self.levels):
+            for i, (price, _) in enumerate(levels):
+                if self._price_rect(side, i).contains(pos):
+                    key = ("lower", "upper")[side] if self.panel.paired else "limit"
+                    return key, price
+        width = int(self.width() * 0.48) - 15
+        if 0 <= pos.x() <= width:
+            hits = [key for key, y in self.handles.items() if abs(pos.y() - y) <= 10]
+            if hits:
+                # Opposite ends stay selectable even when the two edges nearly coincide.
+                return hits[-1 if pos.x() > width / 2 else 0], None
+        return None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.press = self._hit(event.position())
+            self.start_y = event.position().y()
+
+    @accounting_precision
+    def _drag(self, pos):
+        key, _ = self.press
+        delta = round(self.start_y - max(41, min(self.height() - 40, pos.y())))
+        tick = self.panel.live_tick()
+        if (
+            not tick
+            or abs(delta) < 2
+            or not 0 <= pos.x() < self.width() * 0.48
+            or not 0 <= pos.y() < self.height()
+        ):
+            return {}
+        price = down(self.draft[key] + self.per_pixel * delta + tick / 2, tick)
+        return {key: price} if self.panel.valid({key: price}) else {}
+
+    def mouseMoveEvent(self, event):
+        if self.press and self.press[1] is None:
+            self.trial = self._drag(event.position())
+            self.update()
+        else:
+            hit = self._hit(event.position())
+            if hit:
+                self.setCursor(Qt.SizeVerCursor if hit[1] is None else Qt.PointingHandCursor)
+            else:
+                self.unsetCursor()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or not self.press:
+            return
+        key, price = self.press
+        edits = {}
+        if price is None:
+            edits = self._drag(event.position())
+        elif self._hit(event.position()) == self.press:
+            edits = {key: price}
+        self.cancel()
+        self.panel.apply_prices(edits)
 
 
 def _read(venue, stop, output):
@@ -210,13 +334,14 @@ class MarketPanel(QFrame):
     """One in-flight request. A cancelled worker has no route to the next view."""
 
     rules_changed = Signal(object)
+    prices_edited = Signal(dict)
 
     def __init__(self):
         super().__init__()
         self.setObjectName("card")
         box = QVBoxLayout(self)
-        box.setContentsMargins(12, 9, 12, 9)
-        box.setSpacing(6)
+        box.setContentsMargins(12, 8, 12, 8)
+        box.setSpacing(5)
         row = QHBoxLayout()
         self.state = label(style="muted", wrap=True)
         self.window_size = QComboBox()
@@ -234,8 +359,35 @@ class MarketPanel(QFrame):
         box.addLayout(row)
         self.ticker = label(style="subhead", wrap=True)
         box.addWidget(self.ticker)
-        self.plot = MarketPlot()
+        self.mode = ""
+        self.draft_venue = ""
+        self.instruction = ""
+        self.paired = False
+        self.prices = {}
+        self.plot = DraftPlot(self)
         box.addWidget(self.plot)
+        self.tools = QWidget()
+        self.tools.setStyleSheet("QPushButton { padding: 5px 4px; }")
+        row = QHBoxLayout(self.tools)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.hint = label(style="muted", wrap=True)
+        row.addWidget(self.hint, 1)
+        self.presets = {}
+        for pct in (2, 5, 10):
+            item = button(f"±{pct}%", lambda _, p=pct: self.apply_prices(self._range(p)))
+            item.setMinimumWidth(52)
+            item.setToolTip(
+                f"Set draft floor and ceiling {pct}% either side of the midpoint, rounded out to the tick."
+            )
+            self.presets[pct] = item
+            row.addWidget(item)
+        self.recenter = button("Recenter", lambda: self.apply_prices(self._range()))
+        self.recenter.setToolTip(
+            "Move the current range to the nearest midpoint without changing its width."
+        )
+        row.addWidget(self.recenter)
+        box.addWidget(self.tools)
         self.timer = QTimer(self, interval=500)
         self.timer.timeout.connect(self.tick)
         self.venue = ""
@@ -243,7 +395,103 @@ class MarketPanel(QFrame):
         self.stop = None
         self.disconnect_feed()
 
+    def set_draft(self, mode, values):
+        """Mirror valid price fields. Only explicit gestures can send edits back."""
+        self.paired = mode == "Two-sided range"
+        prices = {}
+        for key in ("lower", "upper") if self.paired else ("limit",):
+            try:
+                prices[key] = parse_field(key, values.get(key, ""), mode)
+            except FieldError:
+                pass
+        if self.draft_venue == self.venue and self.mode == mode and self.prices == prices:
+            return
+        self.draft_venue = self.venue
+        self.mode, self.prices = mode, prices
+        self.plot.cancel()
+        self.plot.handles.clear()
+        self.plot.draft = prices if self._ordered(prices) else {}
+        if self.plot.levels:
+            self.plot.describe()
+            self.plot.update()
+        target = {"Buyback": "buy ceiling", "Liquidation": "sell floor"}.get(mode, "limit")
+        self.instruction = (
+            "Click prices or drag edges"
+            if self.paired
+            else f"Click a bid or ask price to set your draft {target}."
+        )
+        self.hint.setToolTip("A bid sets the floor. An ask sets the ceiling." if self.paired else "")
+        self._tools()
+
+    def live_tick(self):
+        """Recheck the book deadline at the gesture, even between timer ticks."""
+        now = time.monotonic()
+        if (
+            self.mode
+            and self.stop
+            and not self.stop.is_set()
+            and self.book
+            and self.isVisible()
+            and self.isEnabled()
+            and not self.window().isMinimized()
+            and not self.retry
+            and self.book.venue == self.venue == self.draft_venue
+            and self.book.healthy
+            and self.book.at <= now * 1000 < self.book.valid_until
+            and abs(time.time() - now - self.offset) <= 3
+        ):
+            return self.increment
+        return None
+
+    @staticmethod
+    def _ordered(prices):
+        return "lower" not in prices or "upper" not in prices or prices["lower"] < prices["upper"]
+
+    @accounting_precision
+    def valid(self, edits):
+        return bool(
+            self.increment
+            and edits
+            and self._ordered(self.prices | edits)
+            and all(0 < p < 10**12 and not p % self.increment for p in edits.values())
+        )
+
+    def apply_prices(self, edits):
+        edits = {key: price for key, price in edits.items() if self.prices.get(key) != price}
+        if self.live_tick() and self.valid(edits):
+            self.prices_edited.emit({key: number(price) for key, price in edits.items()})
+
+    @accounting_precision
+    def _range(self, pct=None):
+        tick = self.increment
+        if not self.paired or not tick:
+            return {}
+        mid = self.book.mid
+        if pct:
+            lower = down(mid * (100 - pct) / 100, tick)
+            upper = up(mid * (100 + pct) / 100, tick)
+        elif len(self.prices) == 2 and self.valid(self.prices):
+            width = self.prices["upper"] - self.prices["lower"]
+            lower = down(mid - width / 2 + tick / 2, tick)
+            upper = lower + width
+        else:
+            return {}
+        return {"lower": lower, "upper": upper}
+
+    def _tools(self):
+        self.tools.setVisible(bool(self.mode and self.book))
+        live = bool(self.live_tick())
+        pending = "Waiting for live prices" if self.increment else "Tick size unavailable"
+        self.hint.setText(self.instruction if live else pending)
+        self.plot.setAccessibleDescription(self.hint.text() + " " + self.hint.toolTip())
+        for pct, item in [*self.presets.items(), (None, self.recenter)]:
+            item.setVisible(self.paired)
+            item.setEnabled(live and self.valid(self._range(pct)))
+        if not live:
+            self.plot.cancel()
+
     def _span(self, index):
+        self.plot.cancel()
         self.plot.span = _WINDOWS[index]
         self.plot.update()
 
@@ -253,6 +501,8 @@ class MarketPanel(QFrame):
         self.stop = None
         self.timer.stop()
         self.book = None
+        self.increment = None
+        self._tools()
         self.rules_until = None
         self.plot.clear()
         self.window_size.hide()
@@ -313,6 +563,8 @@ class MarketPanel(QFrame):
             elif book.venue == self.venue and book.healthy and book.at <= now * 1000 < book.valid_until:
                 self.retry = False
                 self.book = book
+                self.increment = rules.tick if rules and positive(rules.tick) else None
+                self.plot.cancel()
                 # The price expires before our next poll. Keep the instrument's
                 # size step between polls so the budget estimate stays steady.
                 self.rules_until = now + 2 * _POLL
@@ -353,6 +605,7 @@ class MarketPanel(QFrame):
         if self.retry:
             state += f" · retry in {max(0, int(self.next_read - now))}s"
         self.state.setText(f"{self.venue} order book   /   {state}")
+        self._tools()
 
     def hideEvent(self, event):
         self.disconnect_feed()

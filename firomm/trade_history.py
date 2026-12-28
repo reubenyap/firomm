@@ -1,11 +1,12 @@
 """Local real-trading journal. No exchange requests or credentials."""
 
 import csv
+import json
 import os
 from contextlib import closing, suppress
 from datetime import UTC, datetime
 
-from PySide6.QtCore import QDir, Qt, QTimer
+from PySide6.QtCore import QDir, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,10 +20,21 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .execution import OrderFilter, TradingError, order_records
+from .execution import (
+    OrderFilter,
+    TradingError,
+    _has_column,
+    _has_table,
+    _journal,
+    order_records,
+    session_membership,
+)
 from .model import TRADING_VENUES
 from .risk import accounting_precision
-from .trade_setup import button, label, number
+from .trade_form import field_names
+from .trade_performance import performance
+from .trade_presets import validated
+from .trade_setup import button, estimate, label, number
 from .venues import local_path
 
 _PAGE = 50
@@ -42,6 +54,71 @@ _FILL = (
 
 def _when(seconds):
     return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def save_session(profile, started, plan, records):
+    """Attach a completed session to its exact tickets, independently of order settlement."""
+    if not records:
+        return None
+    with _journal(profile) as db:
+        if (
+            db is None
+            or type(started) is not int
+            or not 0 <= started < 32503680000
+            or any(not r.order.terminal or r.order.venue != plan.venue for r in records)
+        ):
+            raise TradingError("Cannot group these orders as a completed session.")
+        fields = {}
+        for key in field_names(plan.mode):
+            value = getattr(plan, key)
+            fields[key] = "" if value is None else number(value)
+        item = validated({"venue": plan.venue, "mode": plan.mode, "fields": fields}, plan.venue)
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY, started INTEGER NOT NULL, venue TEXT NOT NULL,
+            settings TEXT NOT NULL, membership TEXT
+        )""")
+        if not _has_column(db, "sessions", "membership"):
+            db.execute("ALTER TABLE sessions ADD COLUMN membership TEXT")
+        db.execute("""CREATE TABLE IF NOT EXISTS session_orders (
+            session_id INTEGER NOT NULL, client_id TEXT PRIMARY KEY
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS by_session ON session_orders(session_id)")
+        session = db.execute(
+            "INSERT INTO sessions(started, venue, settings, membership) VALUES(?,?,?,?)",
+            (
+                started,
+                plan.venue,
+                json.dumps(item),
+                session_membership(r.order.client_id for r in records),
+            ),
+        ).lastrowid
+        linked = db.executemany(
+            """INSERT INTO session_orders(session_id, client_id)
+               SELECT ?, client_id FROM orders WHERE client_id=? AND venue=? AND terminal=1""",
+            ((session, r.order.client_id, plan.venue) for r in records),
+        )
+        if linked.rowcount != len(records):
+            raise TradingError("Cannot match every session ticket to a closed order.")
+        return session
+
+
+def _sessions(profile):
+    with _journal(profile) as db:
+        if db is None or not _has_table(db, "sessions") or not _has_table(db, "session_orders"):
+            return {}
+        sessions = {}
+        for key, started, venue, raw in db.execute(
+            "SELECT id, started, venue, settings FROM sessions ORDER BY started DESC, id DESC"
+        ):
+            if type(started) is not int or not 0 <= started < 32503680000:
+                continue
+            try:
+                item = validated(json.loads(raw), venue)
+            except (ValueError, TypeError, RecursionError):
+                continue  # Damaged settings must never hide orders from the full history.
+            sessions[key] = (started, item)
+        return sessions
 
 
 def _reported(order):
@@ -160,9 +237,12 @@ def _display(table, rows, numeric):
 
 
 class TradeHistory(QDialog):
-    def __init__(self, parent, profile, venue):
+    def __init__(self, parent, profile, venue, *, allow_reuse=False):
         super().__init__(parent)
         self.profile = profile
+        self.choice = None
+        self.filters = OrderFilter()
+        self.reuse_venue = venue if allow_reuse else None
         self.page = 0
         self.records = ()
         self.writer = None
@@ -203,7 +283,28 @@ class TradeHistory(QDialog):
             "Order creation date in UTC",
             [("All dates", None), ("Today UTC", 1), ("Last 7 days", 7), ("Last 30 days", 30)],
         )
-        self.selectors = (self.exchange, self.side, self.state, self.period)
+        try:
+            self.sessions = _sessions(profile)
+        except TradingError:
+            self.sessions = {}
+        sessions = QHBoxLayout()
+        self.session = QComboBox()
+        self.session.setAccessibleName("Completed trading session")
+        self.session.setVisible(bool(self.sessions))
+        sessions.addWidget(self.session, 1)
+        self.use_settings = button("Use settings", self._reuse)
+        self.use_settings.setVisible(allow_reuse and bool(self.sessions))
+        self.use_settings.setToolTip(
+            f"Choose a {venue} session to copy its strategy into the draft. Limits and permissions stay separate."
+        )
+        sessions.addWidget(self.use_settings)
+        layout.addLayout(sessions)
+        self.session_summary = label(style="subhead", wrap=True)
+        self.session_summary.hide()
+        layout.addWidget(self.session_summary)
+        self._list_sessions()
+        self.exchange.currentIndexChanged.connect(self._list_sessions)
+        self.selectors = (self.exchange, self.side, self.state, self.period, self.session)
         for box in self.selectors:
             box.currentIndexChanged.connect(self._filter)
 
@@ -267,13 +368,46 @@ class TradeHistory(QDialog):
         layout.addLayout(actions)
         self._filter()
 
+    def _list_sessions(self):
+        venue = self.exchange.currentData()
+        with QSignalBlocker(self.session):
+            self.session.clear()
+            self.session.addItem("All sessions and ungrouped orders", None)
+            for key, (started, item) in self.sessions.items():
+                if venue is None or venue == item["venue"]:
+                    self.session.addItem(
+                        f"Session {key}   ·   {_when(started)} UTC   ·   {item['venue']}   ·   {item['mode']}",
+                        key,
+                    )
+
+    def _reuse(self):
+        if self.use_settings.isEnabled():
+            self.choice = self.sessions[self.filters.session][1]
+            self.accept()
+
     def _filter(self):
-        venue, side, terminal, days = (box.currentData() for box in self.selectors)
+        venue, side, terminal, days, session = (box.currentData() for box in self.selectors)
         start = end = None
         if days:
             end = (int(datetime.now(UTC).timestamp()) // 86_400 + 1) * 86_400
             start = end - days * 86_400
-        self.filters = OrderFilter(venue, side, terminal, start, end)
+        if session is None:
+            self.session_summary.hide()
+        elif self.filters.session != session:
+            # Summarize all pages and both sides, independently of the table filters.
+            exchange = self.sessions[session][1]["venue"]
+            try:
+                p = performance(order_records(self.profile, OrderFilter(exchange, session=session)))
+            except TradingError:
+                p = None
+            self.session_summary.setText(
+                "Session totals unavailable. Check the order journal."
+                if p is None
+                else f"Whole session   ·   Bought {number(p.bought)} FIRO   ·   Sold {number(p.sold)} FIRO"
+                f"   ·   Volume {number(p.volume)} USDT   ·   Matched net {estimate(p.net)} USDT"
+            )
+            self.session_summary.show()
+        self.filters = OrderFilter(venue, side, terminal, start, end, session)
         self._load(0)
 
     def _load(self, page):
@@ -288,7 +422,15 @@ class TradeHistory(QDialog):
             )
         except TradingError:
             records = []
-            self.notice.setText("Cannot read this journal. Check real orders directly on the exchange.")
+            if self.filters.session is not None:
+                self.session_summary.setText("Session totals unavailable. Check the order journal.")
+                self.notice.setText(
+                    "Incomplete session. Select all sessions to review individual orders."
+                )
+            else:
+                self.notice.setText(
+                    "Cannot read this journal. Check real orders directly on the exchange."
+                )
         self.records = records[:_PAGE]
         rows = []
         for record in self.records:
@@ -324,6 +466,12 @@ class TradeHistory(QDialog):
             self._select()
         self.orders_csv.setEnabled(bool(rows))
         self.fills_csv.setEnabled(bool(rows))
+        self.use_settings.setEnabled(
+            bool(rows)
+            and self.filters.session is not None
+            and self.sessions[self.filters.session][1]["venue"] == self.reuse_venue
+            and all(r.order.venue == self.reuse_venue and r.order.terminal for r in self.records)
+        )
 
     def _selected(self):
         indexes = self.orders.selectionModel().selectedRows()
@@ -390,7 +538,14 @@ class TradeHistory(QDialog):
 
     def _busy(self, busy):
         if busy:
-            controls = (*self.selectors, self.newer, self.older, self.orders_csv, self.fills_csv)
+            controls = (
+                *self.selectors,
+                self.newer,
+                self.older,
+                self.orders_csv,
+                self.fills_csv,
+                self.use_settings,
+            )
             self.disabled = [widget for widget in controls if widget.isEnabled()]
         for widget in self.disabled:
             widget.setDisabled(busy)

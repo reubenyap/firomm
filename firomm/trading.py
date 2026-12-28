@@ -9,6 +9,7 @@ from threading import Event
 from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
 from .execution import (
     BookRejected,
+    Fill,
     Ledger,
     Market,
     Report,
@@ -658,7 +659,7 @@ def _settle(profile, entry, reports, *, possibly_live=False, skipped=()):
         try:
             fills = _client(ticket.venue, entry, Event(), profile).fills(ticket, report)
             reconcile(profile, ticket, report, fills=fills)
-            settled.extend(fills)
+            settled.extend((ticket.side, fill) for fill in fills)
         except Exception:  # noqa: BLE001 - keep the reservation, try every order
             failed = True
     if possibly_live:
@@ -728,12 +729,16 @@ class SessionUpdate:
     turnover: D | None = None
     deadline: float | None = None
     book: Book | None = None
+    # Only executions newly reconciled for closed tickets, once per batch.
+    settled: tuple[tuple[str, Fill], ...] = ()
 
 
 class Session:
     """Single-use real order loop. Stop requests interrupt reads, never cleanup."""
 
-    def __init__(self, profile, entry, plan, stop, notify, *, preview_ms=None, on_update=None):
+    def __init__(
+        self, profile, entry, plan, stop, notify, *, preview_ms=None, preview_depth=None, on_update=None
+    ):
         self.profile, self.entry, self.plan = profile, entry, plan
         self.stop, self.notify = stop, notify
         self.on_update = on_update
@@ -751,12 +756,14 @@ class Session:
         self.deferred_bid = None
         self.rules = None
         self.stream = None
+        self._mexc_client = None
+        self._preview_depth = preview_depth
 
     def _session_deadline(self):
         until = self.started + self.plan.minutes * 60
         return min(until, self.midnight) if self.midnight is not None else until
 
-    def _publish(self, reserved=None):
+    def _publish(self, reserved=None, *, settled=()):
         if self.on_update is None:
             return
         active = tuple(self.active.values())
@@ -783,6 +790,7 @@ class Session:
             turnover,
             self._session_deadline(),
             self._book,
+            settled,
         )
         try:
             self.on_update(update)
@@ -792,6 +800,15 @@ class Session:
             self.notify("Session monitoring failed. Stopping and checking outstanding orders.")
 
     def _client(self, stop):
+        # Keep raw depth continuity across MEXC preflights and price checks.
+        # Cleanup always uses fresh clients independent of the session stop.
+        if stop is self and self.plan.venue == "MEXC":
+            if self._mexc_client is None:
+                self._mexc_client = _client("MEXC", self.entry, self, self.profile)
+                # Compare against the raw approved snapshot. The new client
+                # still needs a fresh signed preflight to authorize a write.
+                self._mexc_client.last_depth = self._preview_depth
+            return self._mexc_client
         return _client(self.plan.venue, self.entry, stop, self.profile)
 
     def is_set(self):
@@ -862,9 +879,9 @@ class Session:
     def _settle_reports(self, *, possibly_live=False):
         reports, self.reports = self.reports, []
         fills = _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
-        self.plan.check_fees(fills)
+        self.plan.check_fees(fill for _, fill in fills)
         if reports:
-            self._publish()
+            self._publish(settled=tuple(fills))
         return reports
 
     def _cleanup(self):
@@ -1061,7 +1078,7 @@ class Session:
                 client.validate(ticket)
             if self.is_set():
                 return
-            reserve(self.profile, ticket, self.entry.key, allow)
+            reserve(self.profile, ticket, self.entry.key, allow, server_ms=market.server_ms)
             self._publish(reserved=ticket)
             if self.is_set():
                 mark_unsent(self.profile, ticket)
@@ -1099,6 +1116,7 @@ class Session:
         try:
             return self._run_session()
         finally:
+            self._mexc_client = None
             self._publish()
 
     def _run_session(self):
@@ -1114,7 +1132,9 @@ class Session:
             if self.stream.throttled:
                 raise TradingError(f"{exc} {THROTTLED}") from None
             raise
-        return THROTTLED if self.stream.throttled else result
+        if self.stream.throttled:
+            raise TradingError(THROTTLED)
+        return result
 
     def _run(self):
         while not self.is_set():

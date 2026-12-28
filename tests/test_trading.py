@@ -344,8 +344,8 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(outstanding(self.profile))
 
     def test_stop_during_reservation_records_unused_ticket_and_cancels_only_bid(self):
-        def delayed(*args):
-            reserve(*args)
+        def delayed(*args, **kwargs):
+            reserve(*args, **kwargs)
             if args[1].side == "sell":
                 self.stop.set()
 

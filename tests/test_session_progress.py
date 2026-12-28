@@ -75,6 +75,11 @@ class SessionProgressTests(unittest.TestCase):
         self.assertEqual({u.bought for u in working}, {0, 1})
         self.assertEqual({u.turnover for u in working}, {MANUAL.total * MANUAL.limit})
         self.assertTrue(any(u.exposure.used == MANUAL.limit for u in working))
+        self.assertFalse(any(u.settled for u in working))
+        settled = [pair for u in self.updates for pair in u.settled]
+        self.assertEqual(len(settled), 1)
+        side, fill = settled[0]
+        self.assertEqual((side, fill.qty, fill.quote), ("buy", 1, MANUAL.limit))
         last = self.updates[-1]
         self.assertEqual(last.checked_at, 10)
         self.assertEqual(last.market, BOOK)
@@ -84,6 +89,31 @@ class SessionProgressTests(unittest.TestCase):
         self.assertNotIn(self.entry.secret, repr(self.updates))
         with self.assertRaises(FrozenInstanceError):
             first.started = 0
+
+    def test_zero_padded_partial_fill_keeps_the_original_resting_period(self):
+        qty = D("1.0000000000000000")
+        self.client.query.side_effect = lambda t: report(t, qty)
+        self.client.cancel.side_effect = lambda t: report(t, qty, terminal=True)
+        self.run_plan(MANUAL)
+        self.assertEqual((self.client.query.call_count, self.now), (4, 70))
+        self.assertEqual(self.updates[-1].turnover, MANUAL.limit)
+        self.assertFalse(outstanding(self.profile))
+
+    def test_partial_fill_cannot_round_away_significant_excess_precision(self):
+        qty = D("1.0000000000001")
+        self.client.query.side_effect = lambda t: report(t, qty)
+        self.client.cancel.side_effect = lambda t: report(t, qty, terminal=True)
+        with self.assertRaisesRegex(TradingError, "Invalid FIRO/USDT order"):
+            self.run_plan(MANUAL)
+        self.client.cancel.assert_called_once()
+
+    def test_session_rejects_an_execution_from_before_its_venue_clock_sample(self):
+        self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms + 5_000)
+        self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            self.run_plan(MANUAL)
+        self.assertEqual(len(outstanding(self.profile)), 1)
+        self.assertFalse(any(update.settled for update in self.updates))
 
     def test_daily_turnover_includes_prior_sessions_but_quantities_start_over(self):
         self.client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
@@ -99,6 +129,7 @@ class SessionProgressTests(unittest.TestCase):
         self.assertEqual(next(u.turnover for u in self.updates if u.exposure), cost)
         last = self.updates[-1]
         self.assertEqual((last.bought, last.sold, last.turnover), (0, MANUAL.total, 2 * cost))
+        self.assertEqual([side for u in self.updates for side, _ in u.settled], ["sell"])
 
     def test_resting_limit_refreshes_book_independently_of_the_account(self):
         books = [

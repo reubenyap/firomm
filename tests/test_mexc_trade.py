@@ -726,6 +726,24 @@ class TradingTests(unittest.TestCase):
             },
         )
 
+    def test_invalid_dates_never_raise_the_durable_quantity_on_a_damaged_page(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key, server_ms=EPOCH)
+        closed = Report("MEXC123", D(2), True, "PARTIALLY_CANCELED")
+        reconcile(profile, BUY, closed)
+        for stamp in (EPOCH // 1000, EPOCH - 2_001, EPOCH + 2_001):
+            with self.subTest(stamp=stamp):
+                api._recent.clear()
+                self.data["myTrades"] = [trade(), trade(id="bad", time=stamp)]
+                with self.assertRaisesRegex(TradingError, "Unresolved"):
+                    resolve(profile, self.entry, "MEXC", cancel=False)
+                self.assertEqual(last_report(profile, BUY).filled, 2)
+                self.assertTrue(last_report(profile, BUY).terminal)
+        api._recent.clear()
+        self.data["myTrades"] = [trade()]
+        resolve(profile, self.entry, "MEXC", cancel=False)
+        self.assertFalse(outstanding(profile))
+
     def test_mismatched_fills_and_ambiguous_history_are_not_returned(self):
         report = Report("MEXC123", D(2), True, "PARTIALLY_CANCELED")
         for changes in (
@@ -827,6 +845,82 @@ class TradingTests(unittest.TestCase):
             width=D(100),
             limits=live_limits.Limits(D(50), D(150), D(100), D(5)),
         )
+
+    def test_first_armed_preflight_must_not_regress_from_the_preview(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        depth = self.data["depth"]
+        depth["lastUpdateId"] = 102
+        preview = self.client.preflight()
+        for seq in (101, 102):
+            api._recent.clear()
+            depth["lastUpdateId"] = seq
+            depth["bids"][0][1] = "90"
+            session = Session(
+                profile,
+                self.entry,
+                self.range_plan(),
+                self.cancelled,
+                lambda _: None,
+                preview_ms=preview.server_ms,
+                preview_depth=self.client.last_depth,
+            )
+            with self.subTest(seq=seq), self.assertRaisesRegex(MexcError, "MEXC depth"):
+                session.run()
+            self.assertFalse(self.writes() or outstanding(profile))
+
+    def test_regressing_second_preflight_cancels_bid_without_posting_ask(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        self.data["depth"]["lastUpdateId"] = 102
+
+        def exchange(method, path, **kwargs):
+            if method == "POST":
+                (bid,) = outstanding(profile)
+                row = order(bid)
+                self.orders.extend((row, row, row, {}, dict(row, status="CANCELED")))
+                self.data["openOrders"] = [row]
+                self.data["depth"]["lastUpdateId"] = 101
+
+        self.http.request.side_effect = exchange
+        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
+        with self.assertRaisesRegex(MexcError, "MEXC depth"):
+            session.run()
+        self.assertEqual([call.args[0] for call in self.writes()], ["POST", "DELETE"])
+        self.assertFalse(self.orders)
+        self.assertFalse(outstanding(profile))
+
+    def test_depth_repeats_compare_raw_levels_across_price_and_account_checks(self):
+        depth = self.data["depth"]
+        depth["lastUpdateId"] = 102
+        bid = replace(BUY, price=D(".5499"), maker=True)
+        self.client.preflight()
+        # The same snapshot can produce a different external book.
+        self.now += 1
+        self.assertEqual(self.client.prices((bid,)).bids[0][1], D(90))
+        depth["bids"][0][1] = "90"
+        with self.assertRaisesRegex(MexcError, "MEXC depth"):
+            self.client.preflight()
+        with self.assertRaises(MexcError):
+            self.client.submit(BUY)
+        api._recent.clear()
+        depth["lastUpdateId"] = 103
+        self.client.prices()
+        depth["lastUpdateId"] = 102
+        with self.assertRaisesRegex(MexcError, "MEXC depth"):
+            self.client.preflight()
+        self.assertFalse(self.writes())
+
+    def test_next_preflight_has_its_own_submission_attempt_flag(self):
+        self.client.preflight()
+        self.orders.extend((order(), order(status="CANCELED")))
+        self.client.submit(BUY)
+        self.assertTrue(self.client.post_attempted)
+        api._recent.clear()
+        self.client.preflight()
+        self.cancelled.set()
+        with self.assertRaises(MexcError):
+            self.client.submit(BUY)
+        self.assertFalse(self.client.post_attempted)
+        self.assertEqual(len(self.writes()), 1)
 
     def test_range_check_strips_both_orders_and_cannot_arm_another_submission(self):
         bid = replace(BUY, price=D(".5499"), maker=True)
@@ -1315,6 +1409,77 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(last_report(profile, BUY).filled, D(2))
                 self.assertFalse(can_verify(profile, BUY))
 
+    def test_fill_evidence_without_a_quantity_blocks_stale_closure_and_survives_retry(self):
+        for method in ("POST", "DELETE"):
+            for evidence in (
+                {"status": "CANCELED", "executedQty": "0", "cumulativeQuoteQty": "1.08"},
+                {"status": "CANCELED", "cummulativeQuoteQty": "1.08"},
+                {"status": "CANCELED", "executedQty": "11", "cumulativeQuoteQty": "1.08"},
+                {"status": "FILLED", "executedQty": "11"},
+                {"status": "FILLED"},
+                {"status": "PARTIALLY_FILLED"},
+                {"status": "PARTIALLY_CANCELED", "executedQty": "0"},
+            ):
+                with self.subTest(method=method, evidence=evidence), TemporaryDirectory() as td:
+                    api._recent.clear()
+                    self.http.reset_mock()
+                    profile = Path(td)
+                    reserve(profile, BUY, self.entry.key)
+                    client = Client(self.entry, self.cancelled, profile)
+                    ack = order(**evidence)
+                    if "executedQty" not in evidence:
+                        del ack["executedQty"]
+                    if method == "POST":
+                        client.preflight()
+                        self.orders.append(ack)
+                        with self.assertRaises(MexcError):
+                            client.submit(BUY)
+                    else:
+                        self.orders.extend((order(), ack))
+                        with self.assertRaises(MexcError):
+                            client.cancel(BUY)
+                    self.assertEqual([c.args[0] for c in self.writes()], [method])
+
+                    # New clients see the hold even through an open report and
+                    # a later zero closure. Neither can enable a second order.
+                    for row in (order(), order(status="CANCELED", cumulativeQuoteQty="0")):
+                        self.orders.append(row)
+                        with self.assertRaises(TradingError):
+                            resolve(profile, self.entry, "MEXC", cancel=False)
+                        self.assertEqual(last_report(profile, BUY).status, "Disputed fill")
+                        self.assertFalse(can_verify(profile, BUY))
+                        with self.assertRaises(TradingError):
+                            reserve(profile, SELL, self.entry.key, allow=BUY)
+                    api._recent.clear()
+                    final = order(status="PARTIALLY_CANCELED", executedQty="2")
+                    self.orders.append(final)
+                    self.data["myTrades"] = []
+                    with self.assertRaises(TradingError):
+                        resolve(profile, self.entry, "MEXC", cancel=False)
+                    self.assertEqual(outstanding(profile), (BUY,))
+                    self.orders.append(final)
+                    self.data["myTrades"] = [trade()]
+                    resolve(profile, self.entry, "MEXC", cancel=False)
+                    self.assertFalse(outstanding(profile))
+                    self.assertIn("1.08 USDT gross", history(profile))
+                    self.assertFalse(self.orders)
+
+    def test_lower_positive_trade_total_cannot_clear_disputed_mexc_gross(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        self.orders.extend((order(), order(status="CANCELED", cumulativeQuoteQty="1.08")))
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=True)
+        self.orders.append(order(status="PARTIALLY_CANCELED", executedQty="1"))
+        self.data["myTrades"] = [trade(qty="1", quoteQty="0.54")]
+        with self.assertRaises(TradingError):
+            resolve(profile, self.entry, "MEXC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).status, "Disputed fill")
+        self.orders.append(order(status="PARTIALLY_CANCELED", executedQty="2"))
+        self.data["myTrades"] = [trade()]
+        resolve(profile, self.entry, "MEXC", cancel=False)
+        self.assertFalse(outstanding(profile))
+
     def test_lost_lookup_retains_ack_identity_for_cancel_and_second_preflight(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         client = Client(self.entry, self.cancelled, profile)
@@ -1406,10 +1571,10 @@ class TradingTests(unittest.TestCase):
         with self.assertRaises(MexcError):
             self.client.cancel(BUY)
 
-    def assert_dispute_and_recover(self, profile):
+    def assert_dispute_and_recover(self, profile, *, gross=None):
         # Fresh clients read the durable evidence after the original operation failed.
         self.assertEqual(outstanding(profile), (BUY,))
-        bound = Report("MEXC123", D(2), False, "Check status")
+        bound = Report("MEXC123", D(2), False, "Check status", gross)
         self.assertEqual(last_report(profile, BUY), bound)
         self.assertFalse(can_verify(profile, BUY))
         with self.assertRaisesRegex(TradingError, "Known MEXC fills"):
@@ -1456,7 +1621,13 @@ class TradingTests(unittest.TestCase):
                     Session(profile, self.entry, plan, self.cancelled, lambda _: None).run()
                 self.assertFalse(self.orders)
                 self.assertEqual([call.args[0] for call in self.writes()], ["POST"])
-                self.assert_dispute_and_recover(profile)
+                self.orders.append(
+                    order(status="PARTIALLY_CANCELED", executedQty="2", cumulativeQuoteQty="1.02")
+                )
+                self.data["myTrades"] = [trade(price=".51", quoteQty="1.02")]
+                with self.assertRaises(TradingError):
+                    resolve(profile, self.entry, "MEXC", cancel=False)
+                self.assert_dispute_and_recover(profile, gross=D("1.08"))
 
     def test_conflicting_fill_status_during_cancellation_survives_retry(self):
         disputed = order(status="FILLED", executedQty="2")

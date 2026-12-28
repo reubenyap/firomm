@@ -456,11 +456,12 @@ class Client:
             or (expected is None and _when(row["createTime"]) < self._server)
         ):
             raise BiconomyError("Biconomy order does not match the recorded ticket.")
-        filled = quote = None
+        filled = None
+        gross = _observed_total(row.get("filledTotal"))
         fee = _observed_total(row.get("fee"))
         try:
             filled = _amount(row["filledAmount"])
-            quote = _observed_total(row.get("filledTotal"))
+            quote = gross
             value = ticket.price * filled
             if (
                 quote is None
@@ -489,14 +490,18 @@ class Client:
                 reconcile(
                     self._profile, ticket, Report(order_id, filled, False, "Check status", quote, fee)
                 )
+            elif gross or fee or row.get("status") in ("FILLED", "PARTIALLY_FILLED"):
+                # Missing or impossible quantity cannot erase independent
+                # totals. Keep a new gross separate from any smaller fill.
+                prior = self._known(ticket) if expected is not None else None
+                if not prior or not prior.filled or (gross and gross > (prior.quote or 0)):
+                    record_identity(
+                        self._profile, ticket, order_id, disputed_quote=gross or D(0), disputed_fee=fee
+                    )
+                elif fee and (prior.fee is None or fee > prior.fee):
+                    reconcile(self._profile, ticket, replace(prior, fee=fee))
             elif expected is None:
                 record_identity(self._profile, ticket, order_id)
-            elif fee:
-                # An exact-ID reply can omit quantity. Never invent a fill,
-                # but keep a higher fee against a previously known execution.
-                prior = self._known(ticket)
-                if prior.filled and (prior.fee is None or fee > prior.fee):
-                    reconcile(self._profile, ticket, replace(prior, fee=fee))
             raise _InvalidTotals("Inconsistent Biconomy order. Verify its status.") from None
 
     def _remember(self, ticket, report):
@@ -676,14 +681,14 @@ class Client:
                 reconcile(self._profile, ticket, confirmed)
             if changed:
                 raise BiconomyError("Biconomy order changed. Retry Check status.")
-            history = TradeBatch()
+            history = TradeBatch(self._profile, ticket)
             created = _when(detail["createTime"])
             last = _when(detail["finishTime" if prior.terminal else "updateTime"])
             try:
                 self._read_trades(ticket, prior, created, last, history)
             finally:
                 # Preserve valid evidence even when a later page fails.
-                trades = history.verified(self._profile, ticket, confirmed)
+                trades = history.verified(confirmed)
             # A fill after an open order's updateTime requires a fresh lookup.
             if not trades or any(fill.time_ms > last for fill in trades):
                 raise BiconomyError("Biconomy fills do not match the order totals and fees.")
@@ -692,7 +697,12 @@ class Client:
     def _read_trades(self, ticket, prior, created, last, history):
         for page in range(1, 11):
             rows = self._request("trades", order_id=prior.order_id, page=page)
-            history.collect(rows, lambda row: self._trade(ticket, prior, created, last, row), limit=100)
+            history.collect(
+                rows,
+                lambda row: self._trade(ticket, prior, created, last, row),
+                limit=100,
+                server_ms=self._timestamp(),
+            )
             # Only a full, bounded page can trigger another request.
             if not isinstance(rows, list) or len(rows) != 100:
                 break

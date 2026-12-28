@@ -1,6 +1,6 @@
 # FIRO/USDT venue capabilities
 
-Version 0.12.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
+Version 0.13.0. The paper engine never sends orders. **Real trading** is a separate opt-in FIRO/USDT spot client. See [operation and recovery](operator.md#real-trading). Biconomy V3 is available only for approved real trading accounts. Its paper books remain offline.
 
 | Spot venue | Advertised or reported | Tested here | Permitted in this release |
 |---|---|---|---|
@@ -52,7 +52,7 @@ The range controls adapt Hummingbot’s [order refresh tolerance](https://hummin
 
 ## Local replay format v1
 
-Use UTF-8 JSON Lines, one object per line up to 64 KiB. The following two records illustrate a single-book file. Start all desired venues with full snapshots at the same instant for a multi-book experiment.
+Use UTF-8 JSON Lines, one object per line up to 64 KiB. Supply the opening snapshots within the first 10,000 events, including all events at their timestamp. Each millisecond can contain at most 10,000 events across all venues. The following two records illustrate a single-book file. Start all desired venues with full snapshots at the same instant for a multi-book experiment.
 
 ```jsonl
 {"v":1,"kind":"book","venue":"MEXC","at":1796083200000,"seq":1,"healthy":true,"reason":"","bids":[["0.5499","1000"]],"asks":[["0.5501","1000"]]}

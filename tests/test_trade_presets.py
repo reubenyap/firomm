@@ -31,6 +31,7 @@ class Presets(unittest.TestCase):
             venue,
             "Limit buy",
             {**self.fields, "daily_usdt": "100", "passphrase": "never-save"},
+            budget_pending=lambda: False,
         )
         d.show()
         self.addCleanup(d.close)
@@ -105,6 +106,8 @@ class Presets(unittest.TestCase):
                     "version": 1,
                     "venue": "other",
                     "advanced": "yes",
+                    "chart": True,
+                    "notify_end": "yes",
                     "window": [0, 0, None, 1],
                     "unlocked": True,
                 }
