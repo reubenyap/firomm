@@ -210,13 +210,23 @@ class TradeDashboard(QWidget):
 
         pair = mode == "Two-sided range"
         buy = mode in ("Limit buy", "Buyback") or pair
-        qty = None if setup.budget_pending() else read("total")
+        pending = setup.budget_pending()
+        qty = None if pending else read("total")
         price = read("upper" if pair else "limit")
         fee = read("fee_pct")
         gross = price * qty if qty and price else None
         if buy and gross:
             gross = gross * (1 + fee / 100) if fee else None
-        self.metrics[0].display("FIRO per side" if pair else "Total FIRO", number(qty))
+        clip = read("clip") if pair else None
+        self.metrics[0].display(
+            "Session cap · FIRO per side" if pair else "Total FIRO",
+            number(qty),
+            "Apply size to set the cap"
+            if pair and pending
+            else f"Max {number(clip)} FIRO per order"
+            if clip
+            else "",
+        )
         self.metrics[1].display(
             "Max buy · USDT" if buy else "Sale at floor · USDT",
             number(gross),

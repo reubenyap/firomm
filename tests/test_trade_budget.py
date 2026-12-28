@@ -145,6 +145,31 @@ class BudgetSetupTests(unittest.TestCase):
                 f"stream {d.private_updates.sizeHint().width()}, alerts {d.notify_end.sizeHint().width()}",
             )
 
+    def test_refresh_replaces_only_untouched_automatic_budgets(self):
+        d, b = self.setup, self.editor
+        b.seed_range(D(4))
+        b.cash.setText("4")
+        b.seed_range(D(3))
+        self.assertEqual(b.quote()[0], D(4))  # A balance check only fills blanks.
+        b.seed_range(D(3), refresh=True)
+        self.assertEqual((b.cash.text(), b.inventory.text()), ("4", "3.006"))
+        b.apply.click()
+        b.seed_range(D(2), refresh=True)
+        d.check_budget()
+        self.assertEqual(d.fields["total"].text(), "3")
+        b.share(10)
+        b.seed_range(D(2), refresh=True)
+        self.assertEqual((b.cash.text(), b.inventory.text()), ("10", "10"))
+
+    def test_refresh_clears_unusable_estimates_without_restoring_them_on_undo(self):
+        d, b = self.setup, self.editor
+        b.seed_range(D(4))
+        d.set_balances(replace(BOOK, firo=D(0)))
+        b.seed_range(refresh=True)
+        self.assertFalse(b.inventory.text() or b.inventory.isUndoAvailable())
+        self.assertFalse(b.apply.isEnabled())
+        self.assertTrue(d.budget_pending())
+
     def test_range_shows_limiting_asset_unused_amounts_and_fee_reserves(self):
         b = self.editor
         b.cash.setText("6.012")

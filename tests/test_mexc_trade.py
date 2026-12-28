@@ -31,7 +31,7 @@ from firomm.execution import (
 )
 from firomm.mexc_trade import Client, MexcError
 from firomm.model import EPOCH
-from firomm.trading import Plan, Session, resolve
+from firomm.trading import Plan, Session, preview, resolve
 from tests.test_mexc_http import sample
 
 BUY = Ticket("MEXC", "buy", D(".54"), D(10), "FD" + "a" * 24)
@@ -466,14 +466,24 @@ class TradingTests(unittest.TestCase):
         self.assertFalse(self.writes())
 
     def test_rejected_first_ticket_does_not_set_or_tighten_daily_limits(self):
-        self.row["maxQuoteAmount"] = "5"  # The proposed 10 FIRO bid exceeds this.
+        self.check_rejected_pair("5")
+
+    def test_ineligible_ask_rejects_preview_and_session_before_posting_bid(self):
+        # The 5.445 USDT bid fits, but the 5.555 USDT ask already exceeds the cap.
+        self.check_rejected_pair("5.5")
+
+    def check_rejected_pair(self, maximum):
+        self.row["maxQuoteAmount"] = maximum
         plan = self.range_plan()
         for previous in (None, replace(plan.limits, daily_usdt=D(150))):
             with self.subTest(previous=previous), TemporaryDirectory() as temp:
                 profile = Path(temp)
+                api._recent.clear()
+                market = self.client.preflight()
                 if previous:
-                    market = self.client.preflight()
                     live_limits.assess(profile, previous, market, (), market.fee, commit=True)
+                with self.assertRaisesRegex(MexcError, "price or value"):
+                    preview(plan, market, profile)
                 api._recent.clear()
                 session = Session(profile, self.entry, plan, self.cancelled, lambda _: None)
                 with self.assertRaisesRegex(MexcError, "price or value"):
@@ -481,6 +491,29 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(live_limits.saved(profile), previous)
                 self.assertFalse(history(profile))
                 self.assertFalse(self.writes())
+
+    def test_preview_uses_the_price_limits_of_its_own_snapshot(self):
+        plan = self.range_plan()
+        self.row["maxQuoteAmount"] = "5.555"
+        allowed = self.client.preflight()
+        # A new last price raises the sell floor to 0.56, above the proposed ask.
+        self.data["ticker/price"]["price"] = "0.70"
+        restricted = self.client.preflight()
+        reads = self.http.request.call_count
+        self.assertIn("Two-sided range", preview(plan, allowed))
+        with self.assertRaisesRegex(MexcError, "price or value"):
+            preview(plan, restricted)
+        self.assertEqual(self.http.request.call_count, reads)
+        self.client.validate(BUY)  # Preview did not consume the preflight.
+
+    def test_paced_preview_checks_a_viable_slice_instead_of_the_entire_clip(self):
+        plan = replace(self.range_plan(), mode="Buyback", limit=D(".54"), minutes=60)
+        self.row["maxQuoteAmount"] = "1.1"
+        self.assertIn("Waiting", preview(plan, self.client.preflight()))
+        self.row["maxQuoteAmount"] = "0.99"
+        with self.assertRaisesRegex(MexcError, "price or value"):
+            preview(plan, self.client.preflight())
+        self.assertFalse(self.writes())
 
     def test_rejected_first_ticket_still_latches_a_saved_loss_stop(self):
         self.row["maxQuoteAmount"] = "5"
@@ -869,6 +902,12 @@ class TradingTests(unittest.TestCase):
             self.assertFalse(self.writes() or outstanding(profile))
 
     def test_regressing_second_preflight_cancels_bid_without_posting_ask(self):
+        self.check_second_preflight_rejected(self.data["depth"], "lastUpdateId", 101, "MEXC depth")
+
+    def test_changed_quote_limit_after_bid_is_rechecked_before_posting_ask(self):
+        self.check_second_preflight_rejected(self.row, "maxQuoteAmount", "5.5", "price or value")
+
+    def check_second_preflight_rejected(self, target, field, value, error):
         profile = Path(self.enterContext(TemporaryDirectory()))
         self.data["depth"]["lastUpdateId"] = 102
 
@@ -878,11 +917,11 @@ class TradingTests(unittest.TestCase):
                 row = order(bid)
                 self.orders.extend((row, row, row, {}, dict(row, status="CANCELED")))
                 self.data["openOrders"] = [row]
-                self.data["depth"]["lastUpdateId"] = 101
+                target[field] = value
 
         self.http.request.side_effect = exchange
         session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
-        with self.assertRaisesRegex(MexcError, "MEXC depth"):
+        with self.assertRaisesRegex(MexcError, error):
             session.run()
         self.assertEqual([call.args[0] for call in self.writes()], ["POST", "DELETE"])
         self.assertFalse(self.orders)

@@ -254,7 +254,9 @@ class Plan:
     def _released(self, elapsed):
         if self.paired:
             return self.total
-        return self.total * min(D(1), D(int(elapsed) + CYCLE) / (60 * self.minutes))
+        # Dividing the time first can round an exact size just below a whole step.
+        duration = 60 * self.minutes
+        return self.total * min(int(elapsed) + CYCLE, duration) / duration
 
     @accounting_precision
     def quotes(self, market, filled, elapsed):
@@ -326,8 +328,16 @@ class Plan:
             raise TradingError("Insufficient USDT at the fee ceiling.")
 
 
+class IncompleteSuggestion(TradingError):
+    """Keep usable form fields separate from a plan that can be previewed."""
+
+    def __init__(self, message, fields):
+        super().__init__(message)
+        self.fields = fields
+
+
 @accounting_precision
-def suggest(venue, mode, market, limits=None) -> Plan:
+def suggest(venue, mode, market, limits=None, *, entered=None, include_target=True) -> Plan:
     """Draft editable settings from one preflight. Preview still checks the day's journal."""
     held, cash = live_limits._totals(market, Ledger(venue))
     rules = market.rules
@@ -335,43 +345,109 @@ def suggest(venue, mode, market, limits=None) -> Plan:
         raise TradingError("Best prices do not match the exchange tick. Refresh the book.")
     if market.fee > D(".01"):
         raise TradingError("The reported fee exceeds 1%. Check the exchange fee schedule.")
-    fee_pct = max(D(".01"), up(market.fee * 100, D(".01")))
-    rate = fee_pct / 100
     paired = mode == "Two-sided range"
+    entered = entered or {}
+    session_cap = entered.get("total") if paired else None
+    reported_pct = market.fee * 100
+    fee_pct = entered.get("fee_pct")
+    if fee_pct is None:
+        fee_pct = max(D(".01"), up(reported_pct, D(".01")))
+    elif not amount(fee_pct) or fee_pct > 1:
+        raise TradingError("Enter a fee ceiling above 0% and at most 1%.")
+    elif fee_pct < reported_pct:
+        raise TradingError(
+            f"The exchange fee of {reported_pct.normalize():f}% exceeds your maximum fee "
+            f"of {fee_pct:f}%. Review the maximum fee before sizing orders."
+        )
+    rate = fee_pct / 100
     manual = mode in ("Limit buy", "Limit sell")
+    minutes = 5 if manual else 10
+    share = entered.get("participation", D(5))
+    funds_fraction = D(".05")
     buy = paired or mode in ("Limit buy", "Buyback")
     sell = paired or not buy
     limit = market.bid if buy else market.ask
+    ask = market.ask
     lower = upper = width = ZERO
+    settings = {}
     if paired:
-        if held.normalize().as_tuple().exponent < -12:
+        if include_target and held.normalize().as_tuple().exponent < -12:
             raise TradingError("The FIRO total exceeds 12 decimal places. Set a target manually.")
         mid = (market.bid + market.ask) / 2
-        lower = down(mid * D(".95"), rules.tick)
-        upper = up(mid * D("1.05"), rules.tick)
-        width = max(D(100), fee_pct * 100 + 5)
-        limit, _ = _range_prices(market, lower, upper, width, fee_pct)
+        lower = entered.get("lower", down(mid * D(".95"), rules.tick))
+        upper = entered.get("upper", up(mid * D("1.05"), rules.tick))
+        width = entered.get("width", max(D(100), fee_pct * 100 + 5))
+        settings = {"minutes": minutes, "fee_pct": fee_pct, "width": width, "participation": share}
+        if lower <= 0 or market.bid < lower or market.ask > upper:
+            raise IncompleteSuggestion(
+                f"The range cannot fit the current bid {market.bid:f} and "
+                f"ask {market.ask:f} USDT. Review both bounds or wait for a narrower book.",
+                settings,
+            )
+        if width <= fee_pct * 100:
+            raise IncompleteSuggestion(
+                f"Set the target spread above {fee_pct * 2:f}% to cover fees on both sides.",
+                settings,
+            )
+        limit, ask = _range_prices(market, lower, upper, width, fee_pct)
+        settings.update(lower=lower, upper=upper)
 
     # Fund either leg independently, including a possible FIRO fee on sales.
-    # The lower-priced quote must clear the minimum on both sides of a pair.
+    # The total must cover the higher minimum at the lower-priced quote.
     price = upper if paired else limit
     turnover = 2 * upper if paired else limit
     minimum = _minimum(rules, limit)
     amounts, depths = [], []
     if buy:
-        amounts.append(market.usdt * D(".05") / (price * (1 + rate)))
-        depths.append(market.bid_qty)
+        amounts.append(market.usdt * funds_fraction / (price * (1 + rate)))
+        depths.append(("bid", market.bid_qty, minimum))
     if sell:
-        amounts.append(market.firo * D(".05") / (1 + rate))
-        depths.append(market.ask_qty)
+        amounts.append(market.firo * funds_fraction / (1 + rate))
+        depths.append(("ask", market.ask_qty, _minimum(rules, ask) if paired else minimum))
+    depth_issue = ""
+    common = None
+    for side, depth, required in depths:
+        available = down(depth * share / 100, rules.step)
+        common = available if common is None else min(common, available)
+        if available < required:
+            depth_issue = (
+                f"{share:f}% of the best {side} depth ({depth:f} FIRO) allows {available:f} FIRO "
+                f"per order, below the minimum {required:f} FIRO. Wait for more depth."
+            )
+            break
     total = down(min(amounts), rules.step)
-    if total < minimum:
-        raise TradingError(
-            f"5% of free funds after fees cannot cover the minimum {minimum:f} FIRO. Check balances."
+    if paired and session_cap is not None:
+        # An operator can explicitly choose a size instead of the 5% default.
+        # Never increase it to meet a minimum or rely on either order filling first.
+        if session_cap % rules.step or session_cap < minimum:
+            raise IncompleteSuggestion(
+                f"Session cap {session_cap:f} FIRO per side. Minimum {minimum:f} FIRO "
+                f"at {limit:f} USDT, in steps of {rules.step:f} FIRO.",
+                settings,
+            )
+        if session_cap * (1 + rate) > market.firo or session_cap * price * (1 + rate) > market.usdt:
+            raise IncompleteSuggestion(
+                "Free funds cannot cover the entered session cap on both sides with fees.", settings
+            )
+        total = session_cap
+    elif total < minimum:
+        asset = "USDT" if buy and amounts[0] == min(amounts) else "FIRO"
+        advice = (
+            "Review the session size, then try Suggest from balances again."
+            if paired
+            else "Check your balances or enter the order settings manually."
+        )
+        raise IncompleteSuggestion(
+            f"5% of free funds after fees allows {total:f} FIRO, limited by {asset}. "
+            f"The order minimum {minimum:f} FIRO at {limit:f} USDT is higher. "
+            + (depth_issue or advice),
+            settings,
         )
     if limits is not None:
         if not limits.min_firo <= held <= limits.max_firo:
-            raise TradingError("Current FIRO is outside the saved limits. Review your inventory.")
+            raise IncompleteSuggestion(
+                "Current FIRO is outside the saved limits. Review your inventory.", settings
+            )
         if buy:
             total = min(total, limits.max_firo - held)
         if sell:
@@ -381,41 +457,60 @@ def suggest(venue, mode, market, limits=None) -> Plan:
         fee_cap = up(limits.loss_usdt / (turnover * rate), rules.step) - rules.step
         total = down(min(total, limits.daily_usdt / turnover, fee_cap), rules.step)
         if total < minimum:
-            raise TradingError(
-                f"Saved inventory or daily limits leave less than the minimum {minimum:f} FIRO."
+            raise IncompleteSuggestion(
+                f"Saved inventory or daily limits leave less than the minimum {minimum:f} FIRO.",
+                settings,
+            )
+        if session_cap is not None and total < session_cap:
+            raise IncompleteSuggestion(
+                f"Saved limits allow at most {total:f} FIRO per side for this draft. "
+                f"Review the entered session cap of {session_cap:f} FIRO.",
+                settings,
             )
 
-    clip = down(min(total, min(depths) * D(".05")), rules.step)
-    if clip < minimum:
-        raise TradingError(
-            f"5% of best-level depth is below the minimum {minimum:f} FIRO. Wait for more depth."
-        )
+    if depth_issue and not paired:
+        raise TradingError(depth_issue)
+    # Prefer equal sizes. A thinner ask can qualify below the bid minimum.
+    # Plan._slice_size still caps each order by its own side's depth.
+    clip = min(total, max(minimum, common))
     if manual:
         total = clip
+    elif (cap := entered.get("clip")) and minimum <= cap < clip and not cap % rules.step:
+        # A smaller manual cap can make an otherwise oversized quote eligible.
+        clip = cap
+    unit = D("1e-12")
     if limits is None:
         # Preserve sub-cent limits on small accounts within the form's precision.
-        unit = D("1e-12")
         limits = live_limits.Limits(
             down(held - (total * (1 + rate) if sell else ZERO), unit).normalize(),
             up(held + (total if buy else ZERO), unit).normalize(),
             up(total * turnover, unit).normalize(),
             up((cash + held * market.bid) / 100, unit).normalize(),
         )
+    if depth_issue:
+        settings.update(total=total, **vars(limits))
+        raise IncompleteSuggestion(depth_issue, settings)
+    target = held.normalize() if paired and include_target else None
+    skew = ZERO
+    if target is not None:
+        room = width - fee_pct * 100
+        if "width" not in entered or room >= 20:
+            skew = down(min(D(20), room / 2), unit).normalize()
     return Plan(
         venue,
         mode,
         total,
-        5 if manual else 10,
+        minutes,
         fee_pct,
         limit=ZERO if paired else limit,
         clip=ZERO if manual else clip,
-        participation=ZERO if manual else D(5),
+        participation=ZERO if manual else share,
         lower=lower,
         upper=upper,
         width=width,
         limits=limits,
-        target_firo=held.normalize() if paired else None,
-        skew_bp=min(D(20), (width - fee_pct * 100) / 2) if paired else ZERO,
+        target_firo=target,
+        skew_bp=skew,
     )
 
 
@@ -501,20 +596,23 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=No
     check_limits = profile is not None
     try:
         orders = checked = plan.quotes(market, filled, elapsed)
-        if orders and session_client is not None:
-            # Check venue-specific limits before saving the day's policy. A second
-            # leg requires its own preflight after the first submission.
-            session_client.validate(orders[0])
         if initial and not orders:
             # A paced first slice can be below the exchange minimum. Check
             # whether even one tradable slice can fit the proposed policy.
             eventual = plan.quotes(market, filled, plan.minutes * 60)
             if not eventual:
                 raise TradingError("\n".join(_slice_errors(plan, market, filled)))
-            if check_limits and not plan.paired:
+            if not plan.paired:
                 (ticket,) = eventual
                 minimum = _minimum(market.rules, ticket.price)
                 checked = (replace(ticket, qty=minimum),)
+        # Reject a known-invalid pair before committing policy or posting the bid.
+        # The ask still needs a fresh preflight after the first submission.
+        for ticket in checked:
+            if session_client is not None and orders:
+                session_client.validate(ticket)
+            elif market.check_order_limits is not None:
+                market.check_order_limits(ticket)
     except (TradingError, ReadError):
         # A rejected proposal must not hide a measured daily loss.
         if check_limits:

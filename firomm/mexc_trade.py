@@ -5,7 +5,7 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import Context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal as D
 from urllib.parse import urlencode
 
@@ -151,6 +151,26 @@ class PartialFill(MexcError):
 
 class OperationCanceled(MexcError):
     """A cooperative stop requested by the session, distinct from a timeout."""
+
+
+@dataclass(frozen=True)
+class _PriceLimits:
+    """Keep the filters with their market snapshot, independent of the client."""
+
+    maximum: D
+    ceiling: D | None
+    floor: D | None
+
+    @accounting_precision
+    def __call__(self, ticket):
+        buy = ticket.side == "buy"
+        if (
+            ticket.price * ticket.qty > self.maximum
+            # MEXC excludes LIMIT_MAKER buys from bidMultiplierUp.
+            or (buy and not ticket.maker and self.ceiling is not None and ticket.price > self.ceiling)
+            or (not buy and self.floor is not None and ticket.price < self.floor)
+        ):
+            raise MexcError("Order exceeds MEXC price or value limits.")
 
 
 class Client:
@@ -356,9 +376,9 @@ class Client:
 
     @accounting_precision
     def _price_limits(self, row):
-        self._max = _amount(row["maxQuoteAmount"])
-        self._ceiling = self._floor = None
-        if not self._max or not isinstance(row["filters"], list):
+        maximum = _amount(row["maxQuoteAmount"])
+        ceiling = floor = None
+        if not maximum or not isinstance(row["filters"], list):
             raise ValueError
         if row["filters"]:
             (band,) = row["filters"]
@@ -377,7 +397,8 @@ class Client:
             up, down = _amount(band["bidMultiplierUp"]), _amount(band["askMultiplierDown"])
             if ticker["symbol"] != api._PAIR or not last or down > 1:
                 raise ValueError
-            self._ceiling, self._floor = last * (1 + up), last * (1 - down)
+            ceiling, floor = last * (1 + up), last * (1 - down)
+        return _PriceLimits(maximum, ceiling, floor)
 
     def _market_rules(self):
         defaults = api._get("defaultSymbols", account_time=self._remaining)
@@ -442,9 +463,9 @@ class Client:
                     funds[asset] = min(funds[asset], _amount(row["available"]))
             active = (allow,) if allow else resting
             self._check_open(active)
-            self._price_limits(info["symbols"][0])
+            check_order_limits = self._price_limits(info["symbols"][0])
             for ticket in active:
-                self._check_limits(ticket)
+                check_order_limits(ticket)
             try:
                 book = outside_book(self._depth(rules), active, bounds)
             except BookRejected as exc:
@@ -465,6 +486,7 @@ class Client:
                 total_usdt=totals["USDT"],
                 server_ms=self._timestamp(),
                 depth=venues.display_depth(book, int(self._depth_at * 1000)),
+                check_order_limits=check_order_limits,
             )
             self._day_left()
             # A maintenance check can never authorize another submission.
@@ -577,17 +599,7 @@ class Client:
         buy = ticket.side == "buy"
         if allow and (buy or ticket.price <= allow.price or ticket.client_id == allow.client_id):
             raise MexcError("Refusing a conflicting MEXC order.")
-        self._check_limits(ticket)
-
-    def _check_limits(self, ticket):
-        buy = ticket.side == "buy"
-        if (
-            ticket.price * ticket.qty > self._max
-            # MEXC excludes LIMIT_MAKER buys from bidMultiplierUp.
-            or (buy and not ticket.maker and self._ceiling is not None and ticket.price > self._ceiling)
-            or (not buy and self._floor is not None and ticket.price < self._floor)
-        ):
-            raise MexcError("Order exceeds MEXC price or value limits.")
+        market.check_order_limits(ticket)
 
     def test_order(self, ticket):
         """Consume one preflight, even if the diagnostic is rejected or times out."""

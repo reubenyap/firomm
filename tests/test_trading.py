@@ -72,6 +72,16 @@ def fills(ticket, response):
 
 
 class SuggestionTests(unittest.TestCase):
+    range_book = replace(
+        BOOK,
+        rules=Rules(D(".01"), D(".1"), D(1), D(1)),
+        bid=D(1),
+        ask=D("1.02"),
+        fee=D(".001"),
+        firo=D(50),
+        total_firo=D(50),
+    )
+
     def test_every_mode_previews_and_eventually_quotes_within_free_funds_and_depth(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         market = replace(BOOK, total_firo=D(237), total_usdt=D(500), ask_qty=D("43.21"))
@@ -132,6 +142,70 @@ class SuggestionTests(unittest.TestCase):
         bid, ask = plan.quotes(market, {"buy": D(0), "sell": D(0)}, 0)
         self.assertEqual((bid.price, ask.price), (market.bid, market.ask))
 
+    def test_range_uses_the_entered_fee_exactly_and_rejects_a_lower_than_reported_fee(self):
+        market = replace(self.range_book, fee=D(".00101"), firo=D("1.501575"), total_firo=D("1.501575"))
+        entered = {"fee_pct": D(".105"), "total": D("1.5")}
+        plan = trading.suggest("NonKYC", "Two-sided range", market, entered=entered)
+        self.assertEqual(plan.fee_pct, entered["fee_pct"])
+        self.assertEqual(plan.limits.min_firo, 0)
+        self.assertIn("sell 1.5", trading.preview(plan, market))
+        entered["fee_pct"] = D(".1")
+        with self.assertRaisesRegex(TradingError, r"exchange fee of 0\.101%.*0\.1%"):
+            trading.suggest("NonKYC", "Two-sided range", market, entered=entered)
+        with self.assertRaisesRegex(TradingError, "fee ceiling"):
+            trading.suggest(
+                "NonKYC",
+                "Two-sided range",
+                replace(market, fee=D(0)),
+                LIMITS,
+                entered={"fee_pct": D(0)},
+            )
+
+    def test_depth_minimum_is_computed_at_each_side_price(self):
+        market = replace(self.range_book, ask_qty=D(20))
+        plan = trading.suggest("NonKYC", "Two-sided range", market)
+        bid, ask = plan.quotes(market, {"buy": D(0), "sell": D(0)}, 0)
+        self.assertEqual((bid.price, bid.qty), (D(".99"), D("1.1")))
+        self.assertEqual((ask.price, ask.qty), (D("1.03"), D(1)))
+        for thin, warning in (
+            (replace(market, ask_qty=D(19)), "ask depth.*minimum 1 FIRO"),
+            (replace(market, bid_qty=D(20)), r"bid depth.*minimum 1\.1 FIRO"),
+        ):
+            with (
+                self.subTest(warning=warning),
+                self.assertRaisesRegex(trading.IncompleteSuggestion, warning) as caught,
+            ):
+                trading.suggest("NonKYC", "Two-sided range", thin)
+            partial = caught.exception.fields
+            self.assertEqual(partial["minutes"], plan.minutes)
+            self.assertEqual(partial["participation"], plan.participation)
+            self.assertEqual(partial["total"], plan.total)
+            self.assertEqual(partial["daily_usdt"], plan.limits.daily_usdt)
+
+    def test_precise_width_produces_valid_optional_skew_and_simple_skips_it(self):
+        entered = {"width": D("35.123456789123")}
+        plan = trading.suggest("NonKYC", "Two-sided range", self.range_book, entered=entered)
+        self.assertEqual(plan.skew_bp, D("12.561728394561"))
+        self.assertEqual(plan.width, entered["width"])
+        trading.preview(plan, self.range_book)
+        market = replace(self.range_book, total_firo=D("50.0000000000001"))
+        simple = trading.suggest(
+            "NonKYC", "Two-sided range", market, entered=entered, include_target=False
+        )
+        self.assertIsNone(simple.target_firo)
+        self.assertEqual(simple.skew_bp, 0)
+        trading.preview(simple, market)
+
+    def test_small_one_way_budgets_give_manual_guidance_without_a_retry_loop(self):
+        market = replace(self.range_book, usdt=D(10), firo=D(10))
+        for mode in ("Limit buy", "Limit sell", "Buyback", "Liquidation"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(trading.IncompleteSuggestion, "manually") as caught,
+            ):
+                trading.suggest("NonKYC", mode, market, entered={"total": D(2)})
+            self.assertNotIn("Suggest from balances again", str(caught.exception))
+
     def test_zero_fee_and_zero_firo_allow_buy_with_verified_totals(self):
         market = replace(BOOK, fee=D(0), firo=D(0), total_firo=D(0))
         plan = trading.suggest("MEXC", "Buyback", market)
@@ -164,7 +238,7 @@ class SuggestionTests(unittest.TestCase):
             ("Limit sell", replace(BOOK, firo=D(30)), None, "free funds"),
             ("Buyback", replace(BOOK, usdt=D(20)), None, "free funds"),
             ("Limit buy", replace(BOOK, bid_qty=D(36)), None, "depth"),
-            ("Two-sided range", replace(BOOK, ask_qty=D("36.6")), None, "depth"),
+            ("Two-sided range", replace(BOOK, ask_qty=D(36)), None, "depth"),
             ("Two-sided range", replace(BOOK, ask=D(".70")), None, "range"),
             ("Two-sided range", replace(BOOK, total_firo=D("100.0000000000001")), None, "12 decimal"),
             ("Limit buy", replace(BOOK, fee=D(".01001")), None, "fee"),
@@ -179,6 +253,24 @@ class SuggestionTests(unittest.TestCase):
 
 
 class SliceErrorTests(unittest.TestCase):
+    def test_paced_quotes_release_exact_steps_without_funding_a_cycle_early(self):
+        for mode in ("Buyback", "Liquidation"):
+            with self.subTest(mode=mode):
+                plan = replace(
+                    MANUAL,
+                    mode=mode,
+                    limit=BOOK.bid,
+                    minutes=18,
+                    total=D("12.60"),
+                    clip=D(2),
+                    participation=D(10),
+                )
+                filled = {"buy": D(0), "sell": D(0)}
+                self.assertFalse(plan.quotes(BOOK, filled, 119))
+                (ticket,) = plan.quotes(BOOK, filled, 120)
+                self.assertEqual(ticket.qty, D("1.82"))
+                self.assertEqual(plan._released(1080), plan.total)
+
     def error(self, plan, market=BOOK):
         with self.assertRaises(TradingError) as caught:
             trading.preview(plan, market)
