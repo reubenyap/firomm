@@ -23,14 +23,17 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.13.1**
+**New in 0.13.2**
+
+* In **Simple → Provide liquidity**, [check balances](docs/operator.md#suggested-settings) to fill missing settings and limits. Rechecking uses the session size you typed or applied. Choose **Suggest from balances** to refresh untouched estimates.
+* The desk now explains when the order minimum, available depth, fee ceiling or inventory limits conflict with your draft. Scheduled purchases and sales also handle exact quantity increments correctly.
+* MEXC checks both proposed orders against known price and value limits before submitting the first. It checks again before sending the second. Either order can still fill independently.
+
+**Also in the 0.13 series**
 
 * The Real and Paper desks share a Firo theme, a mode selector and a stop control in the upper right. Choose the sun or moon to switch between light and dark.
 * Follow **Strategy → Limits → Review** in Simple. Before typing the confirmation, check **Whole session** for the full cap, duration and maximum buy including fees. These limits stay visible while you scroll through the first proposed orders.
 * The market view uses the available window width and shows when stale prices will refresh or a failed request will retry. You can still type prices while chart editing is paused.
-
-**Also in the 0.13 series**
-
 * [Design a strategy](docs/operator.md#public-order-book) on the public FIRO/USDT chart. Select **Connect prices** and confirm eligibility. No API key is needed. Click a price or drag a draft line. For a two-sided range, try **±2%**, **±5%**, **±10%** or **Recenter**. Only the draft changes.
 * In **Simple**, pick a goal and [size from a budget](docs/operator.md#size-from-budget). Review the fee reserve, unused funds, limiting side and any size warnings before selecting **Apply size**.
 * Follow [session performance](docs/operator.md#session-performance) as orders settle. Compare matched trades after fees with the estimated change in account value and the result of holding your starting balances.
