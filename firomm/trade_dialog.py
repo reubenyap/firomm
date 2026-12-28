@@ -44,7 +44,8 @@ from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field, _IdleTimer
 from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved
 from .model import TRADING_VENUES
 from .reads import ReadError
-from .trade_dashboard import TradeDashboard
+from .theme import DeskHeader, restyle
+from .trade_dashboard import SessionSummary, TradeDashboard
 from .trade_form import LIMITS as _LIMITS
 from .trade_form import FieldError, field_names, limit_values, plan_values, strategy_values
 from .trade_history import TradeHistory, save_session
@@ -318,16 +319,8 @@ class TradeDialog(QDialog):
         screen = self.screen().availableGeometry()
         self.resize(min(1160, screen.width() - 20), min(765, screen.height() - 50))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(12)
-        header = QHBoxLayout()
-        header.addWidget(label("FiroMM / FIRO/USDT", "title"))
-        header.addWidget(label("REAL", "realMode"))
-        self.stage = label("Setup", "state")
-        header.addWidget(self.stage)
-        header.addStretch()
-        self.clock = label(style="subhead")
-        header.addWidget(self.clock)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(10)
         self.exchange = QComboBox()
         self.exchange.setAccessibleName("Trading exchange")
         self.exchange.setToolTip(
@@ -336,7 +329,19 @@ class TradeDialog(QDialog):
         )
         self.exchange.addItems(TRADING_VENUES)
         self.exchange.setCurrentText(venue)
-        header.addWidget(self.exchange)
+        self.close_button = action_button("Paper trading", self.reject)
+        self.stop = action_button("Stop and cancel", self.halt, "danger")
+        self.header = DeskHeader(
+            self.exchange, self.close_button, QPushButton("REAL"), self.stop, real=True
+        )
+        layout.addWidget(self.header)
+        self.stage = label("Setup", "state")
+        self.clock = label(style="subhead")
+        self.stop_key = label("F12", "muted")
+        header = self.header.tools
+        header.addWidget(self.stage)
+        header.addStretch()
+        header.addWidget(self.clock)
         self.presets = action_button("Presets", self.open_presets)
         self.orders = action_button("History", self.show_history)
         self.presets.setToolTip("Save and compare named strategies or clear this exchange's draft.")
@@ -348,18 +353,30 @@ class TradeDialog(QDialog):
             "Create or unlock your local vault, then check and save a dedicated trading key."
         )
         self.keys.setAutoDefault(False)
-        self.keys.clicked.connect(self.manage_keys)
-        header.addWidget(self.keys)
-        layout.addLayout(header)
+        self.keys.clicked.connect(lambda: self.manage_keys())
+        self.header.layout().addWidget(self.stop_key)
         warning = label(
-            "Real money at risk. Paper lot protection does not apply. Stop requests cancellation. "
-            "Orders may remain open after a disconnect or crash.",
+            "Real funds at risk. Stop requests cancellation. Orders may stay open after a disconnect "
+            "or crash. Paper lot protection does not apply.",
             "warning",
             wrap=True,
         )
         layout.addWidget(warning)
+        self.readiness = QWidget()
+        checks = QHBoxLayout(self.readiness)
+        checks.setContentsMargins(0, 0, 0, 0)
+        checks.setSpacing(8)
+        self.check_buttons = {}
+        for name in ("Strategy", "Limits"):
+            item = action_button(name, lambda _, key=name: self.review_check(key), "step")
+            self.check_buttons[name] = item
+            checks.addWidget(item)
+        self.review_step = label("3   Review", "step")
+        checks.addWidget(self.review_step)
+        checks.addStretch()
+        layout.addWidget(self.readiness)
         body = QHBoxLayout()
-        body.setSpacing(18)
+        body.setSpacing(14)
         layout.addLayout(body, 1)
         self.setup = TradeSetup(MODES)
         prefs = preferences(profile)
@@ -367,6 +384,7 @@ class TradeDialog(QDialog):
         if prefs.get("advanced"):
             self.setup.advanced.setChecked(True)
         self.setup.setMinimumWidth(420)
+        self.setup.setMaximumWidth(540)
         body.addWidget(self.setup, 5)
         self.form = self.setup.form
         self.mode = self.setup.mode
@@ -392,18 +410,8 @@ class TradeDialog(QDialog):
         self.market.rules_changed.connect(self.setup.set_rules)
         self.market.prices_edited.connect(self._set_prices)
         inner.addWidget(self.market)
-        self.readiness = QWidget()
-        checks = QHBoxLayout(self.readiness)
-        checks.setContentsMargins(0, 0, 0, 0)
-        checks.setSpacing(6)
-        self.check_buttons = {}
-        for name in ("Strategy", "Limits", "Access"):
-            item = action_button(name, lambda _, key=name: self.review_check(key))
-            self.check_buttons[name] = item
-            checks.addWidget(item, 1)
-        inner.addWidget(self.readiness)
         self.dashboard = TradeDashboard()
-        inner.addWidget(self.dashboard)
+        inner.addWidget(self.dashboard, alignment=Qt.AlignTop)
         details = QHBoxLayout()
         inner.addLayout(details)
         self.status = label(style="subhead", wrap=True)
@@ -442,7 +450,10 @@ class TradeDialog(QDialog):
         access.setContentsMargins(14, 12, 14, 12)
         access.setSpacing(9)
         self.access_title = label("Unlock trading keys", "subhead", wrap=True)
-        access.addWidget(self.access_title)
+        key_header = QHBoxLayout()
+        key_header.addWidget(self.access_title, 1)
+        key_header.addWidget(self.keys)
+        access.addLayout(key_header)
         self.details = label(style="muted", wrap=True)
         access.addWidget(self.details)
         self.permission = QCheckBox("I verified eligibility and key permissions.")
@@ -488,7 +499,11 @@ class TradeDialog(QDialog):
         self.guide = QWidget()
         guide = QHBoxLayout(self.guide)
         guide.setContentsMargins(0, 0, 0, 0)
-        guide.addWidget(label("No orders sent.", "muted", wrap=True), 1)
+        self.diagnostics = action_button("Diagnostics", self.show_diagnostics)
+        self.diagnostics.setCheckable(True)
+        self.diagnostics.setToolTip("Show or hide MEXC checks. Neither test places an order.")
+        guide.addWidget(self.diagnostics)
+        guide.addStretch()
         self.balances = action_button("Check balances", lambda: self.begin("balances_read"))
         self.balances.setToolTip(
             "Read free FIRO and USDT for budget shortcuts and check the exchange's size rules."
@@ -502,9 +517,22 @@ class TradeDialog(QDialog):
         self.suggest.clicked.connect(lambda: self.begin("suggest"))
         guide.addWidget(self.suggest)
         access.addWidget(self.guide)
+        self.tests = QWidget()
+        diagnostics = QHBoxLayout(self.tests)
+        diagnostics.setContentsMargins(0, 0, 0, 0)
+        self.test_mexc = action_button("Test MEXC", lambda: self.begin("test"))
+        self.test_order = action_button("Test order (no trade)", lambda: self.begin("test_order"))
+        diagnostics.addWidget(label("No orders sent.", "muted", wrap=True), 1)
+        diagnostics.addWidget(self.test_mexc)
+        diagnostics.addWidget(self.test_order)
+        self.tests.hide()
+        access.addWidget(self.tests)
         right.addWidget(self.access)
         # The access card is hidden during review, trading and the session receipt.
         right.addWidget(self.held_row)
+        self.whole_session = SessionSummary()
+        self.whole_session.hide()
+        layout.addWidget(self.whole_session)
         self.consent = label(style="subhead", wrap=True)
         layout.addWidget(self.consent)
         self.confirm = QLineEdit()
@@ -522,11 +550,10 @@ class TradeDialog(QDialog):
             buttons.addWidget(widget)
             return widget
 
-        self.preview = button("Preview real orders", lambda: self.begin("preview"))
-        self.setup.step_changed.connect(self.update_preview_style)
-        self.test_mexc = button("Test MEXC", lambda: self.begin("test"))
+        self.preview = action_button("Preview real orders", lambda: self.begin("preview"), "primary")
+        self.setup.actions.addWidget(self.preview, 1)
+        self.setup.step_changed.connect(self.update_steps)
         self.test_mexc.setToolTip("Check the trading key, account and market without an order.")
-        self.test_order = button("Test order (no trade)", lambda: self.begin("test_order"))
         self.test_order.setToolTip(
             "Check the first strategy order with MEXC's test endpoint. "
             "A pair tests only the bid. A lone quote tests its proposed buy or sell."
@@ -540,22 +567,15 @@ class TradeDialog(QDialog):
         self.external = button("Verify manually", self.manual_verify)
         self._idle_actions = (
             self.preview,
-            self.test_mexc,
-            self.test_order,
             self.query,
             self.cancel,
             self.external,
         )
-        self.stop = button("Stop and cancel", self.halt)
-        self.stop.setObjectName("danger")
         buttons.addStretch()
         self.return_button = button("Return to setup", self.return_to_setup)
         self.start = button("Start real trading", self.arm)
         self.start.setObjectName("danger")
         self.confirm.textChanged.connect(self.update_confirmation)
-        self.close_button = button("Paper trading", self.reject)
-        self.stop_key = label("F12", "muted")
-        buttons.insertWidget(buttons.indexOf(self.stop) + 1, self.stop_key)
         self.preview.setToolTip(
             "Read the market and your account, then check these settings against daily limits. This sends no order."
         )
@@ -583,11 +603,41 @@ class TradeDialog(QDialog):
         self.exchange.currentTextChanged.connect(self.change_venue)
         self.change_venue(venue)
 
-    def update_preview_style(self):
-        # Keep the shortcut available, but highlight only the next step.
-        self.preview.setObjectName("primary" if self.setup.forward.isHidden() else "")
-        self.preview.style().unpolish(self.preview)
-        self.preview.style().polish(self.preview)
+    def update_steps(self):
+        """One primary action for the current form. Only preview can run exchange checks."""
+        for name, item in self.check_buttons.items():
+            current = self.setup.limits_page == (name == "Limits")
+            if item.property("current") != current:
+                item.setProperty("current", current)
+                restyle(item)
+        # Returning users can preview a complete, restored draft directly from step 3.
+        # On Limits and in Advanced, put this one action alongside the other form controls.
+        shortcut = not self.setup.forward.isHidden()
+        target = self.readiness if shortcut else self.setup
+        if self.preview.parentWidget() is not target:
+            self.preview.setParent(target)
+            if shortcut:
+                self.readiness.layout().insertWidget(2, self.preview)
+            else:
+                self.setup.actions.addWidget(self.preview, 1)
+        self.preview.setObjectName("step" if shortcut else "primary")
+        self.preview.setText("3   Preview real orders" if shortcut else "Preview real orders")
+        restyle(self.preview)
+        self.review_step.setVisible(not shortcut or self.needs_setup)
+        self.preview.setVisible(
+            not self.setup.isHidden() and not self.control and not (shortcut and self.needs_setup)
+        )
+        self.preview.setEnabled(not self.needs_setup)
+
+    def show_diagnostics(self):
+        self.tests.setVisible(
+            self.diagnostics.isChecked() and not self.guide.isHidden() and self.venue == "MEXC"
+        )
+
+    def clear_summary(self):
+        self.whole_session.hide()
+        self.clock.show()
+        self.clock.clear()
 
     def change_venue(self, venue):
         if self.control or self.order or self.invalidated:
@@ -602,6 +652,7 @@ class TradeDialog(QDialog):
         self.setup.set_balances(None)
         self.setup.clear_budget()
         self.venue = venue
+        self.diagnostics.setChecked(False)
         self.setWindowTitle(f"FiroMM   /   Real trading   /   {venue}   /   FIRO/USDT")
         permission = {
             "MEXC": "Use only SPOT_ACCOUNT_READ, SPOT_DEAL_READ and SPOT_DEAL_WRITE.",
@@ -630,7 +681,7 @@ class TradeDialog(QDialog):
         self._clear_result()
         self._show_mode()
         self.reset()
-        if not self.preview.isHidden():
+        if not self.setup.isHidden():
             self._restore_limits()
         self.refresh_checks()
 
@@ -741,46 +792,22 @@ class TradeDialog(QDialog):
             except FieldError as exc:
                 problems["Strategy"] = exc
         self.problems = problems
-        for name in ("Strategy", "Limits"):
+        for index, name in enumerate(("Strategy", "Limits"), 1):
             issue = problems.get(name)
             item = self.check_buttons[name]
             hint = self.setup.sizing_issue() if name == "Strategy" and not issue else None
-            step = "Edit" if issue else "Review" if hint else "✓"
-            item.setText(f"{name}  ·  {step}")
+            step = str(index) if issue or hint else "✓"
+            item.setText(f"{step}   {name}" + ("  ·  Review" if hint else ""))
             item.setToolTip(
                 str(issue or hint)
                 if issue or hint
                 else "Form complete. Preview checks current balances and venue rules."
             )
-        access = self.check_buttons["Access"]
-        if self.needs_setup:
-            step = "Set up keys"
-        elif not self.held.unlocked:
-            step = "Unlock"
-        elif not self.held.get(self.venue):
-            step = "Add key"
-        elif not self.permission.isChecked():
-            step = "Confirm"
-        else:
-            step = "User confirmed"
-        access.setText(step)
-        access.setToolTip(
-            "Trading key and your permission confirmation. Account and order checks run at preview."
-        )
 
     def review_check(self, name):
         if self.control or self.order or self.invalidated:
             return
-        if name == "Access":
-            if self.needs_setup:
-                self.manage_keys()
-            elif not self.held.unlocked:
-                self.phrase.setFocus()
-            elif not self.held.get(self.venue):
-                self.manage_keys()
-            else:
-                self.permission.setFocus()
-        elif name in self.problems:
+        if name in self.problems:
             self.setup.show_error(self.problems[name])
         elif name == "Strategy" and (hint := self.setup.sizing_issue()):
             self.setup.focus_field(hint.field)
@@ -855,6 +882,7 @@ class TradeDialog(QDialog):
         try:
             dialog.exec()
             self.show_keys()
+            self.update_steps()
             self.refresh_checks()
             if dialog.last_saved == trading_slot(self.venue) and not self.order:
                 self.status.setText(
@@ -1007,7 +1035,7 @@ class TradeDialog(QDialog):
             self._remember()
         self.monitoring = False
         self.plan = None
-        self.clock.clear()
+        self.clear_summary()
         self.consent.hide()
         self.stop_key.hide()
         self.return_button.hide()
@@ -1033,6 +1061,7 @@ class TradeDialog(QDialog):
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
         self.guide.hide()
+        self.tests.hide()
         self.checked_market.clear()
         self.activity.hide()
         self.activity.clear()
@@ -1111,6 +1140,7 @@ class TradeDialog(QDialog):
         except TradingError as exc:
             self.status.setText(str(exc))
             self.stage.setText("Check orders")
+            self.stage.show()
             self.dashboard.reset("Check the exchange directly")
             self.setup.hide()
             self.access.hide()
@@ -1132,16 +1162,15 @@ class TradeDialog(QDialog):
         self.log.setVisible(bool(log))
         self.log_title.setVisible(bool(log))
         self.access.setVisible(ready or bool(self.order))
-        self.guide.setVisible(ready)
         self.market.setVisible(ready)
         self.readiness.setVisible(ready)
         self.presets.setVisible(ready)
         self.orders.show()
         self.setup.setVisible(ready)
         self.setup.setEnabled(True)
-        self.preview.setVisible(ready)
-        for b in (self.test_mexc, self.test_order):
-            b.setVisible(ready and self.venue == "MEXC")
+        self.stage.setVisible(not ready)
+        self.update_steps()
+        self.show_access()
         self.external.setText("Confirm fee currency" if self.fee_detail else "Verify manually")
         self.external.setVisible(manual or bool(self.fee_detail))
         self.query.setVisible(lookup)
@@ -1238,13 +1267,29 @@ class TradeDialog(QDialog):
         self.access_title.setText("Trading keys unlocked" if unlocked else "Unlock trading keys")
         if self.needs_setup:
             self.access_title.setText(
-                "Explore prices with Connect or try Paper trading. Use Set up API keys for real orders."
+                "Paper trading and public prices need no key. Set up keys to preview real orders."
             )
+        self.details.setVisible(not self.needs_setup)
+        self.permission.setVisible(not self.needs_setup)
         self.locked_row.setVisible(not unlocked and not self.needs_setup)
+        self.show_access()
         self.held_row.setVisible(unlocked)
         if unlocked:
             left = ceil(self.held.remaining())
-            self.lock_state.setText(f"Locks in {left // 60}:{left % 60:02} without input.")
+            self.lock_now.setText("Lock setup keys" if self.monitoring else "Lock now")
+            note = (
+                " Locking leaves this session running. F12 requests cancellation."
+                if self.monitoring
+                else ""
+            )
+            self.lock_state.setText(f"Locks in {left // 60}:{left % 60:02} without input.{note}")
+
+    def show_access(self):
+        available = not self.control and not self.order and not self.needs_setup
+        self.guide.setVisible(available and not self.setup.isHidden())
+        self.diagnostics.setVisible(self.venue == "MEXC")
+        self.show_diagnostics()
+        self.preview.setEnabled(available)
 
     def _read_keys(self):
         """Read the vault once. The passphrase is never kept."""
@@ -1387,7 +1432,8 @@ class TradeDialog(QDialog):
             self.invalidated
             or self.control
             or bool(self.order) != recovery
-            or (not recovery and self.preview.isHidden())
+            or (not recovery and (self.setup.isHidden() or self.needs_setup))
+            or (action == "preview" and self.preview.isHidden())
         ):
             return
         testing = action in ("test", "test_order")
@@ -1429,6 +1475,8 @@ class TradeDialog(QDialog):
         self.keys.setEnabled(False)
         self.keys.hide()
         self.guide.hide()
+        self.tests.hide()
+        self.stage.show()
         self.setup.setEnabled(False)
         self.setup.clear_error()
         self.return_button.hide()
@@ -1480,12 +1528,13 @@ class TradeDialog(QDialog):
         self.confirm.setText("")
         self.confirm.hide()
         self.consent.hide()
-        self.clock.clear()
+        self.clear_summary()
         if self.control.confirm_phrase == f"TRADE {self.venue}":
             self.session_settings = int(time.time()), self.plan
             self.setup.set_balances(None)
             self.checked_market.clear()
             self.monitoring = True
+            self.show_keys()
             self.stop.setText("Stop and cancel")
             self.dashboard.reset("Rechecking the market and balances")
             self.status.setText("Waiting for the exchange check. No orders sent yet.")
@@ -1538,6 +1587,9 @@ class TradeDialog(QDialog):
                         self.stage.setText(
                             "3 / 3   Review" if self.setup.simple.isChecked() else "Review"
                         )
+                        self.whole_session.display(self.plan)
+                        self.whole_session.show()
+                        self.clock.hide()
                         self.dashboard.review(self.plan, market, tickets, risk)
                         book = market.display_book(self.plan.venue, time.monotonic())
                         self.checked_market.show_orders(self.plan, book, tickets, review=risk)
@@ -1582,7 +1634,11 @@ class TradeDialog(QDialog):
         if self.control and not self.control.abort.is_set():
             now = time.monotonic()
             if not self.start.isHidden():
-                self.clock.setText(f"Confirm in {max(0, ceil(self.control.deadline - now))}s")
+                remaining = f"Confirm in {max(0, ceil(self.control.deadline - now))}s"
+                if self.whole_session.isHidden():
+                    self.clock.setText(remaining)
+                else:
+                    self.whole_session.set_countdown(remaining)
             elif self.monitoring:
                 self.clock.setText(self.dashboard.tick(now))
 
@@ -1604,7 +1660,7 @@ class TradeDialog(QDialog):
             # Keep the keys while stopping, so Cancel pending and Check status need no retyping.
             self.control.abort.set()
             self.stage.setText("Stopping")
-            self.clock.clear()
+            self.clear_summary()
             self.consent.hide()
             self.start.hide()
             self.confirm.hide()

@@ -37,6 +37,8 @@ def preferences(profile):
     prefs["advanced"] = raw.get("advanced") is True
     if type(raw.get("chart")) is int and 0 <= raw["chart"] < 3:
         prefs["chart"] = raw["chart"]
+    if raw.get("light_theme") is True:
+        prefs["light_theme"] = True
     if raw.get("notify_end") is True:
         prefs["notify_end"] = True
     rect = raw.get("window")

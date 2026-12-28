@@ -24,6 +24,7 @@ a = Analysis(
     [str(src / "__main__.py")],
     datas=[(str(Path.cwd() / "LICENSE"), "."),
            (str(src / "presets.v1.json"), "firomm"),
+           (str(src / "*.svg"), "firomm"),
            (str(src / "fixtures/spot.v1.json"), "firomm/fixtures")],
     excludes=["PySide6.QtNetwork"],
 )

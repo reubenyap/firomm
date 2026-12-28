@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -126,6 +127,9 @@ class MarketPanelTests(unittest.TestCase):
     def test_explicit_connection_ages_and_disconnect_erases_prices(self):
         p = self.panel
         self.reader.assert_not_called()
+        self.assertEqual(p.toggle.text(), "Connect prices")
+        self.assertIn("No API key", p.state.text())
+        p.set_draft("Two-sided range", {})
         self.connect()
         self.assertIn("Mid 0.51", p.ticker.text())
         self.assertIn("Spread 3.9216%", p.ticker.text())
@@ -138,6 +142,11 @@ class MarketPanelTests(unittest.TestCase):
         self.advance(2.1)
         p.tick()
         self.assertIn("Stale", p.state.text())
+        self.assertIn("refresh in 3s", p.state.text())
+        self.assertNotIn("retry", p.state.text())
+        self.assertIn("Chart paused", p.hint.text())
+        self.assertIn("manually", p.hint.text())
+        self.assertFalse(p.presets[2].isEnabled())
         self.assertEqual(self.rules[-1], BOOK.rules)
         self.reader.assert_called_once()
         self.advance(5.1)
@@ -146,11 +155,50 @@ class MarketPanelTests(unittest.TestCase):
         p.thread.join(2)
         p.tick()
         self.assertEqual(len(p.plot.samples), 2)
+        self.assertIn("Live", p.state.text())
+        self.assertNotIn("paused", p.hint.text())
+        self.assertTrue(p.presets[2].isEnabled())
         self.assertFalse(p.grab().isNull())
         p.toggle.click()
         self.assertFalse(p.timer.isActive() or p.ticker.text() or p.plot.samples)
         self.assertIsNone(p.book)
         self.assertIsNone(self.rules[-1])
+
+    def test_long_prices_keep_their_full_text_and_click_targets_across_resizes(self):
+        p = self.panel
+        bid, ask = D("123456789012.123456789012"), D("123456789013.123456789012")
+        qty = D("987654321012.123456789012")
+        self.feed_rules = replace(BOOK.rules, tick=D("0.000000000001"))
+        self.book = replace(self.book, bids=((bid, qty),), asks=((ask, qty),))
+        p.set_draft("Two-sided range", {})
+        self.connect()
+        plot = p.plot
+        for width in (360, 1024, 510):
+            p.resize(width, 560)
+            self.app.processEvents()
+            with patch.object(plot, "_draw", wraps=plot._draw) as draw:
+                p.grab()
+            # Text and click positions share a layout. A full-precision price
+            # must be entirely visible even when quantity needs a second line.
+            metrics = QFontMetrics(plot._font)
+            labels = [call.args[4] for call in draw.call_args_list]
+            self.assertIn("Bid", labels)
+            self.assertIn("Ask", labels)
+            self.assertTrue(any(str(qty) in text for text in labels))
+            for call in draw.call_args_list:
+                _, left, top, space, text, *_ = call.args
+                self.assertGreaterEqual(space, metrics.horizontalAdvance(text), text)
+                self.assertGreaterEqual(left, 0)
+                self.assertLessEqual(left + space, plot.width())
+                self.assertLess(top, plot.height())
+            for side, price in enumerate((bid, ask)):
+                self.assertIn(str(price), labels)
+                pos = plot._price_rect(side, 0).center().toPoint()
+                QTest.mouseClick(plot, Qt.LeftButton, pos=pos)
+                self.assertEqual(self.edits.pop(), {("lower", "upper")[side]: str(price)})
+                amount_pos = QPoint(plot.width() - 4, pos.y() + (20 if plot._wrap_qty else 0))
+                QTest.mouseClick(plot, Qt.LeftButton, pos=amount_pos)
+                self.assertFalse(self.edits)
 
     def test_only_public_price_cells_request_draft_edits(self):
         p = self.panel
@@ -261,6 +309,7 @@ class MarketPanelTests(unittest.TestCase):
         self.connect()
         self.assertTrue(p.plot.isVisible())
         self.assertFalse(p.presets[5].isEnabled())
+        self.assertIn("Tick size unavailable", p.hint.text())
         QTest.mouseClick(p.plot, Qt.LeftButton, pos=p.plot._price_rect(1, 0).center().toPoint())
         self.assertFalse(self.edits)
 
@@ -352,7 +401,8 @@ class MarketPanelTests(unittest.TestCase):
         self.advance(30)
         p.tick()
         self.assertEqual(self.reader.call_count, 2)
-        self.assertIn("retry", p.state.text())
+        self.assertIn("retry in 29s", p.state.text())
+        self.assertNotIn("refresh in", p.state.text())
         self.clock.time.return_value += 60
         p.tick()
         self.assertFalse(p.timer.isActive())
