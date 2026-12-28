@@ -143,6 +143,9 @@ class TradeDialogTests(unittest.TestCase):
                 d.fields[name].setText(value)
 
     def unlock(self, d, action):
+        if action in (d.test_mexc, d.test_order) and not d.diagnostics.isChecked():
+            self.assertTrue(d.diagnostics.isVisible() and d.diagnostics.isEnabled())
+            d.diagnostics.click()
         self.assertTrue(action.isVisible() and action.isEnabled())
         d.permission.setChecked(True)
         d.phrase.setText(self.phrase)
@@ -261,7 +264,11 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(d.start.isVisible)
         self.assertFalse(d.setup.isVisible() or d.access.isVisible())
         self.assertTrue(d.lock_now.isVisible())
-        self.assertIn("Confirm in", d.clock.text())
+        self.assertTrue(d.whole_session.isVisible())
+        self.assertIn("Confirm in", d.whole_session.countdown.text())
+        self.assertIn("MEXC", d.whole_session.venue.text())
+        self.assertEqual(d.whole_session.cap.text(), "2.4 FIRO")
+        self.assertFalse(d.close_button.isEnabled())
         self.assertIn("Range 0.95 to 1.07 USDT", d.dashboard.summary.text())
         self.assertIn("TRADE MEXC", d.consent.text())
         self.assertFalse(d.start.isEnabled())
@@ -281,6 +288,8 @@ class TradeDialogTests(unittest.TestCase):
         client.preflight.side_effect = [replace(market, depth=book) for book in books]
         d.start.click()
         self.assertEqual(d.stop.text(), "Stop and cancel")
+        self.assertFalse(d.whole_session.isVisible())
+        self.assertIn("session running", d.lock_state.text())
         self.wait(lambda: "Open" in sell.title.text())
         self.assertIn("Open", buy.title.text())
         self.assertIn("left", d.clock.text())
@@ -445,10 +454,15 @@ class TradeDialogTests(unittest.TestCase):
         self.profile = Path(self.enterContext(TemporaryDirectory()))
         d = self.dialog()
         self.assertIn("Paper trading", d.access_title.text())
-        self.assertIn("Connect", d.access_title.text())
+        self.assertTrue(d.market.toggle.isVisible() and d.market.toggle.isEnabled())
+        self.assertEqual(d.market.toggle.text(), "Connect prices")
         self.assertFalse(d.setup.notify_end.isChecked() or d.market.timer.isActive())
         with patch.object(d, "manage_keys") as keys:
-            d.check_buttons["Access"].click()
+            self.assertTrue(d.keys.isVisible() and d.keys.isEnabled())
+            self.assertTrue(d.setup.forward.isVisible())
+            for widget in (d.permission, d.phrase, d.suggest, d.balances, d.diagnostics, d.preview):
+                self.assertFalse(widget.isVisible())
+            d.keys.click()
             keys.assert_called_once()
         self.clients["MEXC"].assert_not_called()
 
@@ -557,6 +571,8 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_mexc_diagnostics_require_consent_and_cannot_arm_or_save_limits(self):
         d = self.dialog()
+        self.assertFalse(d.test_mexc.isVisible() or d.test_order.isVisible())
+        d.diagnostics.click()
         self.assertTrue(d.test_mexc.isVisible() and d.test_order.isVisible())
         self.assertFalse(any(field.text() for field in d.fields.values()))
         d.phrase.setText(self.phrase)
@@ -1227,7 +1243,7 @@ class TradeDialogTests(unittest.TestCase):
             total = d.fields["total"]
             title = "Total FIRO per side" if mode == "Two-sided range" else "Total FIRO"
             self.assertEqual(total.accessibleName(), title)
-            self.assertEqual(d.form.layout().labelForField(total).text(), title)
+            self.assertEqual(d.setup.labels["total"].text(), title)
             self.assertTrue(d.fields["clip"].isVisible())
             self.assertEqual(d.fields["limit"].isVisible(), mode != "Two-sided range")
             self.assertEqual(d.fields["lower"].isVisible(), mode == "Two-sided range")
@@ -1278,8 +1294,35 @@ class TradeDialogTests(unittest.TestCase):
         ):
             self.wait(lambda: d.control is None)
         self.assertIn("expired", d.status.text())
+        self.assertFalse(d.whole_session.isVisible())
         self.assertFalse(d.start.isVisible() or d.confirm.isVisible() or d.confirm.text())
         self.assertFalse(d.confirm.isUndoAvailable() or d.confirm.isRedoAvailable())
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+
+    def test_whole_session_stays_beside_confirmation_when_scrolled_or_restyled(self):
+        d = self.dialog()
+        d.resize(1024, 680)
+        self.preview(d, "Two-sided range")
+        self.app.processEvents()
+        summary = d.whole_session
+        self.assertEqual(summary.cap.text(), "10 FIRO")
+        self.assertEqual(summary.amount.text(), "12.024 USDT")
+        self.assertEqual(summary.duration.text(), "1 min")
+        self.assertFalse(d.scroll.isAncestorOf(summary))
+        bar = d.scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        before = summary.geometry()
+        bar.setValue(bar.maximum())
+        self.app.processEvents()
+        self.assertEqual(summary.geometry(), before)
+        d.header.toggle.click()
+        self.app.processEvents()
+        self.assertTrue(summary.isVisible() and d.rect().contains(summary.geometry()))
+        self.assertLess(summary.geometry().bottom(), d.confirm.geometry().top())
+        self.assertFalse(d.start.isEnabled() or d.control.confirm.is_set())
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        self.assertFalse(summary.isVisible())
         self.clients["MEXC"].return_value.submit.assert_not_called()
 
     def test_confirmation_undo_is_limited_to_the_current_preview(self):
@@ -1602,11 +1645,13 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(d.isVisible())
         client = self.clients["MEXC"].return_value
         self.preview(d, "Buyback")
-        self.assertLessEqual(d.width(), 1024)
+        self.assertGreater(d.width(), 1024)
+        self.assertEqual(d.width(), w.real_page.width())
+        self.assertLessEqual(d.setup.width(), 540)
         self.assertLessEqual(d.height(), 768)
         self.assertEqual(d.setup.scroll.horizontalScrollBar().maximum(), 0)
         self.assertEqual(d.scroll.horizontalScrollBar().maximum(), 0)
-        self.assertTrue(d.rect().contains(d.stop.geometry()))
+        self.assertTrue(d.header.rect().contains(d.stop.geometry()))
         d.confirm.setText("TRADE MEXC")
         d.start.click()
         self.wait(lambda: client.submit.called)
@@ -1658,6 +1703,8 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("permissions", d.status.text())
         factory.assert_not_called()
         d.permission.setChecked(True)
+        d.diagnostics.click()
+        self.assertTrue(d.test_mexc.isVisible())
         d.test_mexc.click()
         self.wait(lambda: d.control is None)
         d.preview.click()
@@ -1784,6 +1831,7 @@ class TradeDialogTests(unittest.TestCase):
         d = self.dialog()
         self.open_keys(d)
         client = self.clients["MEXC"].return_value
+        d.diagnostics.click()
         d.test_mexc.click()
         d.timer.stop()
         self.wait(lambda: not d.control.events.empty())
@@ -2243,6 +2291,9 @@ class TradeDialogTests(unittest.TestCase):
     def test_real_display_preferences_restore_without_authorizing_or_connecting(self):
         w = self.open_desk()
         d = w.real_dialog
+        self.assertEqual(d.header.toggle.accessibleName(), "Use light theme")
+        d.header.toggle.click()
+        self.assertTrue(w.property("lightTheme"))
         d.exchange.setCurrentText("Biconomy")
         d.setup.advanced.click()
         d.setup.notify_end.setChecked(True)
@@ -2251,6 +2302,8 @@ class TradeDialogTests(unittest.TestCase):
         w.close()
         w.worker.close()
         again = self.open_desk()
+        self.assertTrue(again.property("lightTheme"))
+        self.assertEqual(again.real_dialog.header.toggle.accessibleName(), "Use dark theme")
         self.assertTrue(again.real_dialog.setup.advanced.isChecked())
         self.assertTrue(again.real_dialog.setup.notify_end.isChecked())
         self.assertEqual(again.real_dialog.market.window_size.currentIndex(), 2)

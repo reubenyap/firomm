@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 
 from PySide6.QtCore import QDir, QEvent, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,6 +38,7 @@ from .execution import TradingError, pending
 from .key_dialog import KeyDialog
 from .mexc_dialog import AccountDialog
 from .model import LIVE_VENUES, TEMPLATES, VENUES, Command, Config, Table, preset
+from .theme import DeskHeader, color, light_theme, number_font, restyle, set_theme, stylesheet
 from .trade_dialog import TradeDialog
 from .trade_drafts import write_settings
 from .trade_market import feed_prompt
@@ -45,58 +46,7 @@ from .trade_presets import PREFERENCES, preferences
 from .venues import CAPABILITIES
 from .worker import Worker
 
-STYLE = """
-QMainWindow, QDialog, QMessageBox { background: #10151b; }
-QWidget { color: #edf2f8; font-size: 13px; }
-QFrame#card, QFrame#setup { background: #19212b; border-radius: 10px; }
-QFrame#setup { border: 1px solid #344150; }
-QLabel#realMode { background: #572834; color: #ffb3be; padding: 5px 11px; border-radius: 5px; font-weight: 700; }
-QLabel#buy { color: #7ae3cf; font-weight: 600; }
-QLabel#sell { color: #ff98ab; font-weight: 600; }
-QPushButton:checked { background: #1c3a38; border-color: #71d9c3; color: #8ff4d7; }
-QLabel#title { font-size: 20px; font-weight: 700; }
-QLabel#value { font-size: 18px; font-weight: 600; }
-QLabel#muted { color: #b2c0d1; }
-QLabel#subhead { color: #7ae3cf; font-weight: 600; }
-QLabel#mode, QLabel#state { padding: 5px 11px; border-radius: 5px; font-weight: 700; }
-QLabel#mode { background: #23473f; color: #8ff4d7; }
-QLabel#state { background: #283647; color: #d0e2f8; }
-QLabel#warning { color: #ffcd86; background: #3c3022; border-radius: 6px; padding: 7px; }
-QPushButton, QLineEdit, QComboBox, QRadioButton {
-    background: #232e3c; border: 1px solid #38485b; border-radius: 6px; padding: 7px 10px;
-}
-QPushButton { font-weight: 600; }
-QPushButton:hover, QRadioButton:hover { background: #304158; }
-QPushButton:pressed { background: #3a536c; }
-QPushButton#primary { background: #80e6ca; color: #0c2824; border-color: #80e6ca; }
-QPushButton#primary:hover { background: #a3f2dc; }
-QPushButton#danger { background: #682633; color: #fff0f3; border-color: #bd4e61; }
-QPushButton#danger:hover { background: #962c42; }
-QPushButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled { background: #202935; color: #8290a5; border-color: #2b3746; }
-QRadioButton { spacing: 10px; padding: 4px 7px; }
-QRadioButton:checked { background: #1c3a38; border-color: #71d9c3; }
-QComboBox QAbstractItemView, QLineEdit, QTextEdit, QPlainTextEdit { background: #10171e; selection-background-color: #326359; }
-QFileDialog QAbstractItemView { background: #19212b; selection-background-color: #326359; }
-QTextEdit, QPlainTextEdit { padding: 6px; border: 1px solid #344150; border-radius: 6px; }
-QScrollArea, QScrollArea > QWidget > QWidget { border: 0; background: transparent; }
-QTabWidget::pane { border: 0; background: #151d26; }
-QTabBar::tab { color: #afbed0; padding: 10px; border-bottom: 2px solid #293541; }
-QTabBar::tab:selected { color: #83e8ce; border-bottom-color: #83e8ce; }
-QTabBar::tab:hover { background: #243141; }
-QTableWidget { background: #151d26; alternate-background-color: #19232e; border: 0;
-    selection-background-color: #24564f; selection-color: white; }
-QHeaderView, QHeaderView::section { background: #222e3c; border: 0; color: #bccee0; }
-QHeaderView::section { padding: 6px; }
-QTableWidget::item { padding: 0 5px; }
-QScrollBar { background: #15212a; }
-QScrollBar:vertical { width: 10px; }
-QScrollBar:horizontal { height: 10px; }
-QScrollBar::handle { background: #546274; border-radius: 4px; min-width: 16px; min-height: 16px; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QScrollBar::add-page, QScrollBar::sub-page { background: none; }
-QToolTip { background: #243244; color: #f6f7f9; border: 1px solid #455166; }
-QAbstractButton:focus, QComboBox:focus, QLineEdit:focus, QTabBar::tab:focus { border: 1px solid #f9ce75; }
-"""
+STYLE = stylesheet()
 
 
 def label(text="", style="", wrap=False):
@@ -163,6 +113,7 @@ class Sheet(QTableWidget):
     def __init__(self):
         super().__init__()
         self.table = None
+        self.setFont(number_font(self))
         self.setEditTriggers(QTableWidget.NoEditTriggers)
         self.setSelectionBehavior(QTableWidget.SelectRows)
         self.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
@@ -179,6 +130,34 @@ class Sheet(QTableWidget):
             self.setColumnCount(len(table.headers))
             self.setHorizontalHeaderLabels(table.headers)
             self.setAccessibleName(table.name)
+            text_headers = {
+                "Venue",
+                "Side",
+                "UTC",
+                "Event",
+                "Detail",
+                "Order ID",
+                "ID",
+                "Type",
+                "Access",
+                "Currency",
+                "Strategy",
+                "State",
+                "Feed",
+                "Last trade UTC",
+                "Book UTC",
+                "Measure",
+                "Buy",
+                "Sell",
+                "Signal",
+                "Outcome",
+                "Decision",
+                "Lot",
+            }
+            for j, title in enumerate(table.headers):
+                alignment = Qt.AlignLeft if title in text_headers else Qt.AlignRight
+                self.horizontalHeaderItem(j).setTextAlignment(alignment | Qt.AlignVCenter)
+            self.clearContents()
         self.setRowCount(len(table.rows))
         for i, values in enumerate(table.rows):
             for j, text in enumerate(values):
@@ -186,10 +165,8 @@ class Sheet(QTableWidget):
                 if item and item.text() == text:
                     continue
                 item = QTableWidgetItem(text)
-                if text.lower() in ("ask", "sell", "disconnected", "unknown", "rejected"):
-                    item.setForeground(QColor("#ff9aa8"))
-                elif text.lower() in ("bid", "buy", "healthy", "filled", "above"):
-                    item.setForeground(QColor("#80e6ca"))
+                item.setTextAlignment(Qt.Alignment(self.horizontalHeaderItem(j).textAlignment()))
+                self.tint(item)
                 self.setItem(i, j, item)
             if table.name == "Venues":
                 self.item(i, 0).setToolTip(values[-1])
@@ -197,6 +174,30 @@ class Sheet(QTableWidget):
                 self.item(i, 3).setToolTip(values[-1])
         self.table = table
         self.fit_columns()
+
+    def tint(self, item):
+        role = {
+            "ask": "sell",
+            "sell": "sell",
+            "bid": "buy",
+            "buy": "buy",
+            "unknown": "warning",
+            "disconnected": "warning",
+            "rejected": "danger",
+            "healthy": "buy",
+            "filled": "buy",
+            "above": "buy",
+        }.get(item.text().lower())
+        if role:
+            item.setForeground(color(self, role))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.StyleChange:
+            for row in range(self.rowCount()):
+                for col in range(self.columnCount()):
+                    if item := self.item(row, col):
+                        self.tint(item)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -210,7 +211,7 @@ class Sheet(QTableWidget):
                 "Lots": "No FIRO lots.",
             }.get(self.table.name, "No data.")
             with QPainter(self.viewport()) as painter:
-                painter.setPen(QColor("#b2c0d1"))
+                painter.setPen(color(self, "muted"))
                 painter.drawText(self.viewport().rect(), Qt.AlignCenter, note)
 
     def resizeEvent(self, event):
@@ -234,6 +235,7 @@ class Depth(QWidget):
 
     def __init__(self):
         super().__init__()
+        self.setFont(number_font(self))
         self.setMinimumHeight(104)
         self.sides = ()
         self.setAccessibleName("Cumulative depth. For values by price, open Ladder.")
@@ -266,16 +268,16 @@ class Depth(QWidget):
         center, base = area.center().x(), area.bottom() - 22
         scale = float((base - 24) / max(totals))
         with QPainter(self) as painter:
-            painter.fillRect(self.rect(), QColor("#151d26"))
-            painter.setPen(QPen(QColor("#46566a"), 1, Qt.DashLine))
+            painter.fillRect(self.rect(), color(self, "table"))
+            painter.setPen(QPen(color(self, "border"), 1, Qt.DashLine))
             painter.drawLine(center, 24, center, base)
-            painter.setPen(QColor("#c4d1de"))
+            painter.setPen(color(self, "heading"))
             painter.drawText(area, Qt.AlignTop | Qt.AlignHCenter, f"{self.venue}   /   Ladder depth")
             painter.drawText(area, Qt.AlignBottom | Qt.AlignHCenter, f"Mid {mid:f} USDT")
             for i, (levels, total) in enumerate(zip(self.sides, totals, strict=True)):
-                color = QColor("#73e0c4" if not i else "#ff9aa8")
+                ink = color(self, "buy" if not i else "sell")
                 align = Qt.AlignRight if i else Qt.AlignLeft
-                painter.setPen(QPen(color, 2))
+                painter.setPen(QPen(ink, 2))
                 side = "Ask" if i else "Bid"
                 painter.drawText(area, Qt.AlignTop | align, f"{side}   {total:,.2f} FIRO")
                 painter.drawText(area, Qt.AlignBottom | align, f"{levels[-1][0]:f}")
@@ -291,8 +293,8 @@ class Depth(QWidget):
                 path.lineTo(x, y)
                 painter.drawPath(path)
                 path.lineTo(x, base)
-                color.setAlpha(48)
-                painter.fillPath(path, color)
+                ink.setAlpha(48)
+                painter.fillPath(path, ink)
 
 
 # Percent fields are shown in human units and converted once, at the form boundary.
@@ -492,6 +494,8 @@ class Setup(QFrame):
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
             for key, title in fields:
                 field = QLineEdit()
+                field.setFont(number_font(field))
+                field.setAlignment(Qt.AlignRight)
                 field.setAccessibleName(title)
                 field.setMinimumWidth(94)
                 self.fields[key] = field
@@ -713,6 +717,7 @@ class Window(QMainWindow):
         self.setCentralWidget(self.pages)
         self.real_page = QWidget()
         self.real_layout = QHBoxLayout(self.real_page)
+        self.real_layout.setContentsMargins(0, 0, 0, 0)
         self.loading = label("Opening profile...", "subhead")
         self.loading.setAlignment(Qt.AlignCenter)
         self.real_layout.addWidget(self.loading)
@@ -722,22 +727,31 @@ class Window(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(12)
-        self.mode = label("PAPER", "mode")
+        self.mode = QPushButton("PAPER")
         self.status = label("Loading", "state")
         self.context = label("", "muted")
         self.utc = label("", "muted")
-        self.emergency = button("Emergency stop all   F12", self.emergency_stop, "F12", "danger")
-        layout.addLayout(
-            row(
-                label("FiroMM   /   FIRO/USDT", "title"),
-                self.mode,
-                self.status,
-                self.context,
-                None,
-                self.utc,
-                self.emergency,
-            )
+        self.emergency = button("Emergency stop   F12", self.emergency_stop, "F12", "danger")
+        self.emergency.setToolTip(
+            "Stop the simulation, cancel paper orders and disconnect prices (F12)."
         )
+        self.real = button("Real trading", self.real_trading)
+        self.real.setToolTip(
+            "Stop the simulation, disconnect public prices and choose a venue. Real trading uses separate keys."
+        )
+        self.real.setEnabled(False)
+        # Keep the time with its source. Even a buy hold must leave room for F12.
+        source = QWidget()
+        source_layout = QVBoxLayout(source)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setSpacing(2)
+        source_layout.addWidget(self.context)
+        source_layout.addWidget(self.utc)
+        self.header = DeskHeader(source, self.real, self.mode, self.emergency, real=False)
+        self.setWindowIcon(self.header.logo)
+        self.header.tools.addWidget(self.status)
+        self.header.tools.addStretch()
+        layout.addWidget(self.header)
         self.feed_status = label(style="subhead", wrap=True)
         self.feed_status.hide()
         layout.addWidget(self.feed_status)
@@ -782,6 +796,7 @@ class Window(QMainWindow):
             card.setObjectName("card")
             box = QVBoxLayout(card)
             caption, value = label("", "muted"), label("…", "value")
+            value.setFont(number_font(value))
             box.addWidget(caption)
             box.addWidget(value)
             metrics.addWidget(card, index // 3, index % 3)
@@ -822,11 +837,6 @@ class Window(QMainWindow):
         self.export = button("Export CSV", self.export_csv, "Ctrl+E")
         self.record = button("Record locally", self.record_local)
         self.keys = button("API keys", self.manage_keys)
-        self.real = button("Real trading", self.real_trading, style="danger")
-        self.real.setToolTip(
-            "Stop the simulation, disconnect public prices and choose a venue. Real trading uses separate keys."
-        )
-        self.real.setEnabled(False)
         self.feed_source = QComboBox()
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
@@ -850,11 +860,11 @@ class Window(QMainWindow):
         self.record.setEnabled(False)
         layout.addLayout(
             row(
-                self.real,
-                None,
+                label("Public prices", "muted"),
                 self.feed_source,
                 self.feed,
                 self.account,
+                None,
                 button("Help", self.help, "F1"),
                 self.keys,
                 self.record,
@@ -945,6 +955,8 @@ class Window(QMainWindow):
         prefs = preferences(self.worker.profile)
         self.last_trading_venue = prefs.get("venue")
         self.trading_display = prefs
+        if prefs.get("light_theme"):
+            set_theme(self, True)
         if rect := prefs.get("window"):
             x, y, w, h = rect
             for screen in QApplication.screens():
@@ -970,6 +982,7 @@ class Window(QMainWindow):
             self.worker.profile / PREFERENCES,
             {
                 **self.trading_display,
+                "light_theme": light_theme(self),
                 "venue": self.last_trading_venue,
                 "window": [self.x(), self.y(), geometry.width(), geometry.height()],
             },
@@ -1008,10 +1021,8 @@ class Window(QMainWindow):
             self.real_page, self.worker.profile, venue, self.worker.failed
         )
         dialog.setWindowFlags(Qt.Widget)
-        # Keep the two-column dashboard readable when the paper desk has
-        # expanded the host window to fit a wider toolbar.
-        dialog.setMaximumWidth(1024)
         self.real_layout.addWidget(dialog)
+        dialog.header.refresh_icons()
         dialog.finished.connect(self.paper_trading)
         dialog.recovery_finished.connect(self.finish_recovery)
         self.pages.setCurrentWidget(self.real_page)
@@ -1065,9 +1076,9 @@ class Window(QMainWindow):
         ):
             self.account_dialog.reject()
         self.feed_status.setVisible(connected or (view.config.live and view.status != "Error"))
-        color = "" if ready else "color: #ffcd86;"
-        if self.feed_status.styleSheet() != color:
-            self.feed_status.setStyleSheet(color)
+        if self.feed_status.property("alert") != (not ready):
+            self.feed_status.setProperty("alert", not ready)
+            restyle(self.feed_status)
         title = single or view.config.venue
         detail = view.live_status or f"Disconnected. Connect to {title} for current prices."
         if book:
@@ -1294,6 +1305,9 @@ class Window(QMainWindow):
         )
         form = QFormLayout()
         qty, price, loss = QLineEdit(), QLineEdit(), QLineEdit()
+        for field in (qty, price, loss):
+            field.setAlignment(Qt.AlignRight)
+            field.setFont(number_font(field))
         form.addRow("Maximum FIRO", qty)
         form.addRow("Minimum USDT per FIRO", price)
         form.addRow("Maximum loss (USDT)", loss)

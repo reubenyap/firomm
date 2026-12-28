@@ -64,6 +64,50 @@ class DesktopTests(unittest.TestCase):
         w.real.click()
         self.assertEqual(w.real_dialog.venue, "NonKYC")
 
+    def test_mode_selection_and_theme_follow_the_active_desk(self):
+        w = self.window
+        w.mode.click()
+        self.assertTrue(w.mode.isChecked() and w.paper_page.isVisible())
+        w.header.toggle.click()
+        self.assertTrue(w.property("lightTheme"))
+        w.real.click()
+        d = w.real_dialog
+        active = d.header.modes.checkedButton()
+        self.assertEqual(active.text(), "REAL")
+        active.click()
+        self.assertTrue(active.isChecked() and d.isVisible())
+        self.assertEqual(d.header.toggle.accessibleName(), "Use dark theme")
+        d.header.toggle.click()
+        d.close_button.click()
+        self.assertEqual(w.header.toggle.accessibleName(), "Use light theme")
+        self.assertFalse(w.property("lightTheme"))
+        self.assertTrue(w.mode.isChecked() and w.paper_page.isVisible())
+
+    def test_theme_recolors_existing_prices_and_keeps_numeric_columns_aligned(self):
+        w = self.window
+        sheet = w.sheets["Orders"]
+        sheet.display(Table("Orders", ("Side", "Price"), (("Buy", "1.235"),)))
+        side, price = sheet.item(0, 0), sheet.item(0, 1)
+        self.assertTrue(side.textAlignment() & Qt.AlignLeft)
+        self.assertTrue(price.textAlignment() & Qt.AlignRight)
+        self.assertEqual(price.textAlignment(), sheet.horizontalHeaderItem(1).textAlignment())
+        self.assertEqual(side.foreground().color().name(), "#7ae3cf")
+        w.header.toggle.click()
+        self.assertEqual(side.foreground().color().name(), "#006853")
+        w.header.toggle.click()
+        self.assertEqual(side.foreground().color().name(), "#7ae3cf")
+
+    def test_emergency_stop_fits_beside_paper_buy_hold_on_a_compact_screen(self):
+        w = self.window
+        w.timer.stop()
+        w.context.setText("NonKYC  /  Two-sided range")
+        w.status.setText("Running · buys held")
+        w.utc.setText("01 Dec 00:00:00 UTC")
+        w.resize(1024, 680)
+        self.app.processEvents()
+        self.assertLessEqual(w.width(), 1024)
+        self.assertTrue(w.header.rect().contains(w.emergency.geometry()))
+
     def close_window(self):
         self.window.close()
         self.worker.close()

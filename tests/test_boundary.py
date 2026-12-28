@@ -164,6 +164,7 @@ for network, dial, host, other_dial, other_host in (
             if name in {
                 "store.py": {"stat"},
                 "venues.py": {"ctypes"},
+                "theme.py": {"string", "PySide6.QtSvg"},
                 "key_dialog.py": {"unicodedata"},
                 "offline.py": {"ipaddress", "socket", "ssl"},
                 "mexc_http.py": {"http.client", "hmac", "urllib.parse"},

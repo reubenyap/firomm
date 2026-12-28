@@ -7,7 +7,6 @@ from contextlib import closing, suppress
 from datetime import UTC, datetime
 
 from PySide6.QtCore import QDir, QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -31,6 +30,7 @@ from .execution import (
 )
 from .model import TRADING_VENUES
 from .risk import accounting_precision
+from .theme import color, number_font
 from .trade_form import field_names
 from .trade_performance import performance
 from .trade_presets import validated
@@ -209,6 +209,7 @@ def export_rows(profile, target, filters, *, fills=False):
 def _table(name, headings):
     table = QTableWidget(0, len(headings))
     table.setAccessibleName(name)
+    table.setFont(number_font(table))
     table.setHorizontalHeaderLabels(headings)
     table.setEditTriggers(QTableWidget.NoEditTriggers)
     table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -224,6 +225,8 @@ def _table(name, headings):
 
 def _display(table, rows, numeric):
     table.setRowCount(0)
+    for j in numeric:
+        table.horizontalHeaderItem(j).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
     table.setRowCount(len(rows))
     for i, row in enumerate(rows):
         for j, text in enumerate(row):
@@ -449,10 +452,9 @@ class TradeHistory(QDialog):
             )
         _display(self.orders, rows, (3, 4, 5, 6))
         for i, record in enumerate(self.records):
-            color = "#7ae3cf" if record.order.side == "buy" else "#ff98ab"
-            self.orders.item(i, 2).setForeground(QColor(color))
+            self.orders.item(i, 2).setForeground(color(self, record.order.side))
             if not record.order.terminal:
-                self.orders.item(i, 7).setForeground(QColor("#ffcd86"))
+                self.orders.item(i, 7).setForeground(color(self, "warning"))
         self.newer.setEnabled(page > 0)
         self.older.setEnabled(len(records) > _PAGE)
         self.position.setText(

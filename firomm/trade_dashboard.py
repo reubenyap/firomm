@@ -9,9 +9,18 @@ from decimal import Decimal as D
 from math import ceil
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .risk import accounting_precision
+from .theme import number_font
 from .trade_form import FieldError, parse_field
 from .trade_performance import SessionPerformance, performance
 from .trade_setup import button, estimate, label, number
@@ -20,6 +29,65 @@ from .trade_setup import button, estimate, label, number
 def duration(seconds):
     mins, secs = divmod(max(0, ceil(seconds)), 60)
     return f"{mins:02}:{secs:02}"
+
+
+class SessionSummary(QFrame):
+    """The entire authorization, independent of the first orders and any later draft edits."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("card")
+        self.setAccessibleName("Whole session")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(16, 10, 16, 10)
+        grid.setHorizontalSpacing(20)
+        grid.setVerticalSpacing(3)
+        self.venue = label(style="subhead")
+        self.cap_title = label(style="muted")
+        self.amount_title = label(style="muted")
+        self.cap = label(style="value")
+        self.amount = label(style="value")
+        self.duration = label(style="value")
+        self.countdown = label(style="state")
+        grid.addWidget(label("Whole session", "muted"), 0, 0)
+        grid.addWidget(self.venue, 1, 0)
+        grid.addWidget(self.cap_title, 0, 1)
+        grid.addWidget(self.cap, 1, 1)
+        grid.addWidget(label("Duration", "muted"), 0, 3)
+        grid.addWidget(self.duration, 1, 3)
+        grid.addWidget(self.countdown, 0, 4, 2, 1, Qt.AlignRight | Qt.AlignVCenter)
+        for column in (0, 1, 3):
+            grid.setColumnStretch(column, 1)
+        for item in (self.cap, self.amount, self.duration, self.countdown):
+            item.setFont(number_font(item))
+
+    @accounting_precision
+    def display(self, plan):
+        buy = "buy" in plan.sides
+        self.venue.setText(f"{plan.venue} · {plan.mode}")
+        self.cap_title.setText("Cap per side" if plan.paired else "Buy cap" if buy else "Sell cap")
+        self.cap.setText(f"{number(plan.total)} FIRO")
+        self.amount_title.setText("Max buy incl. fees" if buy else "Full sale at floor before fees")
+        amount = plan.buy_cost(plan.total) if buy else plan.limit * plan.total
+        self.amount.setText(f"{number(amount)} USDT")
+        self.duration.setText(f"{plan.minutes} min")
+        self.countdown.clear()
+        self.cap.setAccessibleName(f"{self.cap_title.text()} {self.cap.text()}")
+        self.amount.setAccessibleName(f"{self.amount_title.text()} {self.amount.text()}")
+        self.duration.setAccessibleName(f"Duration {self.duration.text()}")
+
+        # A price × size × fee product can have over 60 digits. Give long values
+        # a separate line instead of clipping or rounding the authorized amount.
+        grid = self.layout()
+        wide = self.cap.sizeHint().width() + self.amount.sizeHint().width() > 360
+        row, column, span = (2, 0, 5) if wide else (0, 2, 1)
+        grid.addWidget(self.amount_title, row, column, 1, span)
+        grid.addWidget(self.amount, row + 1, column, 1, span)
+        grid.setColumnStretch(2, 0 if wide else 1)
+
+    def set_countdown(self, text):
+        self.countdown.setText(text)
 
 
 class Tile(QFrame):
@@ -31,6 +99,7 @@ class Tile(QFrame):
         box.setSpacing(5)
         self.title = label(style="muted", wrap=True)
         self.value = label(style="value", wrap=True)
+        self.value.setFont(number_font(self.value))
         self.note = label(style="muted", wrap=True)
         for widget in (self.title, self.value, self.note):
             box.addWidget(widget)
@@ -222,7 +291,7 @@ class TradeDashboard(QWidget):
     def review(self, plan, market, tickets, risk):
         self.stats = SessionPerformance()
         self.start = self.bid = None
-        self.reset("Review the whole session")
+        self.reset("First proposed orders" if tickets else "No immediate order proposed")
         self._orders(plan, tickets)
         self._account(market, risk.used, plan)
         if plan.paired:
@@ -234,6 +303,8 @@ class TradeDashboard(QWidget):
             side = "Buy ceiling" if "buy" in plan.sides else "Sell floor"
             price = f"{side} {number(plan.limit)} USDT"
         lines = [f"{price}   /   Fee ceiling {number(plan.fee_pct)}%"]
+        if not tickets:
+            lines.append("If you confirm, this session can place orders later.")
         if not plan.manual:
             lines.append(
                 f"Up to {number(plan.clip)} FIRO per order and {number(plan.participation)}% of the best level."

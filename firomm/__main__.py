@@ -11,6 +11,7 @@ def main():
     from PySide6.QtCore import QStandardPaths, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
+    from firomm.theme import icons_ready
     from firomm.ui import Window
     from firomm.venues import local_path
     from firomm.worker import Worker
@@ -66,10 +67,14 @@ def main():
                 ready = (
                     window.view.status == "Ready"
                     and window.windowTitle().startswith(APP_NAME)
+                    and icons_ready()
                     and ticket is not None
                     and ticket.venue == "MEXC"
-                    and ticket.preview.isVisible()
-                    and ticket.preview.isEnabled()
+                    and ticket.setup.forward.isVisible()
+                    and ticket.setup.forward.isEnabled()
+                    and ticket.keys.isVisible()
+                    and not ticket.preview.isVisible()
+                    and not ticket.permission.isVisible()
                     and not ticket.start.isVisible()
                     and ticket.control is None
                 )
