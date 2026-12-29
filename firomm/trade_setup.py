@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .risk import accounting_precision, down, up
+from .risk import accounting_precision, down, order_loss, up
 from .strategy import prices
 from .theme import number_font, restyle
 from .trade_form import (
@@ -211,6 +211,7 @@ class BudgetEditor(QWidget):
         self.balance = None
         self.total_firo = market.total_firo if market is not None else None
         self.touch = (market.bid, market.ask) if market is not None else None
+        self.depth = (market.bid_qty, market.ask_qty) if market is not None else None
         if market is not None:
             self.balance = market.usdt, market.firo, time.monotonic(), time.time()
             self.expiry.start()
@@ -228,14 +229,17 @@ class BudgetEditor(QWidget):
         if rules is not None or from_balance == self._rules_from_balance:
             self.rules = rules
             self._rules_from_balance = from_balance
-            # An expired snapshot can keep a valid quantity, but it must never
-            # reinstate a size that a newer step, tick or minimum invalidated.
-            if self.applied and self.setup.budget_pending():
-                self.applied = None
-                self.setup.fields["total"].setText("")
-            self.refresh()
+            self.recheck()
         # Direct FIRO edits also need updated rules and expiring balance checks.
         self.setup.budget_changed.emit()
+
+    def recheck(self):
+        # Retire an invalid size while the book and rules are still available.
+        # Expiry or locking must not turn it back into an applied quantity.
+        if self.applied and self.setup.budget_pending():
+            self.applied = None
+            self.setup.fields["total"].setText("")
+        self.refresh()
 
     def free_balances(self):
         if not self.balance:
@@ -505,7 +509,7 @@ class TradeSetup(QFrame):
                 field.textChanged.connect(self.budget.edited)
             else:
                 if name in ("width", "skew_bp", "target_firo"):
-                    field.textChanged.connect(self.budget.refresh)
+                    field.textChanged.connect(self.budget.recheck)
                 field.textChanged.connect(self.draft_edited)
         self.fields["total"].textChanged.connect(self.budget.refresh)
         self.spread = _amount(
@@ -726,6 +730,20 @@ class TradeSetup(QFrame):
                 "budget", "Choose Apply size before continuing, or turn off budget sizing."
             )
 
+    def _reduced_side(self):
+        """Inventory sizing may reduce or omit this side on an uncapped range."""
+        held = self.budget.total_firo
+        if held is not None:
+            try:
+                target = parse_field(
+                    "target_firo", self.fields["target_firo"].text(), "Two-sided range"
+                )
+            except FieldError:
+                return None
+            if target is not None and target != held:
+                return "buy" if held > target else "sell"
+        return None
+
     def sizing_issue(self):
         """Advisory only. Preview rechecks actual balances, prices and trading rules."""
         mode = self.mode.currentData()
@@ -744,8 +762,21 @@ class TradeSetup(QFrame):
                 # The calculator already identifies the missing or invalid input.
                 return None
         free = self.budget.free_balances()
+        if free is not None and values.get("total") == 0 and self.budget.touch:
+            if not self.fixed_size.isChecked():
+                try:
+                    values["participation"] = parse_field(
+                        "participation", self.values()["participation"], mode
+                    )
+                    values["depth"] = self.budget.depth
+                except FieldError:
+                    pass  # The strategy step identifies an incomplete share.
+            if mode == "Buyback" and "limit" in values:
+                values["bid_quote"] = min(values["limit"], self.budget.touch[0])
         if mode == "Two-sided range" and free is not None:
             values["bid_quote"] = self.budget.bid_quote()
+            if values.get("total") == 0:
+                values["reduced"] = self._reduced_side()
         if self.fixed_size.isChecked() and not self.fields["clip"].text().strip():
             action = "Check balances" if self.simple.isChecked() else "Suggest from balances"
             return FieldError("clip", f"Enter Max per order or choose {action} for a fixed size.")
@@ -767,15 +798,40 @@ class TradeSetup(QFrame):
                     "min_firo" if held < low else "max_firo",
                     f"Total holdings of {number(held)} FIRO are outside your inventory limits. {review}",
                 )
-            if mode != "Two-sided range" or self.budget_pending():
+            if mode in ("Buyback", "Liquidation") or self.budget_pending():
                 return None
             total = parse_field("total", self.fields["total"].text(), mode)
-            cap = total or parse_field("clip", self.fields["clip"].text(), mode)
             fee = parse_field("fee_pct", self.fields["fee_pct"].text(), mode)
-            if held - cap * (1 + fee / 100) < low or held + cap > high:
+            if mode in ("Limit buy", "Limit sell"):
+                if mode == "Limit buy" and held + total > high:
+                    return FieldError("max_firo", f"A full buy would exceed maximum FIRO. {review}")
+                if mode == "Limit sell" and held - total * (1 + fee / 100) < low:
+                    return FieldError("min_firo", f"A full sale could breach minimum FIRO. {review}")
+                price = parse_field("limit", self.fields["limit"].text(), mode)
+                daily = parse_field("daily_usdt", self.fields["daily_usdt"].text(), mode)
+                if total * price > daily:
+                    return FieldError(
+                        "daily_usdt",
+                        f"Order value of {number(total * price)} USDT exceeds the daily limit. {review}",
+                    )
+                if self.budget.touch:
+                    loss = parse_field("loss_usdt", self.fields["loss_usdt"].text(), mode)
+                    bid = self.budget.touch[0]
+                    if order_loss(mode == "Limit buy", price, total, bid, fee / 100) >= loss:
+                        return FieldError(
+                            "loss_usdt",
+                            "At the last bid, this order alone could reach the daily loss stop. "
+                            "Review its price and size before previewing.",
+                        )
+                return None
+            cap = total or parse_field("clip", self.fields["clip"].text(), mode)
+            reduced = self._reduced_side() if total == 0 else None
+            above = reduced != "buy" and held + cap > high
+            below = reduced != "sell" and held - cap * (1 + fee / 100) < low
+            if below or above:
                 basis = "session cap" if total else "order maximum"
                 return FieldError(
-                    "max_firo" if held + cap > high else "min_firo",
+                    "max_firo" if above else "min_firo",
                     f"Inventory limits may stop fills before the {number(cap)} FIRO {basis}. {review}",
                 )
             clip = parse_field("clip", self.fields["clip"].text(), mode)

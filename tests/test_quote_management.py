@@ -392,6 +392,61 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(checked[:2], [0, 12])
         self.assertIsNone(pending(self.profile))
 
+    def test_lone_quote_age_includes_submission_and_status_latency(self):
+        self.client.preflight.return_value = replace(BOOK, total_firo=D(116), firo=D(116))
+        plan = replace(PAIR, target_firo=D(80), one_sided=True, max_age=24)
+        canceled = []
+
+        def delayed(ticket):
+            self.now += 4
+            return report(ticket)
+
+        def cancel(ticket):
+            canceled.append(self.now)
+            self.stop.set()
+            return report(ticket, terminal=True)
+
+        self.client.submit.side_effect = self.client.query.side_effect = delayed
+        self.client.cancel.side_effect = cancel
+        self.session(plan).run()
+        self.assertEqual(canceled, [24])
+        self.client.query.assert_called_once()
+        self.client.prices.assert_called_once()
+        self.assertIsNone(pending(self.profile))
+
+    def test_session_expiry_during_ask_preflight_needs_successful_cleanup(self):
+        self.enterContext(patch.dict(trading.CLIENTS, {"NonKYC": lambda *args: self.client}))
+        self.enterContext(patch.object(trading, "read_delay", return_value=0))
+
+        def preflight(allow=None, bounds=None):
+            if allow:
+                self.now = 61
+                raise trading.nonkyc_trade.OperationCanceled("NonKYC request stopped.")
+            return BOOK
+
+        self.client.preflight.side_effect = preflight
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed), TemporaryDirectory() as folder:
+                self.profile = Path(folder)
+                self.now = 0
+                self.client.reset_mock()
+                self.client.cancel.side_effect = lambda t, done=confirmed: report(t, terminal=done)
+                session = self.session(replace(RANGE, minutes=1))
+                if confirmed:
+                    self.assertIn("Session ended.", session.run())
+                else:
+                    with self.assertRaisesRegex(TradingError, "may still be live"):
+                        session.run()
+                self.client.submit.assert_called_once()
+                self.client.cancel.assert_called_once()
+                self.assertEqual(pending(self.profile) is None, confirmed)
+
+    def test_early_request_interruption_is_not_normal_expiry(self):
+        self.client.preflight.side_effect = trading.mexc_trade.OperationCanceled("Interrupted")
+        with self.assertRaisesRegex(trading.mexc_trade.OperationCanceled, "Interrupted"):
+            self.session().run()
+        self.client.submit.assert_not_called()
+
     def test_age_during_status_check_cleans_up_and_requotes(self):
         session = self.session(replace(PAIR, max_age=24, minutes=1))
         real = trading.mexc_trade.Client(self.entry, session, self.profile)

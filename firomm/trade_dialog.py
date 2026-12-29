@@ -997,13 +997,16 @@ class TradeDialog(QDialog):
     def _suggestion_inputs(self, *, refresh):
         mode = self.mode.currentData()
         entered = {}
-        names = ("fee_pct",)
+        budget_order = mode.startswith("Limit") and self.setup.by_budget.isChecked()
+        names = ("fee_pct",) if budget_order else ("fee_pct", "total")
         if not mode.startswith("Limit"):
-            names += ("participation", "clip", "total")
+            names += ("participation", "clip")
         if mode == "Two-sided range":
             names += ("lower", "upper", "width", "daily_usdt")
             if self.setup.fixed_size.isChecked():
                 entered["fixed_size"] = True
+        else:
+            names += ("limit",)
         for name in names:
             raw = self.fields[name].text().strip()
             if not raw or (refresh or name == "daily_usdt") and raw == self._suggested.get(name):
@@ -1014,6 +1017,13 @@ class TradeDialog(QDialog):
                 entered[name] = parse_field(name, raw, mode)
             except FieldError:
                 pass  # An unfinished entry must not block a balance check.
+        if budget_order:
+            # An applied quantity belongs to the previous price, fee and size step.
+            key = "cash" if mode == "Limit buy" else "inventory"
+            try:
+                entered["budget"] = parse_field(key, getattr(self.setup.budget, key).text(), mode)
+            except FieldError:
+                pass
         return entered
 
     def _apply_suggestions(self, draft, market):

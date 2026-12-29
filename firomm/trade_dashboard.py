@@ -179,6 +179,8 @@ class TradeDashboard(QWidget):
         self.sides = dict(zip(("buy", "sell"), tiles(box, 2), strict=True))
         for name, tile in self.sides.items():
             tile.title.setObjectName(name)
+        self.outlook = label(style="subhead", wrap=True)
+        box.addWidget(self.outlook)
         self.metrics = tiles(box, 3)
         self.summary = label(wrap=True)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -196,6 +198,7 @@ class TradeDashboard(QWidget):
         self.age.clear()
         self.checked_at = self.book_at = self.deadline = None
         self.summary.clear()
+        self.outlook.hide()
         self.breakdown.hide()
         for tile in (*self.metrics, *self.sides.values(), *self.results):
             tile.hide()
@@ -313,6 +316,9 @@ class TradeDashboard(QWidget):
         self.start = self.bid = None
         self.reset("First proposed orders" if tickets else "No immediate order proposed")
         self._orders(plan, tickets)
+        if plan.unlimited and tickets:
+            self.outlook.setText(plan.next_cycle_estimate(market, risk))
+            self.outlook.show()
         self._account(market, risk.used, plan)
         if plan.paired:
             price = (

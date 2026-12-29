@@ -22,6 +22,16 @@ class TradingError(ValueError):
     """Fixed text safe to show to an operator."""
 
 
+class MissingOrders(TradingError):
+    """An otherwise valid open-order snapshot omitted these expected quotes."""
+
+    def __init__(self, tickets):
+        super().__init__(
+            f"A {tickets[0].venue} quote left the open orders list. Checking its final status."
+        )
+        self.tickets = tickets
+
+
 class BookRejected(TradingError):
     """Keep the external bid and any preflight balances when the midpoint is unsafe."""
 

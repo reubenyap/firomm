@@ -19,7 +19,7 @@ from .execution import (
     amount,
     exchange_day,
 )
-from .risk import ZERO, accounting_precision
+from .risk import ZERO, accounting_precision, order_loss
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,17 @@ class Limits:
             and self.daily_usdt <= previous.daily_usdt
             and self.loss_usdt <= previous.loss_usdt
         )
+
+    def capacity(self, levels, *, held, used, fee):
+        """Check inventory for each side independently and turnover for both together."""
+        low = high = held
+        for side, price, qty in levels:
+            used += price * qty
+            if side == "buy":
+                high += qty
+            else:
+                low -= qty * (1 + fee)
+        return low >= self.min_firo and high <= self.max_firo, used <= self.daily_usdt
 
 
 def _last(db, ledger):
@@ -310,24 +321,17 @@ class Exposure:
         # Either side can fill alone. Budget the least favorable outcome of each
         # independently, without funding a bid from the proceeds of the ask.
         worst = equity = self.equity(bid)
-        low = high = self.firo
-        value = self.used
+        levels = []
         for t in self.orders:
-            notional = t.price * t.qty
-            value += notional
-            if t.side == "buy":
-                high += t.qty
-                gain = (bid - t.price) * t.qty
-            else:
-                low -= t.qty * (1 + self.fee)
-                gain = (t.price - bid) * t.qty
-            worst += min(ZERO, gain - max(bid, t.price) * t.qty * self.fee)
+            levels.append((t.side, t.price, t.qty))
+            worst -= order_loss(t.side == "buy", t.price, t.qty, bid, self.fee)
         self._check_loss(equity, profile)
         if worst <= self.opening - self.limits.loss_usdt:
             raise WorkingOrderRisk("Working orders could reach the daily loss stop.")
-        if low < self.limits.min_firo or high > self.limits.max_firo:
+        inventory, daily = self.limits.capacity(levels, held=self.firo, used=self.used, fee=self.fee)
+        if not inventory:
             raise TradingError("FIRO inventory including possible fills exceeds the confirmed range.")
-        if value > self.limits.daily_usdt:
+        if not daily:
             raise TradingError(f"Daily {self.venue} limit value would be exceeded.")
 
     def summary(self, bid):

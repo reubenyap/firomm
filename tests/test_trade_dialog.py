@@ -18,7 +18,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QScrollArea
 
-from firomm import nonkyc_feed, trade_dialog, trade_drafts, trade_presets, trading
+from firomm import mexc_feed, nonkyc_feed, trade_dialog, trade_drafts, trade_presets, trading
 from firomm.execution import (
     Fill,
     Market,
@@ -504,6 +504,59 @@ class TradeDialogTests(unittest.TestCase):
                 self.wait(lambda d=d: d.control is None)
                 d.close()
 
+    def test_manual_suggestions_size_limits_for_the_retained_order(self):
+        snap = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        bid, bid_qty = map(D, snap["depth"]["bids"][0])
+        ask, ask_qty = map(D, snap["depth"]["asks"][0])
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value = replace(
+            client.preflight.return_value,
+            rules=mexc_feed._rules(snap["defaultSymbols"], snap["exchangeInfo"]),
+            bid=bid,
+            bid_qty=bid_qty,
+            ask=ask,
+            ask_qty=ask_qty,
+            firo=D(1000),
+            total_firo=D(1000),
+            usdt=D(1000),
+            total_usdt=D(1000),
+            fee=D(".002"),
+        )
+        d = self.dialog()
+        for mode, price, low, high in (
+            ("Limit buy", "", D(1000), D(1010)),
+            ("Limit sell", "0.6", D("989.98"), D(1000)),
+        ):
+            with self.subTest(mode=mode):
+                d.mode.select(mode)
+                d.fields["total"].setText("10")
+                d.fields["limit"].setText(price)
+                self.unlock(d, d.suggest)
+                self.wait(lambda: d.control is None)
+                plan = d.read_plan()
+                self.assertEqual((plan.limit, plan.total), (D(price) if price else bid, 10))
+                self.assertEqual((plan.limits.min_firo, plan.limits.max_firo), (low, high))
+                self.assertEqual(plan.limits.daily_usdt, plan.limit * 10)
+                self.assertIsNone(d.setup.limits_issue())
+                trading.preview(plan, market, self.profile)
+        client.submit.assert_not_called()
+
+    def test_manual_order_keeps_tighter_edits_and_warns_in_limits(self):
+        d = self.dialog()
+        d.mode.select("Limit buy")
+        d.fields["total"].setText("10")
+        d.fields["max_firo"].setText("55")
+        d.fields["daily_usdt"].setText("4")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.fields["max_firo"].text(), "55")
+        self.assertEqual(d.setup.limits_issue().field, "max_firo")
+        self.assertIn("Review", d.check_buttons["Limits"].text())
+        d.fields["max_firo"].setText("60")
+        self.assertEqual(d.fields["daily_usdt"].text(), "4")
+        self.assertEqual(d.setup.limits_issue().field, "daily_usdt")
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+
     def test_nonkyc_simple_balance_check_fills_both_steps_without_arming(self):
         d = self.dialog("NonKYC")
         d.mode.select("Two-sided range")
@@ -550,6 +603,66 @@ class TradeDialogTests(unittest.TestCase):
         d.mode.select("Two-sided range")
         return d, client
 
+    def test_unlimited_suggest_and_preview_fund_the_current_depth_share(self):
+        d = self.dialog()
+        d.mode.select("Two-sided range")
+        client = self.clients["MEXC"].return_value
+        client.preflight.return_value = replace(
+            client.preflight.return_value, bid_qty=D(40), ask_qty=D(40), usdt=D(3), total_usdt=D(3)
+        )
+        d.fields["total"].setText("0")
+        d.fields["clip"].setText("10")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.read_plan().clip, 10)
+        self.assertIsNone(d.setup.sizing_issue())
+        d.setup.forward.click()
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        for tile in d.dashboard.sides.values():
+            self.assertIn("2 FIRO", tile.value.text())
+        client.submit.assert_not_called()
+
+    def test_unlimited_one_way_suggestions_respect_the_entered_price(self):
+        for mode, limit, quote in (
+            ("Liquidation", "1.20", "1.20"),
+            ("Liquidation", "0.90", "1.02"),
+            ("Buyback", "0.90", "0.90"),
+        ):
+            with self.subTest(mode=mode, limit=limit):
+                d = self.dialog()
+                d.mode.select(mode)
+                client = self.clients["MEXC"].return_value
+                market = client.preflight.return_value = replace(
+                    client.preflight.return_value, usdt=D("9.1"), total_usdt=D("9.1")
+                )
+                d.fields["limit"].setText(limit)
+                d.fields["total"].setText("0")
+                d.fields["clip"].setText("10")
+                self.unlock(d, d.suggest)
+                self.wait(lambda dialog=d: dialog.control is None)
+                plan = d.read_plan()
+                self.assertEqual(plan.limit, D(limit))
+                self.assertEqual(plan.limits.daily_usdt, 10 * D(quote))
+                _, orders, _ = trading.preview_details(plan, market, self.profile)
+                self.assertEqual(orders[0].price, D(quote))
+                client.submit.assert_not_called()
+                d.close()
+
+    def test_manual_suggestions_warn_about_mark_loss_without_widening_the_stop(self):
+        d = self.dialog()
+        d.mode.select("Limit buy")
+        d.fields["total"].setText("40")
+        d.fields["limit"].setText("1.04")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.fields["loss_usdt"].text(), "1.5")
+        self.assertIn("daily loss stop", d.status.text())
+        self.assertIn("Review", d.check_buttons["Limits"].text())
+        d.fields["limit"].setText("1.01")
+        self.assertIsNone(d.setup.limits_issue())
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+
     def test_thin_book_fixed_size_and_zero_cap_require_explicit_review(self):
         d, client = self.nonkyc_range()
         book = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"][
@@ -587,6 +700,10 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIn("per order", d.whole_session.amount_title.text())
         self.assertIn("fixed size", d.dashboard.summary.text())
         self.assertIn("Unlimited", d.dashboard.summary.text())
+        self.assertTrue(d.dashboard.outlook.isVisible())
+        self.assertIn("After a full buy", d.dashboard.outlook.text())
+        self.assertIn("After a full sell", d.dashboard.outlook.text())
+        self.assertLess(d.dashboard.outlook.y(), d.dashboard.metrics[0].y())
         with patch.object(trade_dialog, "Session") as session:
             session.return_value.run.return_value = "Session ended."
             for phrase in ("TRADE NonKYC", "TRADE NonKYC FIXED", "TRADE NonKYC UNLIMITED"):
@@ -641,6 +758,36 @@ class TradeDialogTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "minimum"):
             d.read_plan()
         client.preflight.assert_called_once()
+
+    def test_spread_invalidated_budget_cannot_return_on_expiry_lock_or_switch(self):
+        for action in ("expire", "lock", "switch"):
+            with self.subTest(action=action):
+                d, _ = self.nonkyc_range()
+                d.setup.spread.setText("2")
+                d.setup.fixed_size.click()
+                d.setup.by_budget.click()
+                self.unlock(d, d.balances)
+                self.wait(lambda d=d: d.control is None)
+                budget = d.setup.budget
+                budget.inventory.setText("1.8")
+                budget.apply.click()
+                self.assertEqual(d.fields["total"].text(), "1.7964")
+                d.setup.spread.setText("3")
+                self.assertFalse(d.setup.budget_pending())
+                d.setup.spread.setText("10")
+                self.assertIn("1.8408 FIRO", budget.result.text())
+                self.assertFalse(d.fields["total"].text())
+                if action == "expire":
+                    budget.expiry.timeout.emit()
+                    self.assertTrue(d.setup.budget_pending())
+                    self.assertEqual(budget.apply.text(), "Apply size")
+                elif action == "lock":
+                    d.lock_now.click()
+                else:
+                    d.mode.select("Limit sell")
+                d.close()
+                draft = trade_drafts.load(self.profile)["NonKYC"]["modes"]["Two-sided range"]
+                self.assertNotIn("total", draft)
 
     def test_daily_limit_can_cover_a_current_pair_below_the_range_ceiling(self):
         d, client = self.nonkyc_range()
@@ -2816,6 +2963,84 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(client.preflight.call_count, 2)
         d.setup.budget.apply.click()
         self.assertEqual(d.read_plan().limit, D("1.01"))
+        client.submit.assert_not_called()
+
+    def test_manual_refresh_reprices_the_budget_before_suggesting_limits(self):
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        for cash, bid, expected in ((None, "1.01", "98.9"), ("3.50", "0.9", "3.8")):
+            with self.subTest(cash=cash):
+                client.preflight.return_value = market
+                d = self.dialog()
+                d.mode.select("Limit buy")
+                self.unlock(d, d.suggest)
+                self.wait(lambda d=d: d.control is None)
+                d.setup.by_budget.click()
+                budget = d.setup.budget
+                if cash:
+                    budget.cash.setText(cash)
+                else:
+                    budget.share(100)
+                budget.apply.click()
+                self.assertEqual(d.fields["total"].text(), "3.4" if cash else "99.9")
+                client.preflight.return_value = replace(market, bid=D(bid))
+                d.suggest.click()
+                self.wait(lambda d=d: d.control is None)
+                self.assertEqual(d.fields["limit"].text(), bid)
+                self.assertFalse(d.fields["total"].text())
+                self.assertTrue(d.setup.budget_pending())
+                self.assertEqual(budget.quote()[0], D(expected))
+                self.assertIn("apply your budget again", d.status.text())
+                budget.apply.click()
+                plan = d.read_plan()
+                self.assertEqual(plan.limits.max_firo, 50 + D(expected))
+                self.assertEqual(plan.limits.daily_usdt, D(expected) * D(bid))
+                trading.preview(plan, client.preflight.return_value, self.profile)
+                d.close()
+        client.submit.assert_not_called()
+
+    def test_manual_sale_refresh_uses_current_fee_and_step_for_inventory(self):
+        d = self.dialog()
+        d.mode.select("Limit sell")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        d.setup.by_budget.click()
+        budget = d.setup.budget
+        budget.share(100)
+        budget.apply.click()
+        self.assertEqual(d.fields["total"].text(), "49.9")
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        client.preflight.return_value = replace(
+            market, fee=D(".008"), rules=replace(market.rules, step=D(".25"))
+        )
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertFalse(d.fields["total"].text())
+        self.assertTrue(d.setup.budget_pending())
+        budget.apply.click()
+        plan = d.read_plan()
+        self.assertEqual((plan.total, plan.limits.min_firo), (D("49.5"), D(".104")))
+        self.assertEqual(plan.limits.daily_usdt, D("50.49"))
+        trading.preview(plan, client.preflight.return_value, self.profile)
+        client.submit.assert_not_called()
+
+    def test_budget_below_new_minimum_loses_applied_size_but_gets_current_price(self):
+        d = self.dialog()
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        d.setup.by_budget.click()
+        budget = d.setup.budget
+        budget.cash.setText("1.01")
+        budget.apply.click()
+        self.assertEqual(d.fields["total"].text(), "1")
+        client = self.clients["MEXC"].return_value
+        client.preflight.return_value = replace(client.preflight.return_value, bid=D("1.01"))
+        d.suggest.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(d.fields["limit"].text(), "1.01")
+        self.assertFalse(d.fields["total"].text() or budget.apply.isEnabled())
+        self.assertIn("minimum", budget.result.text())
         client.submit.assert_not_called()
 
     def test_budget_edits_clear_diagnostics_but_public_refresh_does_not(self):

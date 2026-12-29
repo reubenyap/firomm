@@ -18,6 +18,7 @@ from firomm import mexc_http as api
 from firomm.execution import (
     BookRejected,
     Fill,
+    MissingOrders,
     Report,
     Ticket,
     TradingError,
@@ -1084,6 +1085,82 @@ class TradingTests(unittest.TestCase):
         self.assertFalse(can_verify(profile, SELL))
         self.assertFalse(self.writes())
 
+    def test_missing_quote_requires_an_otherwise_exact_open_list(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        bid = replace(BUY, maker=True)
+        reserve(profile, bid, self.entry.key)
+        reconcile(profile, bid, Report("bid", D(0), False, "NEW"))
+        reserve(profile, SELL, self.entry.key, bid)
+        reconcile(profile, SELL, Report("ask", D(0), False, "NEW"))
+        row = order(bid, orderId="bid")
+        for rows in (
+            [row, row],
+            [dict(row, clientOrderId="other")],
+            [None],
+            [dict(row, status="FILLED")],
+        ):
+            api._recent.clear()
+            self.data["openOrders"] = rows
+            with self.subTest(rows=rows), self.assertRaises(MexcError):
+                client.preflight(resting=(bid, SELL))
+        self.data["openOrders"] = [row]
+        with self.assertRaises(MissingOrders) as missing:
+            client.preflight(resting=(bid, SELL))
+        self.assertEqual(missing.exception.tickets, (SELL,))
+        with self.assertRaises(MexcError):
+            client.submit(SELL)
+        self.assertFalse(self.writes())
+
+    def test_full_bid_disappearing_before_ask_replans_on_captured_book(self):
+        self.data.update(
+            json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        )
+        server = self.data["time"]["serverTime"] = self.data["depth"]["timestamp"]
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        plan = replace(self.range_plan(), fixed_size=True, total=D(20), width=D(60))
+        posted = []
+
+        def exchange(method, path, **kwargs):
+            if method == "POST":
+                (ticket,) = outstanding(profile)
+                posted.append(ticket)
+                self.assertEqual((ticket.side, ticket.qty, ticket.price), ("buy", 10, D(".5777")))
+                row = order(ticket, orderId=f"bid{len(posted)}")
+                # The bid is live at submission, absent from openOrders and fully filled at cleanup.
+                self.orders.extend((row, row, dict(row, status="FILLED", executedQty="10")))
+            elif path.startswith("/api/v3/myTrades?"):
+                n = len(posted)
+                self.data["myTrades"] = [
+                    trade(
+                        posted[-1],
+                        orderId=f"bid{n}",
+                        id=f"fill{n}",
+                        qty="10",
+                        quoteQty="5.777",
+                        commission="0",
+                        time=server,
+                    )
+                ]
+                base, cash = self.data["account"]["balances"]
+                base["free"] = str(100 + 10 * n)
+                cash["free"] = str(90 - D("5.777") * n)
+
+        def advance(seconds):
+            self.now += seconds
+
+        self.http.request.side_effect = exchange
+        session = Session(profile, self.entry, plan, self.cancelled, lambda _: None)
+        with (
+            patch("firomm.trading.time", mexc_trade.time),
+            patch.object(api, "time", mexc_trade.time),
+            patch.object(self.cancelled, "wait", side_effect=advance),
+        ):
+            session.run()
+        self.assertEqual(session.filled, {"buy": 20, "sell": 0})
+        self.assertEqual(len(self.writes()), 2)
+        self.assertFalse(outstanding(profile))
+
     def test_inconsistent_pair_snapshot_keeps_each_identifiable_partial(self):
         bid = replace(BUY, maker=True)
         buy = order(bid, orderId="bid", status="PARTIALLY_FILLED", executedQty="1")
@@ -1185,7 +1262,7 @@ class TradingTests(unittest.TestCase):
             patch.dict(self.data, account=deepcopy(self.data["account"])),
         ):
             if conflict == "missing":
-                with self.assertRaisesRegex(MexcError, "Resolve all other"):
+                with self.assertRaisesRegex(TradingError, "without a verified full fill"):
                     session.run()
             elif conflict == "changed":
                 with self.assertRaisesRegex(TradingError, "Inconsistent order"):

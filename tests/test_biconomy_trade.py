@@ -18,6 +18,7 @@ from firomm.execution import (
     DAY_MS,
     BookRejected,
     Fill,
+    MissingOrders,
     Report,
     Ticket,
     TradingError,
@@ -317,7 +318,13 @@ class BiconomyTradeTests(unittest.TestCase):
         self.client.preflight(resting=(BUY, SELL))
         with self.assertRaises(BiconomyError):
             self.client.submit(SELL)
-        for orders in ([NEW], [NEW, NEW], [NEW, dict(sell, id=7)]):
+        self.ready(orders=[NEW])
+        with self.assertRaises(MissingOrders) as missing:
+            self.client.preflight(resting=(BUY, SELL))
+        self.assertEqual(missing.exception.tickets, (SELL,))
+        with self.assertRaises(BiconomyError):
+            self.client.submit(SELL)
+        for orders in ([None], [NEW, NEW], [NEW, dict(sell, id=7)], [dict(sell, amount="999")]):
             self.ready(orders=orders)
             with self.subTest(orders=orders), self.assertRaises(BiconomyError):
                 self.client.preflight(resting=(BUY, SELL))
@@ -839,6 +846,73 @@ class BiconomyTradeTests(unittest.TestCase):
 
     def advance(self, seconds):
         self.clock.return_value += seconds
+
+    def test_full_bid_disappearing_before_ask_replans_on_captured_book(self):
+        book = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["biconomy"]
+        depth = book["depth"]["data"]
+        plan = replace(RANGE, venue="Biconomy", total=D(20), clip=D(10), fixed_size=True)
+        replies = []
+        for n in range(2):
+            cash, base = BALANCES
+            balances = [
+                dict(cash, available=str(50 - D("5.3") * n)),
+                dict(base, available=str(50 + 10 * n)),
+            ]
+            check = (CLOCK, book["symbols"]["data"], balances, [])
+            new = dict(NEW, id=32730 + n, price="0.53", amount="10", left="10")
+            filled = dict(
+                HISTORY,
+                id=new["id"],
+                price="0.53",
+                amount="10",
+                filledAmount="10",
+                filledTotal="5.3",
+                status="FILLED",
+                fee="0",
+            )
+            fill = dict(
+                TRADE,
+                id=25503 + n,
+                orderId=new["id"],
+                price="0.53",
+                amount="10",
+                total="5.3",
+                role="MAKER",
+                fee="0",
+            )
+            # The second open list omits our bid. Only exact ID history and trades explain why.
+            replies.extend((*check, depth, new, new, *check, CLOCK, 400103, filled))
+            replies.extend((CLOCK, filled, [fill], depth))
+        self.replies(*replies)
+        session = trading.Session(self.profile, self.entry, plan, self.stop, lambda _: None)
+        with (
+            patch("time.sleep", side_effect=self.advance),
+            patch.object(self.stop, "wait", side_effect=self.advance),
+        ):
+            session.run()
+        self.assertEqual(session.filled, {"buy": 20, "sell": 0})
+        self.assertEqual([json.loads(c.kwargs["body"])["side"] for c in self.writes()], ["BUY", "BUY"])
+        self.assertFalse(outstanding(self.profile))
+
+    def test_disappearing_bid_still_requires_a_full_fill_and_verified_fee(self):
+        new = dict(NEW, price="0.5445")
+        check = (CLOCK, [SYMBOL], BALANCES, [])
+        canceled = dict(HISTORY, price="0.5445", filledAmount="0", filledTotal="0", fee="0")
+        self.ready(new, new, *check, CLOCK, 400103, canceled)
+        with self.assertRaisesRegex(TradingError, "without a verified full fill"):
+            self.run_order("Range")
+        self.assertFalse(outstanding(self.profile))
+        self.assertEqual(len(self.writes()), 1)
+
+        filled = dict(canceled, status="FILLED", filledAmount="3", filledTotal="1.62", fee="0.00162")
+        row = dict(TRADE, amount="3", total="1.62", fee=filled["fee"])
+        self.profile = Path(self.enterContext(TemporaryDirectory()))
+        self.ready(new, new, *check, CLOCK, 400103, filled, CLOCK, filled, [row])
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            self.run_order("Range")
+        (ticket,) = outstanding(self.profile)
+        self.assertEqual(pending_fee(self.profile, ticket), D(filled["fee"]))
+        self.assertEqual(len(self.writes()), 1)
 
     def test_fee_on_placement_retires_remainder_before_wait_or_trades(self):
         for mode, price in (("Limit buy", "0.55"), ("Buyback", "0.5499"), ("Range", "0.5445")):
