@@ -154,7 +154,7 @@ for network, dial, host, other_dial, other_host in (
             ("market_data.py", "biconomy_trade"): {"public_depth"},
             ("key_dialog.py", "trading"): {"check_key"},
             ("trading.py", "nonkyc_http"): {"check_key", "read_delay"},
-            ("trading.py", "mexc_http"): {"can_poll_orders", "check_key", "depth_delay"},
+            ("trading.py", "mexc_http"): {"can_poll_orders", "check_key", "depth_delay", "setup_delay"},
             ("mexc_private.py", "mexc_trade"): {"Client"},
             ("mexc_private.py", "mexc_http"): {"defer_reads", "MexcError"},
             ("mexc_private.py", "mexc_feed"): {"_control"},

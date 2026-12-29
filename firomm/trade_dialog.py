@@ -2,7 +2,6 @@
 
 import time
 from dataclasses import dataclass
-from decimal import Decimal
 from math import ceil
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
@@ -49,7 +48,15 @@ from .reads import ReadError
 from .theme import DeskHeader, restyle
 from .trade_dashboard import SessionSummary, TradeDashboard
 from .trade_form import LIMITS as _LIMITS
-from .trade_form import FieldError, field_names, limit_values, parse_field, plan_values, strategy_values
+from .trade_form import (
+    FieldError,
+    field_names,
+    limit_values,
+    parse_field,
+    plan_values,
+    strategy_values,
+    zero_total,
+)
 from .trade_history import TradeHistory, save_session
 from .trade_market import CheckedMarket, MarketPanel
 from .trade_presets import PresetDialog, preferences
@@ -67,6 +74,7 @@ from .trading import (
     diagnose,
     preview_details,
     resolve,
+    setup_preflight,
     suggest,
 )
 from .vault import Vault, VaultError, trading_slot
@@ -196,7 +204,6 @@ class _Suggestions:
     fields: dict
     warning: str
     refresh: bool
-    bid_quote: Decimal | None
 
 
 def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
@@ -228,7 +235,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
         if not diagnostic and action not in ("balances_read", "suggest", "preview"):
             raise TradingError("Unsupported trading action.")
         client = CLIENTS[venue](entry, control)
-        market = client.preflight()
+        market = setup_preflight(venue, client, control)
         control.checked_rules = market.rules
         # Only a successful preflight reaches here. A stop racing that return
         # must not erase a measured loss. An ongoing preview checks it in assess.
@@ -247,18 +254,16 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                 return
             policy = saved(profile, venue=venue)
             fields, warning = {}, ""
-            bid_quote = None
             try:
                 draft = suggest(
                     venue, plan, market, policy, entered=entered, include_target=action == "suggest"
                 )
-                _, orders, _ = preview_details(draft, market)  # No journal writes or authorization.
-                if draft.paired:
-                    bid_quote = orders[0].price
+                preview_details(draft, market)  # No journal writes or authorization.
                 fields = {
                     k: getattr(draft, k)
                     for k in field_names(plan)
-                    if action == "suggest" or k not in _QUOTE_OPTIONS
+                    if (action == "suggest" or k not in _QUOTE_OPTIONS)
+                    and not (draft.fixed_size and k in ("target_firo", "skew_bp"))
                 }
                 fields.update(vars(draft.limits))
             except IncompleteSuggestion as exc:
@@ -266,7 +271,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             except (TradingError, ReadError) as exc:
                 warning = str(exc)
             result = (
-                _Suggestions(venue, plan, fields, warning, action == "suggest", bid_quote),
+                _Suggestions(venue, plan, fields, warning, action == "suggest"),
                 market,
             )
             return
@@ -296,7 +301,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                 if control.wait(max(0, ready + INTERVAL - time.monotonic())):
                     return
                 if stage == "balances":
-                    fresh = CLIENTS[venue](entry, control).preflight()
+                    fresh = setup_preflight(venue, CLIENTS[venue](entry, control), control)
                     if not control.is_set():
                         ids = control.external_ids if control.confirm_fills else ()
                         confirm_balances(profile, market, fresh, venue=venue, external_ids=ids)
@@ -636,7 +641,12 @@ class TradeDialog(QDialog):
         self.key_timer.timeout.connect(self.key_tick)
         self.setup.budget_changed.connect(self._refresh_draft)
         self.setup.draft_edited.connect(self._draft_edited)
+        self.setup.fixed_size.toggled.connect(self._fixed_changed)
         self.setup.budget.apply.clicked.connect(self._fit_suggestions)
+        for name, field in self.fields.items():
+            field.textEdited.connect(lambda _, key=name: self._manual_entry(key))
+        self.setup.spread.textEdited.connect(lambda: self._manual_entry("width"))
+        self.setup.presets.activated.connect(lambda: self._manual_entry("minutes"))
         for field in (
             self.fields["total"],
             self.fields["fee_pct"],
@@ -800,6 +810,16 @@ class TradeDialog(QDialog):
             self.fields[name].setText(price)
         self.setup.focus_field(next(iter(changes)))
 
+    def _manual_entry(self, name):
+        # Retyping a suggested value makes it an explicit choice. Keep the key
+        # until lock so _clear_suggestions also retires the field's undo history.
+        if name in self._suggested:
+            self._suggested[name] = None
+
+    def _fixed_changed(self, enabled):
+        if enabled:
+            self._clear_suggestions({"target_firo", "skew_bp"})
+
     def _draft_edited(self):
         # Applying a quantity is an explicit edit even if the numeric amount
         # happens to equal the previous suggestion. Feed updates never get here.
@@ -895,6 +915,7 @@ class TradeDialog(QDialog):
         self.setup.clear_budget()
         self._clear_suggestions()
         self.setup.one_sided.setChecked(False)
+        self.setup.fixed_size.setChecked(False)
         self.private_updates.setChecked(False)
         if item == "clear":
             self.drafts.pop(self.venue, None)
@@ -956,7 +977,7 @@ class TradeDialog(QDialog):
                     if self.setup.by_budget.isChecked()
                     else parse_field("total", self.fields["total"].text(), mode)
                 )
-                if parse_field("clip", clip.text(), mode) > total:
+                if total and parse_field("clip", clip.text(), mode) > total:
                     # Size and step errors take priority over the cap mismatch.
                     issue = self.setup.sizing_issue()
                     if issue and issue.field == "clip":
@@ -978,12 +999,14 @@ class TradeDialog(QDialog):
         entered = {}
         names = ("fee_pct",)
         if not mode.startswith("Limit"):
-            names += ("participation", "clip")
+            names += ("participation", "clip", "total")
         if mode == "Two-sided range":
-            names += ("lower", "upper", "width", "total")
+            names += ("lower", "upper", "width", "daily_usdt")
+            if self.setup.fixed_size.isChecked():
+                entered["fixed_size"] = True
         for name in names:
             raw = self.fields[name].text().strip()
-            if not raw or refresh and raw == self._suggested.get(name):
+            if not raw or (refresh or name == "daily_usdt") and raw == self._suggested.get(name):
                 continue
             if name == "total" and self.setup.budget_pending():
                 continue
@@ -1009,7 +1032,7 @@ class TradeDialog(QDialog):
         warning = draft.warning if draft else ""
         refresh = draft is not None and draft.refresh
         applied = self.setup.budget.applied is not None
-        self.setup.set_balances(market, bid_quote=draft.bid_quote if draft else None)
+        self.setup.set_balances(market)
         if warning:
             self._clear_suggestions(_BALANCE_FIELDS.difference(fields))
         if refresh and self.setup.by_budget.isChecked():
@@ -1029,6 +1052,12 @@ class TradeDialog(QDialog):
         filled = 0
         for name, value in fields.items():
             field = self.fields[name]
+            if (
+                name in ("target_firo", "skew_bp")
+                and name in self._suggested
+                and self._suggested[name] is None
+            ):
+                continue
             if field.text().strip() and (not refresh or field.text() != self._suggested.get(name)):
                 continue
             if name == "total" and self.setup.by_budget.isChecked():
@@ -1042,23 +1071,33 @@ class TradeDialog(QDialog):
             self.setup.budget.seed_range(fields.get("total"), refresh=refresh)
         if fields:
             self._fit_suggestions()
+        if fields and not warning and not self.setup.budget_pending():
+            # Manual entries take precedence over suggestions. Check the actual
+            # combination locally before describing the result to the operator.
+            try:
+                preview_details(self.read_plan(), market)
+            except FieldError:
+                pass  # Incomplete entries already have field-specific guidance.
+            except (TradingError, ReadError) as exc:
+                warning = str(exc)
         if filled:
             summary += f" Filled {filled} fields. Review Strategy and Limits."
         if warning:
             summary += " " + warning
-        if conflict := self.setup.inventory_issue():
+        if conflict := self.setup.limits_issue():
             summary += f" {conflict}"
-        if applied and self.setup.budget_pending():
-            summary += " Review the new size rules and apply your budget again."
-        elif self.setup.by_budget.isChecked() and self.setup.budget.apply.isEnabledTo(self.setup):
-            summary += (
-                " Review both budgets and choose Apply size."
-                if draft and draft.mode == "Two-sided range"
-                else " Review your budget and choose Apply size."
-            )
+        if self.setup.by_budget.isChecked() and self.setup.budget.apply.isEnabledTo(self.setup):
+            if applied:
+                summary += " Review the new size rules and apply your budget again."
+            elif draft and draft.mode == "Two-sided range":
+                summary += " Review both budgets and choose Apply size."
+            else:
+                summary += " Review your budget and choose Apply size."
         self.reset(summary)
         if refresh:
             self.setup.show_step(False)
+        if warning and "total" in fields and "clip" not in fields and not self.setup.limits_page:
+            self.setup.show_error(FieldError("clip", warning), focus=False)
 
     def _select(self):
         self._clear_result()
@@ -1069,6 +1108,7 @@ class TradeDialog(QDialog):
     def _show_mode(self):
         """Show the chosen strategy with this exchange's last entries for it."""
         self.private_updates.setChecked(False)
+        self.setup.fixed_size.setChecked(False)
         mode = self._draft_mode = self.mode.currentData()
         remembered = self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
         if remembered is not None:
@@ -1077,6 +1117,8 @@ class TradeDialog(QDialog):
         else:
             # Never turn a buy ceiling into a sell floor or vice versa.
             self.fields["limit"].setText("")
+            if zero_total(self.fields["total"].text()):
+                self.fields["total"].setText("")
         paired = mode == "Two-sided range"
         if not paired:
             for name in _QUOTE_OPTIONS:
@@ -1086,9 +1128,9 @@ class TradeDialog(QDialog):
             "One limit order. A marketable price can fill immediately."
             if mode.startswith("Limit")
             else "Both sides can fill. Check balances fills blanks in Simple. "
-            "Max per order cannot exceed the session cap per side. Daily limits are separate."
+            "0 removes the session cap per side. Order and daily limits still apply."
             if paired
-            else "The buy ceiling or sell floor applies to every slice. Unfilled amounts can remain."
+            else "0 removes the session volume cap and allows up to Max per order each cycle."
         )
         if not mode.startswith("Limit"):
             hint += (
@@ -1349,6 +1391,7 @@ class TradeDialog(QDialog):
                 test_order=test_order,
                 private_updates=self.private_updates.isChecked(),
                 one_sided=self.setup.one_sided.isChecked(),
+                fixed_size=self.setup.fixed_size.isChecked(),
             )
         )
 
@@ -1453,6 +1496,7 @@ class TradeDialog(QDialog):
         """Discard pending checks without interrupting confirmed trading or order recovery."""
         held = self.held.unlocked
         self.held.lock()
+        self.setup.fixed_size.setChecked(False)
         self._forget_balances()
         if self.control and not self.order and not self.control.confirm.is_set():
             self.halt()
@@ -1656,7 +1700,7 @@ class TradeDialog(QDialog):
         self.confirm.hide()
         self.consent.hide()
         self.clear_summary()
-        if self.control.confirm_phrase == f"TRADE {self.venue}":
+        if self.control.confirm_phrase.startswith("TRADE "):
             self.session_settings = int(time.time()), self.plan
             self.setup.set_balances(None)
             self.checked_market.clear()
@@ -1722,6 +1766,10 @@ class TradeDialog(QDialog):
                         self.checked_market.show_orders(self.plan, book, tickets, review=risk)
                         self.status.setText(summary)
                         self.control.confirm_phrase = f"TRADE {self.venue}"
+                        if self.plan.fixed_size:
+                            self.control.confirm_phrase += " FIXED"
+                        if self.plan.unlimited:
+                            self.control.confirm_phrase += " UNLIMITED"
                         self.stop.setText("Discard preview")
                     phrase = self.control.confirm_phrase
                     if self.control.external_ids:

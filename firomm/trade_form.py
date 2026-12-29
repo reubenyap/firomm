@@ -60,6 +60,10 @@ def field_names(mode: str) -> tuple[str, ...]:
     raise TradingError("Choose a supported spot strategy.")
 
 
+def zero_total(raw: str) -> bool:
+    return re.fullmatch(r"0{1,12}(?:\.0{1,12})?", raw.strip()) is not None
+
+
 def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     """Validate one edit without requiring the rest of the form to be complete."""
     text = raw.strip()
@@ -82,7 +86,8 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", text):
         raise FieldError(name, f"{title} accepts up to 12 digits before and after the decimal point.")
     value = D(text)
-    if value == 0 and name not in ("min_firo", "tolerance_bp", "skew_bp"):
+    session = name == "total" and mode in ("Two-sided range", "Buyback", "Liquidation")
+    if value == 0 and not session and name not in ("min_firo", "tolerance_bp", "skew_bp"):
         raise FieldError(name, f"{title} must be greater than zero.")
     if name == "fee_pct" and value > 1:
         raise FieldError(name, "Enter a maximum fee of at most 1%. Enter 0.2 for 0.2%.")
@@ -122,7 +127,7 @@ def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
                 return FieldError(name, f"Set {FIELDS[name]} in multiples of {rules.tick:f} USDT.")
         # A liquidation can sell above its floor. Only the quantity minimum
         # is conclusive until preview knows the actual ask.
-        # The last proposed bid may require a larger size than the range ceiling implies.
+        # The bid at the chosen spread can require more FIRO than the ceiling implies.
         quote = values.get("bid_quote") if pair else None
         order_price = min(quote, price) if quote and price else price
         check_value = order_price and mode != "Liquidation"
@@ -137,7 +142,7 @@ def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
                 minimum = up(max(rules.min_qty, value_floor), rules.step)
                 at = f" at {order_price:f} USDT" if check_value else ""
                 if quote and order_price == quote:
-                    at += " (last suggested bid)"
+                    at += " (estimated bid at last balance check)"
                 elif pair and check_value:
                     at += " (range ceiling). A lower bid may require more FIRO"
                 return FieldError(
@@ -145,30 +150,32 @@ def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
                 )
     if clip and total and clip > total:
         return _order_cap_error(mode, total, clip, budget=budget)
+    if total == 0:
+        total, size_field = clip, "clip"
     if free is not None and total and values.get("fee_pct"):
         fee = 1 + values["fee_pct"] / 100
         cash, inventory = free
         if price and (pair or mode in ("Limit buy", "Buyback")) and total * price * fee > cash:
             return FieldError(
-                "cash" if budget else "total",
+                "cash" if budget else size_field,
                 f"Only {cash:f} USDT free at last check. Reduce the buy size to cover fees.",
             )
         if (pair or mode in ("Limit sell", "Liquidation")) and total * fee > inventory:
-            if total <= inventory:
+            if mode == "Limit sell" and total <= inventory:
                 return FieldError(
-                    "inventory" if budget else "total",
+                    "inventory" if budget else size_field,
                     f"{inventory:f} FIRO free at last check. Consider keeping "
                     f"{(total * fee).normalize():f} FIRO free if fees are charged in FIRO.",
                 )
             return FieldError(
-                "inventory" if budget else "total",
-                f"Only {inventory:f} FIRO free at last check. Reduce the sell size.",
+                "inventory" if budget else size_field,
+                f"Only {inventory:f} FIRO free at last check. Reduce the sell size to cover fees.",
             )
     return None
 
 
 @accounting_precision
-def budget_size(mode, fields, cash, inventory, rules=None):
+def budget_size(mode, fields, cash, inventory, rules=None, *, bid_quote=None):
     """Convert independent spending caps to the common FIRO total, rounding down once.
 
     Never rely on proceeds from the other side. Allow for a USDT buy fee and a
@@ -194,7 +201,7 @@ def budget_size(mode, fields, cash, inventory, rules=None):
     if qty >= 10**12:
         raise FieldError("budget", "Reduce the budget to fit the 12-digit FIRO quantity limit.")
     if rules:
-        values = {key: price, "total": qty}
+        values = {key: price, "total": qty, "bid_quote": bid_quote}
         if pair and fields.get("lower"):
             values["lower"] = parse_field("lower", fields["lower"], mode)
         if issue := sizing_issue(mode, values, rules, budget=True):
@@ -209,7 +216,7 @@ def strategy_values(mode: str, fields: dict[str, str]) -> dict:
         value = parse_field(name, fields.get(name, ""), mode)
         if value is not None:
             values[name] = value
-    if "clip" in values and values["clip"] > values["total"]:
+    if "clip" in values and values["total"] and values["clip"] > values["total"]:
         raise _order_cap_error(mode, values["total"], values["clip"])
     if mode == "Two-sided range":
         if values["upper"] <= values["lower"]:
@@ -244,9 +251,12 @@ def plan_values(
     test_order=False,
     private_updates=False,
     one_sided=False,
+    fixed_size=False,
 ) -> dict:
     """Build the constructor arguments for one Plan, ignoring inputs for other strategies."""
     values = strategy_values(mode, fields)
+    if mode == "Two-sided range" and fixed_size:
+        values["fixed_size"] = True
     if mode == "Two-sided range" and one_sided:
         if "target_firo" not in values:
             raise FieldError("target_firo", "Enter a target FIRO held to quote one side alone.")

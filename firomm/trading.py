@@ -4,6 +4,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass, replace
 from decimal import Decimal as D
+from math import ceil
 from threading import Event
 
 from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
@@ -29,6 +30,7 @@ from .execution import (
 )
 from .mexc_http import can_poll_orders, depth_delay
 from .mexc_http import check_key as check_mexc_read
+from .mexc_http import setup_delay as mexc_setup_delay
 from .mexc_private import THROTTLED, PrivateStream
 from .model import TRADING_VENUES, Book
 from .nonkyc_http import check_key as check_nonkyc_read
@@ -88,6 +90,7 @@ class Plan:
     target_firo: D | None = None
     skew_bp: D = ZERO
     one_sided: bool = False
+    fixed_size: bool = False
 
     @property
     def manual(self):
@@ -96,6 +99,47 @@ class Plan:
     @property
     def paired(self):
         return self.mode == "Two-sided range"
+
+    @property
+    def unlimited(self):
+        return not self.manual and self.total == ZERO
+
+    def remaining(self, side, filled, elapsed=None):
+        """An uncapped session funds a fresh order each cycle, never an infinite reservation."""
+        if self.unlimited:
+            return self.clip
+        released = self.total if elapsed is None else self._released(elapsed)
+        return released - filled[side]
+
+    def exhausted(self, filled, rules):
+        """A thin book can recover. A remainder below the best possible minimum cannot."""
+        if self.unlimited:
+            return ""
+        for side in self.sides:
+            left = self.remaining(side, filled)
+            if left <= 0:
+                return f"Reached the {side} cap."
+            if not filled[side]:
+                continue
+            price = self.buy_limit
+            if self.paired and side == "buy":
+                # The ask must also fit. Even the largest upward inventory
+                # shift cannot lift the bid beyond this tick.
+                price = down(
+                    self.upper * (BP + self.skew_bp) * (BP - self.width) / (BP * (BP + self.width)),
+                    rules.tick,
+                )
+            elif not self.paired and side == "sell":
+                price = None  # A one-way sale has a floor but no ceiling.
+            minimum = (
+                _minimum(rules, price) if price else up(max(rules.min_qty, rules.step), rules.step)
+            )
+            if left < minimum:
+                return (
+                    f"Only {left:f} FIRO left on the {side} side. "
+                    f"No allowed price can meet the {minimum:f} FIRO minimum."
+                )
+        return ""
 
     @property
     def sides(self):
@@ -112,9 +156,9 @@ class Plan:
 
     def cover(self, market, filled):
         # Do not depend on proceeds from the other side to finish a cycle.
-        if "buy" in self.sides and self.buy_cost(self.total - filled["buy"]) > market.usdt:
+        if "buy" in self.sides and self.buy_cost(self.remaining("buy", filled)) > market.usdt:
             raise TradingError("Insufficient USDT to cover remaining buys including fees.")
-        if "sell" in self.sides and self.total - filled["sell"] > market.firo:
+        if "sell" in self.sides and self.remaining("sell", filled) > market.firo:
             raise TradingError("Insufficient available FIRO for remaining sales.")
 
     def __post_init__(self):
@@ -140,13 +184,20 @@ class Plan:
             raise TradingError(f"Set a target strictly between the {self.venue} inventory limits.")
         if type(self.minutes) is not int or not 1 <= self.minutes <= 1440:
             raise TradingError("Enter a whole number of minutes from 1 to 1,440.")
-        if not amount(self.total) or not amount(self.fee_pct) or self.fee_pct > 1:
-            raise TradingError(
-                "Enter a positive FIRO amount and a fee ceiling above 0% and at most 1%."
-            )
+        if type(self.fixed_size) is not bool or (self.fixed_size and not self.paired):
+            raise TradingError("Fixed order sizing requires a two-sided range.")
+        if not amount(self.total) and not (
+            isinstance(self.total, D)
+            and self.total.is_zero()
+            and not self.total.is_signed()
+            and not self.manual
+        ):
+            raise TradingError("Enter a positive FIRO amount or 0 for an uncapped automated session.")
+        if not amount(self.fee_pct) or self.fee_pct > 1:
+            raise TradingError("Enter a fee ceiling above 0% and at most 1%.")
         if not self.manual and not (
             amount(self.clip)
-            and self.clip <= self.total
+            and (self.unlimited or self.clip <= self.total)
             and amount(self.participation)
             and self.participation <= 10
         ):
@@ -209,7 +260,7 @@ class Plan:
     def _slice_size(self, market, side, remaining):
         step = market.rules.step
         depth = market.bid_qty if side == "buy" else market.ask_qty
-        cap = min(self.clip, depth * self.participation / 100)
+        cap = self.clip if self.fixed_size else min(self.clip, depth * self.participation / 100)
         if self.target_firo is None:
             return down(min(remaining, cap), step)
         # Floor once in whole steps so a repeating room/span ratio cannot
@@ -270,7 +321,7 @@ class Plan:
             price = bid if side == "buy" else ask
             qty = self.total
             if not self.manual:
-                qty = self._slice_size(market, side, self._released(elapsed) - filled[side])
+                qty = self._slice_size(market, side, self.remaining(side, filled, elapsed))
                 if qty <= 0 or qty < rules.min_qty or price * qty < rules.min_value:
                     if self._omit_for_inventory(market, side, price):
                         continue
@@ -319,13 +370,17 @@ class Plan:
         validate_ticket(ticket, market)
         buy = ticket.side == "buy"
         if not self.manual:
+            if ticket.qty > self.clip:
+                raise TradingError("Order exceeds the confirmed maximum per order.")
             visible = market.bid_qty if buy else market.ask_qty
             if (buy and ticket.price >= market.ask) or (not buy and ticket.price <= market.bid):
                 raise TradingError("The quote would cross the new book.")
-            if ticket.qty > visible * self.participation / 100:
+            if not self.fixed_size and ticket.qty > visible * self.participation / 100:
                 raise TradingError("Visible depth fell below the required size.")
         if buy and ticket.price * ticket.qty * (1 + self.fee_pct / 100) > market.usdt:
             raise TradingError("Insufficient USDT at the fee ceiling.")
+        if not buy and not self.manual and ticket.qty * (1 + self.fee_pct / 100) > market.firo:
+            raise TradingError("Insufficient available FIRO at the fee ceiling.")
 
 
 class IncompleteSuggestion(TradingError):
@@ -347,7 +402,10 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         raise TradingError("The reported fee exceeds 1%. Check the exchange fee schedule.")
     paired = mode == "Two-sided range"
     entered = entered or {}
-    session_cap = entered.get("total") if paired else None
+    fixed = paired and entered.get("fixed_size", False)
+    include_target = paired and include_target and not fixed
+    unlimited = mode not in ("Limit buy", "Limit sell") and entered.get("total") == ZERO
+    session_cap = entered.get("total") if paired and not unlimited else None
     reported_pct = market.fee * 100
     fee_pct = entered.get("fee_pct")
     if fee_pct is None:
@@ -404,50 +462,62 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
     if sell:
         amounts.append(market.firo * funds_fraction / (1 + rate))
         depths.append(("ask", market.ask_qty, _minimum(rules, ask) if paired else minimum))
-    depth_issue = ""
+    shortfalls = []
     common = None
-    for side, depth, required in depths:
+    for side, depth, required in () if fixed else depths:
         available = down(depth * share / 100, rules.step)
         common = available if common is None else min(common, available)
         if available < required:
-            depth_issue = (
-                f"{share:f}% of the best {side} depth ({depth:f} FIRO) allows {available:f} FIRO "
-                f"per order, below the minimum {required:f} FIRO. Wait for more depth."
+            shortfalls.append(
+                f"{share:f}% of the best {side} depth allows {available:f} FIRO, "
+                f"below the minimum {required:f} FIRO."
             )
-            break
+    depth_issue = " ".join(shortfalls)
+    if depth_issue:
+        depth_issue += " Wait for more depth."
+        if paired:
+            depth_issue += " Or select Fixed size, then check balances again or enter Max per order."
+
+    def incomplete(message):
+        return IncompleteSuggestion(message, settings)
+
     total = down(min(amounts), rules.step)
+    if unlimited and (order_cap := entered.get("clip")):
+        if order_cap % rules.step or order_cap < minimum:
+            raise incomplete(
+                f"Max per order must be at least {minimum:f} FIRO in steps of {rules.step:f}."
+            )
+        if (buy and order_cap * price * (1 + rate) > market.usdt) or (
+            sell and order_cap * (1 + rate) > market.firo
+        ):
+            raise incomplete("Free funds cannot cover the order maximum with fees.")
+        # Size initial suggested limits from available funds or an explicit order size.
+        total = max(total, order_cap)
     if paired and session_cap is not None:
         # An operator can explicitly choose a size instead of the 5% default.
         # Never increase it to meet a minimum or rely on either order filling first.
         if session_cap % rules.step or session_cap < minimum:
-            raise IncompleteSuggestion(
+            raise incomplete(
                 f"Session cap {session_cap:f} FIRO per side. Minimum {minimum:f} FIRO "
-                f"at {limit:f} USDT, in steps of {rules.step:f} FIRO.",
-                settings,
+                f"at {limit:f} USDT, in steps of {rules.step:f} FIRO."
             )
         if session_cap * (1 + rate) > market.firo or session_cap * price * (1 + rate) > market.usdt:
-            raise IncompleteSuggestion(
-                "Free funds cannot cover the entered session cap on both sides with fees.", settings
-            )
+            raise incomplete("Free funds cannot cover the entered session cap on both sides with fees.")
         total = session_cap
     elif total < minimum:
         asset = "USDT" if buy and amounts[0] == min(amounts) else "FIRO"
-        advice = (
-            "Review the session size, then try Suggest from balances again."
-            if paired
-            else "Check your balances or enter the order settings manually."
-        )
-        raise IncompleteSuggestion(
+        advice = "Check your balances or enter the order settings manually."
+        if paired or unlimited:
+            field = "Max per order" if unlimited else "the session size"
+            advice = f"Review {field}, then try Suggest from balances again."
+        raise incomplete(
             f"5% of free funds after fees allows {total:f} FIRO, limited by {asset}. "
             f"The order minimum {minimum:f} FIRO at {limit:f} USDT is higher. "
-            + (depth_issue or advice),
-            settings,
+            + (depth_issue or advice)
         )
     if limits is not None:
         if not limits.min_firo <= held <= limits.max_firo:
-            raise IncompleteSuggestion(
-                "Current FIRO is outside the saved limits. Review your inventory.", settings
-            )
+            raise incomplete("Current FIRO is outside the saved limits. Review your inventory.")
         if buy:
             total = min(total, limits.max_firo - held)
         if sell:
@@ -455,42 +525,67 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         # A loss equal to the stop already blocks an order. Reserve for fees
         # without assuming any spread income or unused intraday profit.
         fee_cap = up(limits.loss_usdt / (turnover * rate), rules.step) - rules.step
-        total = down(min(total, limits.daily_usdt / turnover, fee_cap), rules.step)
+        total = down(min(total, fee_cap), rules.step)
         if total < minimum:
-            raise IncompleteSuggestion(
-                f"Saved inventory or daily limits leave less than the minimum {minimum:f} FIRO.",
-                settings,
+            raise incomplete(
+                f"Saved inventory or daily limits leave less than the minimum {minimum:f} FIRO."
             )
         if session_cap is not None and total < session_cap:
-            raise IncompleteSuggestion(
+            raise incomplete(
                 f"Saved limits allow at most {total:f} FIRO per side for this draft. "
-                f"Review the entered session cap of {session_cap:f} FIRO.",
-                settings,
+                f"Review the entered session cap of {session_cap:f} FIRO."
             )
 
+    daily = entered.get("daily_usdt") if paired else None
+    if limits is not None:
+        daily = min(daily, limits.daily_usdt) if daily is not None else limits.daily_usdt
+    if daily is not None:
+        daily_size = down(daily / turnover, rules.step)
+        requested = entered.get("clip", minimum) if fixed else minimum
+        if paired and daily_size < max(requested, minimum):
+            # A pair can fit today even if it would not fit near the ceiling.
+            # Preview and every submission still reserve both actual prices.
+            daily_size = down(daily / (limit + ask), rules.step)
+        if daily_size < minimum:
+            what = "a pair" if paired else "an order"
+            raise incomplete(
+                f"Daily order value of {daily:f} USDT cannot cover {what} at the current minimum. "
+                "Review Limits."
+            )
+        if session_cap is None and not unlimited:
+            total = min(total, daily_size)
     if depth_issue and not paired:
         raise TradingError(depth_issue)
     # Prefer equal sizes. A thinner ask can qualify below the bid minimum.
     # Plan._slice_size still caps each order by its own side's depth.
-    clip = min(total, max(minimum, common))
+    # A fixed quote can cover the venue minimum even at the bottom of the range.
+    clip = min(total, _minimum(rules, lower) if fixed else max(minimum, common))
+    if daily is not None:
+        clip = min(clip, daily_size)
     if manual:
         total = clip
-    elif (cap := entered.get("clip")) and minimum <= cap < clip and not cap % rules.step:
+    elif (cap := entered.get("clip")) and minimum <= cap <= total and not cap % rules.step:
         # A smaller manual cap can make an otherwise oversized quote eligible.
-        clip = cap
+        clip = cap if fixed else min(clip, cap)
     unit = D("1e-12")
     if limits is None:
         # Preserve sub-cent limits on small accounts within the form's precision.
         limits = live_limits.Limits(
             down(held - (total * (1 + rate) if sell else ZERO), unit).normalize(),
             up(held + (total if buy else ZERO), unit).normalize(),
-            up(total * turnover, unit).normalize(),
+            daily if daily is not None else up(total * turnover, unit).normalize(),
             up((cash + held * market.bid) / 100, unit).normalize(),
         )
+    if fixed and daily is not None and clip * (limit + ask) > daily:
+        raise IncompleteSuggestion(
+            f"Two fixed orders of {clip:f} FIRO exceed the daily order value of {daily:f} USDT. "
+            "Reduce Max per order or review Limits.",
+            dict(settings, total=ZERO if unlimited else total, **vars(limits)),
+        )
     if depth_issue:
-        settings.update(total=total, **vars(limits))
-        raise IncompleteSuggestion(depth_issue, settings)
-    target = held.normalize() if paired and include_target else None
+        settings.update(total=ZERO if unlimited else total, **vars(limits))
+        raise incomplete(depth_issue)
+    target = held.normalize() if include_target else None
     skew = ZERO
     if target is not None:
         room = width - fee_pct * 100
@@ -499,7 +594,7 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
     return Plan(
         venue,
         mode,
-        total,
+        ZERO if unlimited else total,
         minutes,
         fee_pct,
         limit=ZERO if paired else limit,
@@ -511,6 +606,7 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         limits=limits,
         target_firo=target,
         skew_bp=skew,
+        fixed_size=fixed,
     )
 
 
@@ -526,7 +622,7 @@ def _slice_errors(plan, market, filled):
         buy = side == "buy"
         price = bid if buy else ask
         minimum = _minimum(rules, price)
-        remaining = plan.total - filled[side]
+        remaining = plan.remaining(side, filled)
         qty = plan._slice_size(market, side, remaining)
         if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
@@ -550,14 +646,18 @@ def _slice_errors(plan, market, filled):
             required = minimum * span
             if plan.clip * room < required:
                 cap = up(required / room, rules.step)
-                total = f"total of {plan.total:f} FIRO and " if plan.total < cap else ""
+                total = (
+                    f"total of {plan.total:f} FIRO and "
+                    if not plan.unlimited and plan.total < cap
+                    else ""
+                )
                 detail += (
                     f" Check the {total}order cap of {plan.clip:f} FIRO. "
                     f"At least {cap:f} FIRO is needed."
                 )
             level, depth = ("bid", market.bid_qty) if buy else ("ask", market.ask_qty)
             share = depth * plan.participation / 100
-            if share * room < required:
+            if not plan.fixed_size and share * room < required:
                 needed = up(required * 100 / (room * plan.participation), rules.step)
                 detail += (
                     f" {plan.participation:f}% of best {level} depth ({depth:f} FIRO) gives "
@@ -574,17 +674,17 @@ def _wait_reason(plan, market, filled, elapsed):
             (bid, "bid", market.bid_qty) if side == "buy" else (ask, "ask", market.ask_qty)
         )
         minimum = _minimum(market.rules, price)
-        qty = plan._slice_size(market, side, plan._released(elapsed) - filled[side])
+        qty = plan._slice_size(market, side, plan.remaining(side, filled, elapsed))
         if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
-        remaining = plan.total - filled[side]
-        if remaining < minimum:
+        remaining = plan.remaining(side, filled)
+        if not plan.unlimited and remaining < minimum:
             reason = f"Only {remaining:f} FIRO left on the {side} side."
         elif plan._slice_size(market, side, remaining) >= minimum:
             reason = f"Waiting for the {side} schedule to release more FIRO."
         elif plan.clip < minimum:
             reason = f"The {side} order cap is {plan.clip:f} FIRO."
-        elif depth * plan.participation / 100 < minimum:
+        elif not plan.fixed_size and depth * plan.participation / 100 < minimum:
             reason = f"Waiting for more {level} depth at the {plan.participation:f}% share."
         else:
             reason = f"Inventory sizing reduced the {side} with {market.total_firo:f} FIRO held."
@@ -645,12 +745,18 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
     """Build the text and dashboard from one quote calculation and daily limit check."""
     orders, risk = _checked_quotes(plan, market, _zero(), 0, profile)
     limits = []
-    if "buy" in plan.sides:
+    if plan.unlimited:
+        limits.append(
+            f"No session volume cap. Up to {plan.clip:f} FIRO per order until time or limits stop trading."
+        )
+    elif "buy" in plan.sides:
         limits.append(
             f"Buy up to {plan.total:f} FIRO, budget {plan.buy_cost(plan.total):f} USDT incl. fees"
         )
-    if "sell" in plan.sides:
+    if not plan.unlimited and "sell" in plan.sides:
         limits.append(f"Sell up to {plan.total:f} FIRO")
+    if plan.fixed_size:
+        limits.append("Fixed size ignores best-level depth. Either side can fill independently.")
     if risk:
         limits.append(risk.summary(market.bid))
         if plan.venue == "NonKYC" and live_limits.legacy_nonkyc_fills(profile):
@@ -683,6 +789,18 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
         + "\n".join(limits)
     )
     return text, orders, risk
+
+
+def setup_preflight(venue, client, control):
+    """Wait for a whole account check without spending the cancellation reserve."""
+    while venue in ("NonKYC", "MEXC"):
+        delay = read_delay(7) if venue == "NonKYC" else mexc_setup_delay()
+        if not delay:
+            break
+        control.notify(f"Waiting for {venue} request capacity. Checking in {ceil(delay)}s.")
+        if control.wait(min(1, delay)):
+            raise TradingError(f"{venue} check stopped.")
+    return client.preflight()
 
 
 def check_key(venue, entry, cancelled, *, trading):
@@ -1235,6 +1353,7 @@ class Session:
         return result
 
     def _run(self):
+        reason = ""
         while not self.is_set():
             # A quick confirmation can share NonKYC's ten-second window with
             # the preview. Leave room for both legs before placing the bid.
@@ -1242,8 +1361,14 @@ class Session:
                 delay = read_delay(16 if self.plan.paired else 8)
                 if delay and not self._wait(delay):
                     break
+            missing = ()
             try:
                 self._cycle()
+            except nonkyc_trade.MissingOrders as exc:
+                # A full fill can race the ask preflight or a resting-pair check.
+                # Cleanup looks up each exact ticket before canceling any remainder.
+                missing = exc.tickets
+                self.notify(str(exc))
             except (mexc_trade.PartialFill, nonkyc_trade.PartialFill, biconomy_trade.PartialFill):
                 # The open-orders snapshot verified the entire expected set.
                 # Any conflicting status or identity still stops the session.
@@ -1275,6 +1400,12 @@ class Session:
                     self.exposure.after_fills(self.profile).check(
                         self.deferred_bid, profile=self.profile
                     )
+            if missing and not set(missing) <= {
+                t for t, report in settled if report.terminal and report.filled == t.qty
+            }:
+                raise TradingError(
+                    "A NonKYC quote closed without a verified full fill. Check the order history."
+                )
             if settled and self.plan.paired and not self.is_set():
                 # Both cancellations and all fills are final. Revalue the
                 # settled balances without subtracting either closed order.
@@ -1288,10 +1419,14 @@ class Session:
                 if delay and not self._wait(delay):
                     break
                 self._mark()
-            if self.plan.manual or any(
-                self.filled[side] >= self.plan.total for side in self.plan.sides
-            ):
+            if self.plan.manual:
+                break
+            if reason := self.plan.exhausted(self.filled, self.rules):
+                self.notify(reason)
                 break
             if not self._wait():
                 break
-        return f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
+        summary = (
+            f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
+        )
+        return f"{summary} {reason}" if reason else summary

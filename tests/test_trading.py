@@ -1,5 +1,6 @@
 """Real-session control flow with a fake clock and exchanges, and a real temporary journal."""
 
+import json
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, call, patch
 
-from firomm import trading
+from firomm import biconomy_trade, mexc_feed, nonkyc_feed, trading
 from firomm.execution import Fill, Market, Report, TradingError, history, outstanding, reserve
 from firomm.live_limits import Limits
 from firomm.model import EPOCH, Book, Rules
@@ -72,6 +73,83 @@ def fills(ticket, response):
 
 
 class SuggestionTests(unittest.TestCase):
+    def test_thin_market_snapshots_require_explicit_fixed_size(self):
+        samples = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())
+        n, m, b = (samples[k] for k in ("nonkyc", "mexc", "biconomy"))
+        books = [
+            ("NonKYC", n["book"], nonkyc_feed._rules(n["market"], n["book"]["timestamp"])),
+            ("NonKYC", n["later_book"], nonkyc_feed._rules(n["market"], n["later_book"]["timestamp"])),
+            ("MEXC", m["depth"], mexc_feed._rules(m["defaultSymbols"], m["exchangeInfo"])),
+            ("Biconomy", b["depth"]["data"], biconomy_trade._rules(b["symbols"]["data"])[0]),
+        ]
+
+        def best(row):
+            if isinstance(row, dict):
+                return D(row["price"]), D(row["quantity"])
+            return D(row[0]), D(row[1])
+
+        for venue, book, rules in books:
+            with self.subTest(venue=venue, bid=book["bids"][0]):
+                bid, bid_qty = best(book["bids"][0])
+                ask, ask_qty = best(book["asks"][0])
+                market = Market(
+                    rules,
+                    bid,
+                    ask,
+                    bid_qty,
+                    ask_qty,
+                    D(1000),
+                    D(1000),
+                    D(".002"),
+                    total_firo=D(1000),
+                    total_usdt=D(1000),
+                    server_ms=EPOCH,
+                )
+                with self.assertRaisesRegex(trading.IncompleteSuggestion, "Fixed size"):
+                    trading.suggest(venue, RANGE.mode, market, entered={"participation": D(10)})
+                plan = trading.suggest(venue, RANGE.mode, market, entered={"fixed_size": True})
+                self.assertIsNone(plan.target_firo)
+                self.assertFalse(plan.skew_bp)
+                for total in (plan.total, D(0)):
+                    current = replace(plan, total=total)
+                    with TemporaryDirectory() as folder:
+                        text, orders, _ = trading.preview_details(current, market, Path(folder))
+                    self.assertIn("Fixed size", text)
+                    self.assertEqual([t.qty for t in orders], [plan.clip, plan.clip])
+                    self.assertLessEqual(orders[0].price, bid)
+                    self.assertGreaterEqual(orders[1].price, ask)
+                    self.assertTrue(current.retain(market, {"buy": D(0), "sell": D(0)}, orders))
+                    self.assertTrue(all(t.price * t.qty >= rules.min_value for t in orders))
+                    with self.assertRaisesRegex(TradingError, "depth"):
+                        trading.preview(replace(current, fixed_size=False), market)
+
+    def test_zero_session_cap_funds_each_order_and_keeps_all_other_limits(self):
+        plan = replace(RANGE, total=D(0), fixed_size=True)
+        filled = {"buy": D(30), "sell": D(18)}
+        self.assertEqual([t.qty for t in plan.quotes(BOOK, filled, 0)], [4, 4])
+        self.assertFalse(plan.exhausted(filled, BOOK.rules))
+        for changes in ({"usdt": D(2)}, {"firo": D(4)}, {"fee": D(".004")}, {"bid": D(".3")}):
+            with self.subTest(changes=changes), self.assertRaises(TradingError):
+                plan.quotes(replace(BOOK, **changes), filled, 0)
+        for policy in ({"daily_usdt": D(4)}, {"max_firo": D(103)}, {"loss_usdt": D(".00001")}):
+            with (
+                self.subTest(policy=policy),
+                TemporaryDirectory() as folder,
+                self.assertRaises(TradingError),
+            ):
+                # A quote near the touch still has to reserve enough for fees.
+                trading.preview(
+                    replace(plan, limits=replace(LIMITS, **policy), width=D(21)),
+                    replace(BOOK, ask=D(".56")),
+                    Path(folder),
+                )
+        for mode in ("Buyback", "Liquidation"):
+            s = replace(MANUAL, mode=mode, total=D(0), clip=D(3), participation=D(5))
+            self.assertEqual(s.quotes(BOOK, filled, 0)[0].qty, 3)
+            self.assertFalse(s.quotes(replace(BOOK, bid_qty=D(1), ask_qty=D(1)), filled, 0))
+            with self.assertRaises(TradingError):
+                replace(s, fixed_size=True)
+
     range_book = replace(
         BOOK,
         rules=Rules(D(".01"), D(".1"), D(1), D(1)),
@@ -578,6 +656,43 @@ class SessionTests(unittest.TestCase):
             ],
         )
         self.assertEqual(session.filled, {"buy": 6, "sell": 5})
+        self.assertFalse(outstanding(self.profile))
+
+    def test_partial_fill_below_every_allowed_minimum_ends_after_cleanup(self):
+        client = self.clients[RANGE.venue].return_value
+        client.query.side_effect = lambda ticket: report(ticket, 4, terminal=True)
+        session = self.session(replace(RANGE, total=D("4.99")))
+        result = session.run()
+        self.assertEqual(self.now, 12)
+        self.assertEqual(session.filled["buy"], 4)
+        self.assertEqual(client.submit.call_count, 2)
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("No allowed price", session.notify.call_args.args[0])
+        self.assertIn("No allowed price", result)
+        # The opposing ask needs space in the range. A 1.70 FIRO bid can
+        # meet the notional at the ceiling but not at the highest valid bid.
+        fills = {"buy": D("4.30"), "sell": D(0)}
+        self.assertTrue(RANGE.exhausted(fills, BOOK.rules))
+        self.assertFalse(RANGE.exhausted(dict(fills, buy=D("4.29")), BOOK.rules))
+        self.assertFalse(RANGE.exhausted({"buy": D(0), "sell": D("4.30")}, BOOK.rules))
+        skewed = replace(RANGE, target_firo=D(90), skew_bp=D(20))
+        self.assertFalse(skewed.exhausted(fills, BOOK.rules))
+
+    def test_uncapped_session_requotes_after_full_fills_until_daily_limit(self):
+        plan = replace(RANGE, total=D(0), fixed_size=True, limits=replace(LIMITS, daily_usdt=D(10)))
+        client = self.clients[plan.venue].return_value
+        client.query.side_effect = client.cancel.side_effect = lambda t: report(t, t.qty, terminal=True)
+
+        def preflight(**kwargs):
+            cash = D(100) + D(".044") * (client.submit.call_count // 2)
+            return replace(BOOK, usdt=cash, total_usdt=cash, bid_qty=D(1), ask_qty=D(1))
+
+        client.preflight.side_effect = preflight
+        session = self.session(plan)
+        with self.assertRaisesRegex(TradingError, "Daily NonKYC"):
+            session.run()
+        self.assertEqual(session.filled, {"buy": 8, "sell": 8})
+        self.assertEqual(client.submit.call_count, 4)
         self.assertFalse(outstanding(self.profile))
 
     def test_second_leg_rechecks_changed_depth_and_cleans_up_the_first(self):

@@ -31,7 +31,7 @@ from firomm.execution import (
 )
 from firomm.mexc_trade import Client, MexcError
 from firomm.model import EPOCH
-from firomm.trading import Plan, Session, preview, resolve
+from firomm.trading import Plan, Session, preview, resolve, setup_preflight
 from tests.test_mexc_http import sample
 
 BUY = Ticket("MEXC", "buy", D(".54"), D(10), "FD" + "a" * 24)
@@ -144,6 +144,67 @@ class TradingTests(unittest.TestCase):
 
     def writes(self):
         return [call for call in self.http.request.call_args_list if call.args[0] != "GET"]
+
+    def test_captured_market_reaches_preflight_and_timestamp_cannot_hide_a_depth_change(self):
+        self.data.update(
+            json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        )
+        depth = self.data["depth"]
+        self.data["time"]["serverTime"] = depth["timestamp"]
+        prices = self.client.prices()
+        self.assertEqual(prices.asks[0], (D(".5835"), D("12.07")))
+        depth["timestamp"] += 1
+        market = self.client.preflight()
+        self.assertEqual((market.bid, market.ask), (D(".5790"), D(".5835")))
+        self.assertEqual(market.depth.valid_until, 3000)
+        depth["timestamp"] += 1
+        depth["asks"][0][1] = "12.08"
+        with self.assertRaisesRegex(MexcError, "MEXC depth"):
+            self.client.preflight()
+        self.assertFalse(self.writes())
+
+    def test_timestamped_depth_ages_from_the_earlier_of_exchange_and_request_time(self):
+        self.data.update(
+            json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        )
+        depth = self.data["depth"]
+        for age in (86400000, -86400000):
+            api._recent.clear()  # Independent time samples, each in a new request window.
+            depth["timestamp"] = EPOCH - age
+            with self.subTest(age=age), self.assertRaisesRegex(MexcError, "expired|ahead"):
+                self.client.preflight()
+        depth["timestamp"] = EPOCH - 750
+        market = self.client.preflight()
+        self.assertEqual(market.depth.valid_until, 2250)
+        self.assertEqual(self.client.send_time(), 1.25)
+        self.assertFalse(self.writes())
+
+    def test_rapid_mexc_setup_checks_wait_before_consuming_partial_capacity(self):
+        self.data.update(
+            json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        )
+        self.data["time"]["serverTime"] = self.data["depth"]["timestamp"]
+        clock = self.enterContext(patch.object(api, "time"))
+        clock.monotonic.side_effect = lambda: self.now
+        control = MagicMock()
+
+        def advance(seconds):
+            self.assertEqual(sum(w for _, w in api._recent), 150)
+            self.now += seconds
+            return False
+
+        control.wait.side_effect = advance
+        for _ in range(3):
+            market = setup_preflight("MEXC", self.client, control)
+            self.assertEqual(market.bid, D(".5790"))
+        self.assertEqual(control.notify.call_count, 10)
+        self.assertIn("10s", control.notify.call_args_list[0].args[0])
+        self.assertEqual(self.now, 11)
+        self.assertFalse(self.writes())
+        api.defer_reads(30)
+        with self.assertRaisesRegex(MexcError, "paused"):
+            setup_preflight("MEXC", self.client, control)
+        self.assertEqual(control.wait.call_count, 10)
 
     def test_preflight_and_exact_signed_limit_only_once(self):
         before = venues.live_rules("MEXC")

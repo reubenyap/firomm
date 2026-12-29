@@ -10,7 +10,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from firomm import nonkyc_http as api
 from firomm import nonkyc_trade as trade
@@ -111,6 +111,54 @@ class NonKycTradeTests(unittest.TestCase):
 
     def writes(self):
         return [call for call in self.conn.request.call_args_list if call.args[0] != "GET"]
+
+    def test_rapid_setup_waits_for_a_complete_preflight_before_reading(self):
+        from firomm.trade_dialog import _Control, _run
+
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        clock = self.enterContext(patch.object(api, "time"))
+        clock.monotonic.return_value = 0
+        snapshot = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"]
+        book = dict(snapshot["book"], timestamp=EPOCH)
+        self.replies(*((TIME, snapshot["market"], [], [], BALANCES, FEES, book) * 3))
+
+        def advance(seconds):
+            self.assertEqual(self.conn.request.call_count, 14)
+            clock.monotonic.return_value += seconds
+            return False
+
+        for action in ("balances_read", "suggest", "preview"):
+            control = _Control(Event())
+            control.wait = advance
+            control.confirm.wait = lambda _, c=control: c.set()  # Discard any preview.
+            plan = replace(RANGE, fixed_size=True) if action == "preview" else RANGE.mode
+            _run(profile, self.entry, "NonKYC", plan, action, control)
+        events = list(control.events.queue)
+        progress = [detail[1] for stage, detail in events if stage == "progress"]
+        self.assertEqual(len(progress), 10)
+        self.assertIn("10s", progress[0])
+        self.assertIn("1s", progress[-1])
+        self.assertIn("preview", [stage for stage, _ in events])
+        self.assertEqual(clock.monotonic.return_value, 10)
+        self.assertEqual(self.conn.request.call_count, 21)
+        self.assertFalse(self.writes())
+
+    def test_setup_wait_is_interruptible_and_does_not_consume_cancel_reserve(self):
+        for _ in range(17):
+            api._budget()
+        control = Mock()
+        control.wait.return_value = True
+        with self.assertRaisesRegex(TradingError, "stopped"):
+            trading.setup_preflight("NonKYC", self.client, control)
+        control.wait.assert_called_once_with(1)
+        self.assertEqual(len(api._recent), 17)
+        for _ in range(8):
+            api._budget(cancellation=True)
+        api.defer_reads(30)
+        with self.assertRaisesRegex(api.NonKycError, "paused"):
+            trading.setup_preflight("NonKYC", self.client, control)
+        control.wait.assert_called_once()
+        self.conn.request.assert_not_called()
 
     def test_preflight_and_signed_strict_limit_are_single_use(self):
         self.replies(TIME, INFO, [], [], BALANCES, FEES, BOOK, NEW)
@@ -478,6 +526,74 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "Unresolved"):
             trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertEqual(last_report(profile, ticket).filled, 1)
+
+    def test_only_a_verified_full_fill_can_explain_a_missing_quote(self):
+        snapshot = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"]
+        info = snapshot["market"]
+        book = dict(snapshot["book"], timestamp=EPOCH)
+        bid = dict(NEW, market=info["id"], price="0.56613")
+        ask = dict(bid, id="ask", side="sell", price="0.57758", userProvidedId=SELL.client_id)
+        bid_open = dict(RESTING, price=bid["price"])
+        ask_open = dict(
+            bid_open, side="SELL", price=ask["price"], id="ask", userProvidedId=SELL.client_id
+        )
+        full = dict(FILLED, price=bid["price"])
+        fill = dict(
+            TRADE, price=bid["price"], quantity="3", fee="0.00339678", totalWithFee="1.70178678"
+        )
+        bid_status = dict(bid, market=ORDER["market"])
+        ask_status = dict(ask, market=ORDER["market"])
+        plan = replace(RANGE, clip=D(3), fixed_size=True)
+        for race in ("before ask", "after poll", "cancelled"):
+            with self.subTest(race=race), TemporaryDirectory() as directory:
+                profile = Path(directory)
+                replies = [TIME, info, [], [], BALANCES, FEES, book, bid]
+                if race == "after poll":
+                    replies.extend([TIME, info, [bid_open], [], BALANCES, FEES, book, ask])
+                    replies.extend([TIME, bid_status, TIME, ask_status])
+                # The bid has vanished from the open-order list since its last ack.
+                replies.extend([TIME, info, [ask_open] if race == "after poll" else [], []])
+                if race == "cancelled":
+                    replies.extend([TIME, dict(bid_status, status="Cancelled", isActive=False)])
+                else:
+                    replies.extend([TIME, full])
+                    if race == "after poll":
+                        closed = dict(ask_status, status="Cancelled", isActive=False)
+                        replies.extend([TIME, ask_status, ACK, closed])
+                    replies.extend([TIME, dict(full, trades=[fill]), TIME, info, book])
+                self.replies(*replies)
+                stop = Event()
+                session = trading.Session(profile, self.entry, plan, stop, lambda _: None)
+
+                def first_cycle_only(current=session):
+                    if not current.filled["buy"]:
+                        return trading.Session._cycle(current)
+                    self.assertFalse(outstanding(current.profile))
+                    current.stop.set()
+
+                with (
+                    patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id] * 2),
+                    patch.object(stop, "wait", side_effect=lambda _: api._recent.clear()),
+                    patch.object(session, "_cycle", side_effect=first_cycle_only) as cycles,
+                ):
+                    if race == "cancelled":
+                        with self.assertRaisesRegex(TradingError, "without a verified full fill"):
+                            session.run()
+                        self.assertEqual(cycles.call_count, 1)
+                    else:
+                        session.run()
+                        self.assertEqual(session.filled, {"buy": 3, "sell": 0})
+                        self.assertEqual(cycles.call_count, 2)
+                self.assertFalse(outstanding(profile))
+                self.assertEqual(len(self.writes()), 3 if race == "after poll" else 1)
+
+    def test_unrelated_orders_and_triggers_do_not_count_as_missing_quotes(self):
+        for orders, triggers in (([dict(RESTING, userProvidedId="other")], []), ([], [{}])):
+            self.ready(orders=orders, triggers=triggers)
+            with self.assertRaises(api.NonKycError) as caught:
+                self.client.preflight(allow=BUY)
+            self.assertNotIsInstance(caught.exception, trade.MissingOrders)
+            self.assertFalse(self.writes())
 
     def test_missing_ask_ack_cannot_cancel_the_bid_by_reusing_its_exchange_id(self):
         profile = self.reserve_bid()

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .risk import accounting_precision, down, up
+from .strategy import prices
 from .theme import number_font, restyle
 from .trade_form import (
     FIELDS,
@@ -31,6 +32,7 @@ from .trade_form import (
     parse_field,
     sizing_issue,
     strategy_values,
+    zero_total,
 )
 
 _GOALS = {
@@ -47,7 +49,7 @@ _QUOTE_OPTIONS = {
     "skew_bp": "Needs a target",
 }
 _TIPS = {
-    "total": "Maximum FIRO to buy or sell over the session. In a range each side has its own cap.",
+    "total": "Maximum FIRO per side for the session. For automated strategies, 0 removes the session volume cap. All other limits still apply.",
     "limit": "Highest price per FIRO you will pay when buying, or lowest you will accept when selling.",
     "minutes": "How long to run. At expiry the bot requests cancellation of any remaining orders.",
     "fee_pct": "Highest fee you accept per fill, in percent. Enter 0.2 for 0.2%. Higher fees stop new orders.",
@@ -204,11 +206,11 @@ class BudgetEditor(QWidget):
         self.amounts.setRowVisible(self.inventory, mode not in ("Limit buy", "Buyback"))
         self.refresh()
 
-    def set_balances(self, market, *, bid_quote=None):
+    def set_balances(self, market):
         self.expiry.stop()
         self.balance = None
         self.total_firo = market.total_firo if market is not None else None
-        self.bid_quote = bid_quote
+        self.touch = (market.bid, market.ask) if market is not None else None
         if market is not None:
             self.balance = market.usdt, market.firo, time.monotonic(), time.time()
             self.expiry.start()
@@ -273,7 +275,8 @@ class BudgetEditor(QWidget):
         try:
             if fields["total"]:
                 entered = parse_field("total", fields["total"], self.mode)
-                cap = min(entered, cap) if cap is not None else entered
+                if entered:
+                    cap = min(entered, cap) if cap is not None else entered
             upper = parse_field("upper", fields["upper"], self.mode)
             fee = 1 + parse_field("fee_pct", fields["fee_pct"], self.mode) / 100
         except FieldError:
@@ -297,6 +300,28 @@ class BudgetEditor(QWidget):
                 field.setText(field.text() if keep else "")
         self.shortcut_values.clear()
 
+    @accounting_precision
+    def bid_quote(self):
+        """Reprice the draft spread against the most recent checked book."""
+        if (
+            self.mode != "Two-sided range"
+            or not self.rules
+            or not self.touch
+            or self.free_balances() is None
+        ):
+            return None
+        data = self.setup.values()
+        try:
+            width = parse_field("width", data["width"], self.mode)
+            skew = parse_field("skew_bp", data["skew_bp"], self.mode)
+            if skew and parse_field("target_firo", data["target_firo"], self.mode) != self.total_firo:
+                return None  # Preview accounts for an inventory-dependent price.
+        except FieldError:
+            return None
+        bid, ask = self.touch
+        quote, *_ = prices((bid + ask) / 2, 0, 0, width, self.rules.tick)
+        return min(bid, quote)
+
     def quote(self):
         sizing = budget_size(
             self.mode,
@@ -304,6 +329,7 @@ class BudgetEditor(QWidget):
             self.cash.text(),
             self.inventory.text(),
             self.rules,
+            bid_quote=self.bid_quote(),
         )
         # Losing a snapshot must never suggest a larger size than the operator applied.
         if not self.rules and self.applied and self.applied[0] <= sizing[0]:
@@ -447,6 +473,12 @@ class TradeSetup(QFrame):
         self.venue = None
         form.addWidget(self.by_budget)
         form.addWidget(self.budget)
+        self.fixed_size = QCheckBox("Fixed size (ignore depth share)")
+        self.fixed_size.setToolTip(
+            "Use Max per order even on thin books. Remaining size and inventory targeting "
+            "can reduce each order. Choose Check balances for a suggested size."
+        )
+        form.addWidget(self.fixed_size)
         self.limit_box = QWidget()
         limits = QVBoxLayout(self.limit_box)
         limits.setContentsMargins(0, 0, 0, 0)
@@ -472,6 +504,8 @@ class TradeSetup(QFrame):
             if name in ("fee_pct", "limit", "lower", "upper"):
                 field.textChanged.connect(self.budget.edited)
             else:
+                if name in ("width", "skew_bp", "target_firo"):
+                    field.textChanged.connect(self.budget.refresh)
                 field.textChanged.connect(self.draft_edited)
         self.fields["total"].textChanged.connect(self.budget.refresh)
         self.spread = _amount(
@@ -485,6 +519,7 @@ class TradeSetup(QFrame):
         self.fields["width"].textChanged.connect(self._set_spread)
         self._row(form, "total", "clip")
         self._row(form, "participation")
+        self.fixed_size.toggled.connect(self._fixed_changed)
         self.price_heading = label("Pricing and duration", "subhead")
         form.addWidget(self.price_heading)
         self._row(form, "lower", "upper")
@@ -615,6 +650,10 @@ class TradeSetup(QFrame):
 
     def _toggle_budget(self, active, *, keep_manual=False):
         total = self.fields["total"]
+        # A budget always represents a finite allocation. Never revive an
+        # earlier unlimited cap if a pending budget is later turned off.
+        if active and zero_total(total.text()):
+            total.setText("")
         total.setReadOnly(active)
         self._show_field("total", not active and not self.limits_page)
         self.budget.setVisible(active and not self.limits_page)
@@ -626,8 +665,14 @@ class TradeSetup(QFrame):
             self.budget.seed_range()
         self.budget.edited()
 
-    def set_balances(self, market, *, bid_quote=None):
-        self.budget.set_balances(market, bid_quote=bid_quote)
+    def _fixed_changed(self, checked):
+        self.fields["participation"].setEnabled(not checked)
+        self.labels["participation"].setEnabled(not checked)
+        self.clear_error()
+        self.draft_edited.emit()
+
+    def set_balances(self, market):
+        self.budget.set_balances(market)
 
     def forget_balances(self, *, checked_rules=None):
         """Discard untouched percentage inputs without losing an explicitly applied size."""
@@ -660,7 +705,7 @@ class TradeSetup(QFrame):
     def clear_budget(self):
         # A strategy switch has already changed mode when this slot runs.
         # Don't re-price the old budget using the next strategy's inputs.
-        self.budget.bid_quote = None
+        self.budget.touch = None
         if not self.by_budget.isChecked():
             self.budget.clear_amounts()
             return
@@ -700,11 +745,14 @@ class TradeSetup(QFrame):
                 return None
         free = self.budget.free_balances()
         if mode == "Two-sided range" and free is not None:
-            values["bid_quote"] = self.budget.bid_quote
+            values["bid_quote"] = self.budget.bid_quote()
+        if self.fixed_size.isChecked() and not self.fields["clip"].text().strip():
+            action = "Check balances" if self.simple.isChecked() else "Suggest from balances"
+            return FieldError("clip", f"Enter Max per order or choose {action} for a fixed size.")
         return sizing_issue(mode, values, self.budget.rules, free, budget=active)
 
     @accounting_precision
-    def inventory_issue(self):
+    def limits_issue(self):
         """Explain retained limits without ever widening them on a balance check."""
         held = self.budget.total_firo
         if not isinstance(held, Decimal) or not held.is_finite() or self.budget.free_balances() is None:
@@ -721,24 +769,36 @@ class TradeSetup(QFrame):
                 )
             if mode != "Two-sided range" or self.budget_pending():
                 return None
-            cap = parse_field("total", self.fields["total"].text(), mode)
+            total = parse_field("total", self.fields["total"].text(), mode)
+            cap = total or parse_field("clip", self.fields["clip"].text(), mode)
             fee = parse_field("fee_pct", self.fields["fee_pct"].text(), mode)
             if held - cap * (1 + fee / 100) < low or held + cap > high:
+                basis = "session cap" if total else "order maximum"
                 return FieldError(
                     "max_firo" if held + cap > high else "min_firo",
-                    f"Inventory limits may stop fills before the {number(cap)} FIRO session cap. {review}",
+                    f"Inventory limits may stop fills before the {number(cap)} FIRO {basis}. {review}",
+                )
+            clip = parse_field("clip", self.fields["clip"].text(), mode)
+            upper = parse_field("upper", self.fields["upper"].text(), mode)
+            daily = parse_field("daily_usdt", self.fields["daily_usdt"].text(), mode)
+            pair = 2 * min(cap, clip) * upper
+            if pair > daily:
+                return FieldError(
+                    "daily_usdt",
+                    f"Two full orders at the range ceiling could use up to {number(pair)} USDT. "
+                    f"Daily order value is {number(daily)} USDT. Review Max per order and Limits.",
                 )
         except FieldError:
             pass  # The step checks identify missing or invalid entries.
         return None
 
     def advice(self, step):
-        return self.inventory_issue() if step == "Limits" else self.sizing_issue()
+        return self.limits_issue() if step == "Limits" else self.sizing_issue()
 
     def _show_sizing_note(self):
         issue = None if self.invalid else self.advice("Limits" if self.limits_page else "Strategy")
         if not self.invalid and not issue and self.advanced.isChecked():
-            issue = self.inventory_issue()
+            issue = self.limits_issue()
         self.sizing_note.setText(str(issue) if issue else "")
         self.sizing_note.setVisible(issue is not None)
         if issue:
@@ -791,6 +851,7 @@ class TradeSetup(QFrame):
             )
             self._show_field(name, visible)
         paired = mode == "Two-sided range"
+        self.fixed_size.setVisible(paired and not self.limits_page)
         self.refresh_heading.setVisible(not simple and paired)
         self.inventory_heading.setVisible(not simple and paired)
         self._show_field("spread", paired and simple and not self.limits_page)
@@ -803,6 +864,9 @@ class TradeSetup(QFrame):
             title = "Session cap per side (FIRO)"
         self.labels["total"].setText(title)
         self.fields["total"].setAccessibleName(title)
+        self.fields["total"].setPlaceholderText(
+            "" if mode.startswith("Limit") else "0 = no session cap"
+        )
         price = (
             "Buy ceiling (USDT)"
             if mode == "Buyback"
@@ -826,6 +890,11 @@ class TradeSetup(QFrame):
         values = {name: f.text().strip() for name, f in self.fields.items()}
         for name, default in _DEFAULTS.items():
             values[name] = values[name] or default
+        if self.fixed_size.isChecked():
+            try:
+                parse_field("participation", values["participation"], self.mode.currentData())
+            except FieldError:
+                values["participation"] = _DEFAULTS["participation"]
         return values
 
     def validate_edit(self, name):
@@ -899,7 +968,15 @@ class TradeSetup(QFrame):
                     parse_field(name, data[name], mode)
                 except FieldError as exc:
                     return f"Check Advanced settings. {exc}"
-        parts = [f"Up to {data['participation']}% of the best level"]
+        parts = [
+            "Fixed size · no depth limit"
+            if self.fixed_size.isChecked()
+            else f"Up to {data['participation']}% of the best level"
+        ]
+        if zero_total(data["total"]):
+            parts.append("No session volume cap. Daily limits still apply.")
+            if mode != "Two-sided range":
+                parts.append("Up to Max per order each cycle")
         if mode == "Two-sided range":
             distance = Decimal(data["width"]) / 100
             parts.append(f"{distance:f}% from midpoint")

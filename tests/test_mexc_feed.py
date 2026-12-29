@@ -4,6 +4,7 @@ import json
 import unittest
 from copy import deepcopy
 from decimal import Decimal as D
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -92,6 +93,40 @@ class PublicFeedTests(unittest.TestCase):
         data["lastUpdateId"] = 11
         data["bids"][0][1] = "110"
         return data
+
+    def test_captured_market_accepts_timestamped_snapshot_only_after_a_stream_bridge(self):
+        self.data.update(
+            json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["mexc"]
+        )
+        stamp = self.data["depth"]["timestamp"]
+        self.data["time"]["serverTime"] = stamp - 200
+        seq = self.data["depth"]["lastUpdateId"] + 1
+        delta = change(seq, seq, stamp + 50 - EPOCH)
+        self.drive([(10, ack(DEPTH)), (200, ack(DEALS)), (250, delta)])
+        rules, book = self.events
+        self.assertEqual(rules, Rules(D(".0001"), D(".01"), D(".001"), D(1)))
+        self.assertEqual((book.seq, book.at, book.expires_at), (seq, 250, 2250))
+        self.assertEqual(book.bids[0], (D(".5790"), D("110.22")))
+
+    def test_rejects_malformed_timestamp_or_unrecognized_depth_fields(self):
+        stream = feed._Stream(venues.RULES["MEXC"], EPOCH, {})
+        for bad in (False, None, 0, -1, 1798506620, "1798506620416", 32503680000000):
+            with self.subTest(timestamp=bad), self.assertRaises(ValueError):
+                stream.snapshot(dict(self.data["depth"], timestamp=bad), 200)
+            self.assertIsNone(stream.depth.book)
+        with self.assertRaises(ValueError):
+            stream.snapshot(dict(self.data["depth"], timestamp=EPOCH, unknown=1), 200)
+
+    def test_replaying_timestamped_depth_cannot_renew_a_stale_book(self):
+        stream = feed._Stream(venues.RULES["MEXC"], EPOCH, {})
+        stream.snapshot(self.data["depth"], 200)
+        stream.receive(change(11, 11, 300), 300)
+        current = dict(self.changed_depth(), timestamp=EPOCH + 300)
+        book = stream.snapshot(current, 1300, requested_at=1270)
+        self.assertEqual(book.valid_until, 2300)
+        for stamp in (EPOCH + 300, EPOCH + 5000):
+            with self.assertRaisesRegex(ValueError, "Delayed"):
+                stream.snapshot(dict(current, timestamp=stamp), 2300, requested_at=2270)
 
     def test_pinned_transport_bridge_and_deduplicated_trades(self):
         self.drive(
@@ -466,6 +501,18 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual(list(map(type, self.events)), [Rules, Book, str])
 
     def test_unsupported_symbols_and_invalid_rules_fail_closed(self):
+        for change in (
+            {"code": False},
+            {"code": "0"},
+            {"code": 0.0},
+            {"code": 403},
+            {"code": 0, "msg": "denied"},
+            {"code": 0, "timestamp": None},
+            {"code": 0, "data": "FIROUSDT"},
+            {"code": 0, "data": ["OTHER"]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                feed._rules(dict(self.data["defaultSymbols"], **change), self.data["exchangeInfo"])
         for key, value in [
             ("symbol", "NOTFIRO"),
             ("isSpotTradingAllowed", False),

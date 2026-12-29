@@ -67,10 +67,14 @@ class SessionSummary(QFrame):
         buy = "buy" in plan.sides
         self.venue.setText(f"{plan.venue} · {plan.mode}")
         self.cap_title.setText("Cap per side" if plan.paired else "Buy cap" if buy else "Sell cap")
-        self.cap.setText(f"{number(plan.total)} FIRO")
-        self.amount_title.setText("Max buy incl. fees" if buy else "Full sale at floor before fees")
-        amount = plan.buy_cost(plan.total) if buy else plan.limit * plan.total
-        self.amount.setText(f"{number(amount)} USDT")
+        self.cap.setText("Unlimited" if plan.unlimited else f"{number(plan.total)} FIRO")
+        if plan.unlimited:
+            self.amount_title.setText("Max per order")
+            self.amount.setText(f"{number(plan.clip)} FIRO")
+        else:
+            self.amount_title.setText("Max buy incl. fees" if buy else "Full sale at floor before fees")
+            amount = plan.buy_cost(plan.total) if buy else plan.limit * plan.total
+            self.amount.setText(f"{number(amount)} USDT")
         self.duration.setText(f"{plan.minutes} min")
         self.countdown.clear()
         self.cap.setAccessibleName(f"{self.cap_title.text()} {self.cap.text()}")
@@ -214,13 +218,15 @@ class TradeDashboard(QWidget):
         qty = None if pending else read("total")
         price = read("upper" if pair else "limit")
         fee = read("fee_pct")
-        gross = price * qty if qty and price else None
+        unlimited = qty == 0
+        clip = read("clip") if pair or unlimited else None
+        size = clip if unlimited else qty
+        gross = price * size if size and price else None
         if buy and gross:
             gross = gross * (1 + fee / 100) if fee else None
-        clip = read("clip") if pair else None
         self.metrics[0].display(
             "Session cap · FIRO per side" if pair else "Total FIRO",
-            number(qty),
+            "Unlimited" if unlimited else number(qty),
             "Apply size to set the cap"
             if pair and pending
             else f"Max {number(clip)} FIRO per order"
@@ -228,7 +234,7 @@ class TradeDashboard(QWidget):
             else "",
         )
         self.metrics[1].display(
-            "Max buy · USDT" if buy else "Sale at floor · USDT",
+            ("Max buy · USDT" if buy else "Sale at floor · USDT") + (" per order" if unlimited else ""),
             number(gross),
             "Incl. fee reserve" if buy else "Before fees",
         )
@@ -294,7 +300,11 @@ class TradeDashboard(QWidget):
                         else "Submission may be live"
                     )
             if totals is not None:
-                progress = f"Session {number(totals[side])} / {number(plan.total)} FIRO"
+                progress = (
+                    f"Session {number(totals[side])} FIRO · no session cap"
+                    if plan.unlimited
+                    else f"Session {number(totals[side])} / {number(plan.total)} FIRO"
+                )
                 note = "   ·   ".join(filter(None, (note, progress)))
             tile.display(f"{side.upper()}   /   {status}", value, note)
 
@@ -316,10 +326,17 @@ class TradeDashboard(QWidget):
         if not tickets:
             lines.append("If you confirm, this session can place orders later.")
         if not plan.manual:
-            lines.append(
-                f"Up to {number(plan.clip)} FIRO per order and {number(plan.participation)}% of the best level."
-                + (" Either side can fill alone." if plan.paired else "")
+            size = f"Up to {number(plan.clip)} FIRO per order"
+            size += (
+                " · fixed size ignores depth."
+                if plan.fixed_size
+                else f" and {number(plan.participation)}% of the best level."
             )
+            lines.append(size + (" Either side can fill alone." if plan.paired else ""))
+            if plan.unlimited:
+                lines.append(
+                    "Unlimited session volume. Duration, inventory and daily limits still apply."
+                )
         self.summary.setText("\n".join(lines))
 
     @accounting_precision

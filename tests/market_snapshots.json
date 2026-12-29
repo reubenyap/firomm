@@ -1,0 +1,161 @@
+{
+  "commit": "4a1c007caae699a3882a9ca558d86e5df66e511fa2fbf9baa3b0d1fd8abf1dde",
+  "capture_date_utc": "2026-12-29",
+  "scope": "Public FIRO/USDT samples. First four levels per side, relevant fields only. Rebase the test clock for replay.",
+  "nonkyc": {
+    "market": {
+      "symbol": "FIRO/USDT",
+      "primaryTicker": "FIRO",
+      "priceDecimals": 5,
+      "quantityDecimals": 4,
+      "isActive": true,
+      "isPaused": false,
+      "bestAsk": "0.57343",
+      "bestBid": "0.57028",
+      "minimumQuantity": 0,
+      "maxAllowedPrice": "",
+      "minAllowedPrice": "",
+      "pauseBuys": false,
+      "pauseSells": false,
+      "minQuote": 1,
+      "minQuoteActive": true,
+      "isMinQuoteActive": true,
+      "id": "6436aadc847698141b52f209"
+    },
+    "book": {
+      "marketid": "6436aadc847698141b52f209",
+      "symbol": "FIRO/USDT",
+      "timestamp": 1798506471053,
+      "sequence": "369",
+      "bids": [
+        {"price": "0.57028", "quantity": "2.02760000"},
+        {"price": "0.56914", "quantity": "2.03090000"},
+        {"price": "0.56771", "quantity": "2.04000000"},
+        {"price": "0.56599", "quantity": "2.04930000"}
+      ],
+      "asks": [
+        {"price": "0.57343", "quantity": "2.01720000"},
+        {"price": "0.57453", "quantity": "1.98310000"},
+        {"price": "0.57594", "quantity": "1.98990000"},
+        {"price": "0.57744", "quantity": "1.99620000"}
+      ]
+    },
+    "later_book": {
+      "marketid": "6436aadc847698141b52f209",
+      "symbol": "FIRO/USDT",
+      "timestamp": 1798506669867,
+      "sequence": "379",
+      "bids": [
+        {"price": "0.57209", "quantity": "2.035"},
+        {"price": "0.57028", "quantity": "2.02760000"},
+        {"price": "0.56914", "quantity": "2.03090000"},
+        {"price": "0.56771", "quantity": "2.04000000"}
+      ],
+      "asks": [
+        {"price": "0.57497", "quantity": "2.0188"},
+        {"price": "0.57594", "quantity": "1.98990000"},
+        {"price": "0.57744", "quantity": "1.99620000"},
+        {"price": "0.57914", "quantity": "1.98740000"}
+      ]
+    }
+  },
+  "mexc": {
+    "defaultSymbols": {"data": ["FIROUSDT"], "code": 0, "msg": "success", "timestamp": 1798506219598},
+    "exchangeInfo": {
+      "timezone": "CST",
+      "serverTime": 1798506583476,
+      "rateLimits": [],
+      "exchangeFilters": [],
+      "symbols": [
+        {
+          "symbol": "FIROUSDT",
+          "status": "1",
+          "baseAsset": "FIRO",
+          "baseAssetPrecision": 2,
+          "quoteAsset": "USDT",
+          "quotePrecision": 4,
+          "quoteAssetPrecision": 4,
+          "baseCommissionPrecision": 2,
+          "quoteCommissionPrecision": 4,
+          "orderTypes": ["LIMIT", "MARKET", "LIMIT_MAKER"],
+          "isSpotTradingAllowed": true,
+          "isMarginTradingAllowed": false,
+          "quoteAmountPrecision": "1",
+          "baseSizePrecision": "0.001",
+          "permissions": ["SPOT"],
+          "filters": [
+            {
+              "filterType": "PERCENT_PRICE_BY_SIDE",
+              "bidMultiplierUp": "0.2",
+              "askMultiplierDown": "0.2"
+            }
+          ],
+          "maxQuoteAmount": "2000000",
+          "makerCommission": "0",
+          "takerCommission": "0.0005",
+          "quoteAmountPrecisionMarket": "1",
+          "maxQuoteAmountMarket": "200000",
+          "fullName": "FIRO",
+          "tradeSideType": 1,
+          "contractAddress": "",
+          "conceptPlateIds": [50, 11, 28],
+          "firstOpenTime": 1611194400000,
+          "conceptPlates": ["Main", "Privacy", "ZK"],
+          "st": false
+        }
+      ]
+    },
+    "depth": {
+      "lastUpdateId": 1508864805,
+      "bids": [
+        ["0.5790", "110.22"],
+        ["0.5789", "25.99"],
+        ["0.5775", "8.65"],
+        ["0.5765", "587.92"]
+      ],
+      "asks": [
+        ["0.5835", "12.07"],
+        ["0.5856", "12.75"],
+        ["0.5871", "19.73"],
+        ["0.5872", "1513.52"]
+      ],
+      "timestamp": 1798506620416
+    }
+  },
+  "biconomy": {
+    "symbols": {
+      "code": 0,
+      "message": "Success",
+      "data": [
+        {
+          "symbol": "FIRO_USDT",
+          "baseAsset": "FIRO",
+          "quoteAsset": "USDT",
+          "pricePrecision": 4,
+          "quantityPrecision": 4,
+          "status": 1,
+          "tickSize": "0.0001",
+          "minQuantity": "5",
+          "minQuantityBase": "5",
+          "minQuantityQuote": "5",
+          "limitTakerFee": "0.001",
+          "limitMakerFee": "0.001",
+          "marketTakerFee": "0.001"
+        }
+      ]
+    },
+    "depth": {
+      "code": 0,
+      "message": "Success",
+      "data": {
+        "bids": [["0.53", "10.1"], ["0.5001", "431.4801"], ["0.5", "1080"], ["0.45", "98.555"]],
+        "asks": [
+          ["0.5843", "18.4602"],
+          ["0.5845", "612.4477"],
+          ["0.5847", "630.4177"],
+          ["0.5849", "15.4805"]
+        ]
+      }
+    }
+  }
+}
