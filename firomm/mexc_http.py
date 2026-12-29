@@ -74,17 +74,26 @@ def _budget(weight):
 
 def depth_delay(*, display=False):
     """Return local capacity delay, giving trading and cancellations priority."""
+    needed = _PUBLIC["depth"][1]
+    if display:
+        # Two full public snapshots fit per window. Leave the remaining
+        # capacity for preflight, status, cancellations and fill history.
+        needed += _PUBLIC["defaultSymbols"][1] + _PUBLIC["exchangeInfo"][1] + _PUBLIC["time"][1]
+        return _request_delay(needed, _CAPACITY // 3)
+    return _request_delay(needed, _CAPACITY)
+
+
+def setup_delay():
+    # Preflight costs at most 75 including ticker and selfSymbols.
+    # Leave one more unit for the optional test order.
+    return _request_delay(76, _CAPACITY)
+
+
+def _request_delay(needed, capacity):
     with _lock:
         now = time.monotonic()
         if now < _retry_at:
             raise _paused(now)
-        needed = _PUBLIC["depth"][1]
-        capacity = _CAPACITY
-        if display:
-            # Two full public snapshots fit per window. Leave the remaining
-            # capacity for preflight, status, cancellations and fill history.
-            needed += _PUBLIC["defaultSymbols"][1] + _PUBLIC["exchangeInfo"][1]
-            capacity = _CAPACITY // 3
         for at, weight in reversed(_recent):
             if at <= now - _WINDOW:
                 break

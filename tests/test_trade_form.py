@@ -112,13 +112,29 @@ class TradeFormTests(unittest.TestCase):
             ("loss_usdt", "0"),
         ):
             with self.subTest(key=key, value=value):
-                mode = "Limit buy" if key == "limit" else "Two-sided range"
+                mode = "Limit buy" if key in ("limit", "total") else "Two-sided range"
                 with self.assertRaises(FieldError) as error:
                     plan_values("MEXC", mode, {**self.inputs, key: value})
                 self.assertEqual(error.exception.field, key)
         self.inputs.update(min_firo="50", max_firo="50")
         with self.assertRaisesRegex(FieldError, "Maximum FIRO held"):
             self.plan()
+
+    def test_explicit_zero_is_only_an_automated_session_volume_setting(self):
+        self.inputs["total"] = "0.00"
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                if mode.startswith("Limit"):
+                    with self.assertRaises(FieldError):
+                        self.plan(mode)
+                else:
+                    plan = self.plan(mode, fixed_size=True)
+                    self.assertTrue(plan.unlimited)
+                    self.assertEqual(plan.fixed_size, plan.paired)
+                    self.assertEqual(plan.clip, 5)
+        for name in ("clip", "daily_usdt", "loss_usdt", "minutes", "max_firo"):
+            with self.subTest(name=name), self.assertRaises(FieldError):
+                plan_values("NonKYC", "Two-sided range", {**self.inputs, name: "0"})
 
     def test_only_mexc_diagnostics_can_omit_limits_and_never_stream(self):
         self.assertTrue(self.plan(private_updates=True).private_updates)

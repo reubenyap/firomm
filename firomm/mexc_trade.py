@@ -182,6 +182,7 @@ class Client:
         self._cancelled = cancelled
         self._ready = None
         self.last_depth = None
+        self._clock_at = None
         self._listen_key = None
         self.post_attempted = False
         self.cancel_attempted = False
@@ -240,8 +241,10 @@ class Client:
             raise MexcError("Unexpected MEXC trading response. Verify the order on MEXC.") from None
 
     def _sync(self):
+        requested = time.monotonic()
         self._server = _when(api._get("time", account_time=self._remaining)["serverTime"])
         self._synced = time.monotonic()
+        self._clock_at = requested
 
     def _check_sync(self):
         if not 0 <= self._synced - self._start <= 1:
@@ -407,10 +410,20 @@ class Client:
 
     def _depth(self, rules):
         self._depth_at = time.monotonic()
-        book = Context().run(_book, rules, api._get("depth", account_time=self._depth_time))
+        data = api._get("depth", account_time=self._depth_time)
+        book = Context().run(_book, rules, data)
+        if "timestamp" in data:
+            # Preflight has already sampled the venue clock. Standalone
+            # public reads need their own sample for timestamped responses.
+            if self._clock_at is None or self._depth_at - self._clock_at > 60:
+                self._sync()
+            sampled = self._clock_at + (data["timestamp"] - self._server) / 1000
+            if sampled > time.monotonic() + 0.25:
+                raise MexcError("MEXC depth timestamp is ahead of the exchange clock.")
+            self._depth_at = min(self._depth_at, sampled)
         self._depth_time()
-        # REST has no source timestamp. Compare the complete raw levels before
-        # removing our working orders or truncating depth for the dashboard.
+        # Compare full levels by sequence before removing our working orders.
+        # The optional response timestamp can change even for the same version.
         prior = self.last_depth
         if prior and (book.seq < prior.seq or (book.seq == prior.seq and book != prior)):
             raise MexcError("MEXC depth changed inconsistently. Stop and preview again.")

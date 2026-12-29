@@ -41,6 +41,14 @@ class PartialFill(NonKycError):
     """An expected resting order filled during the account check."""
 
 
+class MissingOrders(NonKycError):
+    """Only expected orders were present, but one or more need a final lookup."""
+
+    def __init__(self, tickets):
+        super().__init__("A NonKYC quote left the open orders list. Checking its final status.")
+        self.tickets = tickets
+
+
 class OperationCanceled(NonKycError):
     """An explicit stop, including expiry of a resting quote."""
 
@@ -281,14 +289,14 @@ class Client:
                 continue
         if conflict:
             raise conflict
-        if (
-            len(rows) != len(active)
-            or matched.keys() != expected.keys()
-            or len(set(matched.values())) != len(active)
-        ):
+        if len(rows) != len(matched) or len(set(matched.values())) != len(rows):
             raise NonKycError("Resolve all other NonKYC FIRO/USDT orders first.")
+        missing = tuple(t for t in active if t.client_id not in matched)
+        if missing:
+            return missing
         if partial:
             raise PartialFill("NonKYC range order partly filled. Check fills.")
+        return ()
 
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
@@ -322,9 +330,11 @@ class Client:
 
             # NonKYC does not advertise an API-key scope lookup. Reject even
             # conditional orders because the venue can allow self-trades.
-            self._check_open(signed("orders"), active)
+            missing = self._check_open(signed("orders"), active)
             if self._signed("triggers") != []:
                 raise NonKycError("Clear existing NonKYC FIRO/USDT orders and triggers first.")
+            if missing:
+                raise MissingOrders(missing)
             account = api._parse(signed("balances"), signed("fees"), [], [], self._clock["serverTime"])
             firo, usdt = (balance[1] or D(0) for balance in account.balances)
             # Held funds remain ours. Pending deposits are unconfirmed and cannot fund a quote.

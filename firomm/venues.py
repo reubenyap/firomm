@@ -29,11 +29,23 @@ _END_MS = 32503680000000  # 3000-01-01 UTC
 _LINE_BYTES = 64 * 1024  # Including the line terminator.
 
 
+def _check_mexc_timestamp(data):
+    # Recent REST responses include an optional UTC millisecond timestamp.
+    if "timestamp" in data:
+        stamp = data["timestamp"]
+        if type(stamp) is not int or not 10**12 <= stamp < _END_MS:
+            raise ValueError("Invalid MEXC response timestamp")
+
+
 def mexc_rules(defaults, info) -> Rules:
+    _check_mexc_timestamp(defaults)
     pairs = {item["symbol"]: item for item in info["symbols"]}
     item = pairs.get("FIROUSDT")
     if not (
-        defaults["code"] == 200
+        type(defaults["code"]) is int
+        and defaults["code"] in (0, 200)
+        and defaults.get("msg", "success") in ("success", "Success")
+        and isinstance(defaults["data"], list)
         and "FIROUSDT" in defaults["data"]
         and item
         and item["status"] == "1"
@@ -248,11 +260,7 @@ class Feed:
 
 
 class Mexc(Feed):
-    """Bridge decoded depth frames at the snapshot's UTC receipt time.
-
-    REST supplies no exchange timestamp. Use local UTC receipt time for
-    every book, including subsequent updates with delayed sendTime values.
-    """
+    """Bridge depth frames by sequence, keeping receipt times on the reader's clock."""
 
     def __init__(self, clock=time.monotonic, *, allow_snapshot=False):
         super().__init__(clock)
@@ -271,7 +279,8 @@ class Mexc(Feed):
         return _book("MEXC", bids, asks, at, last, book)
 
     def _decode(self, frame, at):
-        if set(frame) == {"lastUpdateId", "bids", "asks"}:
+        if isinstance(frame, dict) and frame.keys() - {"timestamp"} == {"lastUpdateId", "bids", "asks"}:
+            _check_mexc_timestamp(frame)
             # REST can race either side of the socket. A different sequence
             # neither confirms our current depth nor repairs a missing delta.
             if self.allow_snapshot and self.book and _integer(frame["lastUpdateId"]) != self.book.seq:

@@ -29,8 +29,7 @@ def _rules(defaults, info):
     # one-sided or unsupported markets before interpreting any depth.
     (row,) = info["symbols"]
     if (
-        not isinstance(defaults["data"], list)
-        or row["baseAsset"] != "FIRO"
+        row["baseAsset"] != "FIRO"
         or row["quoteAsset"] != "USDT"
         or str(row["tradeSideType"]) != "1"
         or not isinstance(row["permissions"], list)
@@ -95,9 +94,17 @@ class _Stream:
 
     def snapshot(self, data, at, *, requested_at=None):
         self.check(at)
-        if not isinstance(data, dict) or set(data) != {"lastUpdateId", "bids", "asks"}:
+        # Only REST snapshots may enter here. The shared decoder checks all fields.
+        if not isinstance(data, dict) or "lastUpdateId" not in data:
             raise ValueError("Invalid depth snapshot")
-        self.snapshot_due = (at if requested_at is None else requested_at) + 1000
+        requested = at if requested_at is None else requested_at
+        self.snapshot_due = requested + 1000
+        if "timestamp" in data:
+            venues._check_mexc_timestamp(data)
+            sampled = data["timestamp"] - self.offset
+            if not -250 <= at - sampled < MAX_FEED_AGE:
+                raise ValueError("Delayed MEXC depth snapshot")
+            requested = min(requested, sampled)
         book = self.depth.ingest(data, at)
         if not book:
             return None
@@ -107,9 +114,8 @@ class _Stream:
         if book.seq == baseline:
             # REST confirmed this exact version. Otherwise ingest applied
             # buffered deltas whose original freshness deadline still applies.
-            # REST supplies no source timestamp. Charge the request's full
-            # round trip to the age of this confirmation.
-            self.expires_at = (at if requested_at is None else requested_at) + MAX_FEED_AGE
+            # Charge the full round trip even if the optional timestamp is newer.
+            self.expires_at = requested + MAX_FEED_AGE
         return self.confirmed(at)
 
     def receive(self, raw, at):

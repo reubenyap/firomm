@@ -43,8 +43,9 @@ class PolicyTests(unittest.TestCase):
     def test_explicit_valid_limits_required(self):
         for bad in ("0", "-1", "NaN", "Infinity", "1e-25", "1e18"):
             for key in ("total", "clip", "fee_pct", "lower", "width", "participation"):
+                plan = MANUAL if (key, bad) == ("total", "0") else RANGE
                 with self.subTest(bad=bad, key=key), self.assertRaises(TradingError):
-                    replace(RANGE, **{key: D(bad)})
+                    replace(plan, **{key: D(bad)})
         for invalid in (
             {"venue": "Unknown"},
             {"mode": "Observe"},

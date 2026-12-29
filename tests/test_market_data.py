@@ -69,6 +69,23 @@ class MarketDataTests(unittest.TestCase):
         self.assertIs(venues.live_rules("MEXC"), before)
         self.assertEqual([w for _, w in mexc_http._recent], [1, 25, 3])
 
+    def test_mexc_timestamped_public_depth_uses_only_the_public_clock(self):
+        symbols, info, depth = self.mexc
+        book = self.fetch(
+            "MEXC", symbols, info, dict(depth, timestamp=EPOCH - 500), {"serverTime": EPOCH}
+        )
+        self.assertEqual(book.valid_until, 113500)
+        self.check_routes(
+            "/api/v3/defaultSymbols",
+            "/api/v3/exchangeInfo?symbol=FIROUSDT",
+            "/api/v3/depth?symbol=FIROUSDT&limit=5000",
+            "/api/v3/time",
+        )
+        with self.assertRaises(ReadError):
+            self.fetch(
+                "MEXC", symbols, info, dict(depth, timestamp=EPOCH - 3000), {"serverTime": EPOCH}
+            )
+
     def test_nonkyc_age_includes_server_delay(self):
         book = self.fetch("NonKYC", TIME, INFO, dict(BOOK, timestamp=EPOCH - 500))
         self.check_routes(

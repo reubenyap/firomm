@@ -215,9 +215,10 @@ class BudgetSetupTests(unittest.TestCase):
         self.assertIn("10 FIRO", d.sizing_note.text())
         self.assertEqual(d.sizing_issue().field, "clip")
         self.assertFalse(d.fields["total"].text())
-        d.fields["clip"].setText("1.66")
-        self.assertIn("minimum of 1.67 FIRO", d.sizing_note.text())
+        # With a checked book, the proposed bid is 0.5445, below the 0.60 ceiling.
         d.fields["clip"].setText("1.67")
+        self.assertIn("minimum of 1.84 FIRO at 0.5445", d.sizing_note.text())
+        d.fields["clip"].setText("1.84")
         self.assertIsNone(d.sizing_issue())
         b.apply.click()
         d.by_budget.click()
