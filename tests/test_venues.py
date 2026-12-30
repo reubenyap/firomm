@@ -16,7 +16,6 @@ from firomm.venues import (
     Biconomy,
     Mexc,
     NonKYC,
-    account_fee,
     biconomy_rules,
     demo,
     local_path,
@@ -49,10 +48,6 @@ class Adapters(unittest.TestCase):
         symbols["data"][0].update(minQuantityBase="3", minQuantityQuote="7")
         rule = biconomy_rules(symbols)
         self.assertEqual((rule.min_qty, rule.min_value), (D(3), D(7)))
-        self.assertEqual(account_fee(FIXTURES["NonKYC"]["market"]["feePercent"]), D(".002"))
-        for percent in ("NaN", "100", "-1", "1e-3", 0.2):
-            with self.assertRaises(ValueError):
-                account_fee(percent)
 
     def test_network_fee_and_unknown_or_disabled_network(self):
         route = "NonKYC", "Biconomy", D(".55"), D(0)

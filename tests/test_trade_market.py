@@ -1,9 +1,11 @@
-"""The public view has no credentials, trading callbacks or background subscription on startup."""
+"""Public prices require venue consent and never need credentials or a trading callback."""
 
 import os
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
@@ -19,6 +21,7 @@ from firomm.live_limits import Exposure
 from firomm.model import Book
 from firomm.reads import ReadError
 from firomm.trade_dashboard import TradeDashboard
+from firomm.trade_presets import preferences, save_preferences
 from firomm.trading import SessionUpdate
 from tests import delete_widgets
 from tests.test_trading import BOOK, MANUAL, price_book
@@ -350,6 +353,242 @@ class MarketPanelTests(unittest.TestCase):
         self.panel.toggle.click()
         self.reader.assert_not_called()
         self.assertFalse(self.panel.timer.isActive())
+
+    def test_auto_prices_require_separate_consent_and_remember_only_that_venue(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+
+        def open_panel(venue):
+            panel = trade_market.MarketPanel(profile)
+            self.addCleanup(panel.close)
+            panel.venue = venue
+            panel.show()
+            self.app.processEvents()
+            return panel
+
+        p = open_panel("NonKYC")
+        self.reader.assert_not_called()
+        self.confirm.return_value = QMessageBox.No
+        p.auto_connect.click()
+        _, _, question, _, default = self.confirm.call_args.args
+        self.assertEqual(default, QMessageBox.No)
+        self.assertIn("NonKYC", question)
+        self.assertIn("startup", question)
+        self.assertNotIn("only to this connection", question)
+        self.assertFalse(p.auto_connect.isChecked() or p.stop)
+        self.assertNotIn("auto_prices", preferences(profile))
+        self.reader.assert_not_called()
+        self.confirm.return_value = QMessageBox.Yes
+        p.auto_connect.click()
+        p.thread.join(2)
+        self.assertEqual(preferences(profile)["auto_prices"], ["NonKYC"])
+        p.hide()
+        self.assertFalse(p.timer.isActive())
+        self.assertFalse(open_panel("MEXC").auto_connect.isChecked())
+        self.reader.assert_called_once()
+        restored = open_panel("NonKYC")
+        restored.thread.join(2)
+        self.assertTrue(restored.auto_connect.isChecked() and restored.timer.isActive())
+        self.assertEqual([call.args[0] for call in self.reader.call_args_list], ["NonKYC"] * 2)
+        self.assertEqual(self.confirm.call_count, 2)
+        restored.toggle.click()
+        self.assertFalse(restored.auto_connect.isChecked() or restored.stop)
+        self.assertNotIn("auto_prices", preferences(profile))
+        self.assertFalse(open_panel("NonKYC").timer.isActive())
+
+    def test_auto_feed_resumes_after_setup_check_but_never_after_explicit_stop(self):
+        p = self.panel
+        p.auto_connect.click()
+        p.thread.join(2)
+        p.hide()
+        p.resume_feed()
+        self.assertFalse(p.timer.isActive())
+        p.show()
+        p.thread.join(2)
+        self.assertTrue(p.timer.isActive())
+        self.assertEqual(self.reader.call_count, 2)
+        p.pause_feed()
+        p.hide()
+        p.show()
+        p.resume_feed()
+        self.assertFalse(p.timer.isActive())
+        self.assertEqual(self.reader.call_count, 2)
+        self.connect()
+        self.assertEqual(self.reader.call_count, 3)
+        self.confirm.assert_called_once()
+        p.auto_connect.click()
+        p.hide()
+        p.show()
+        self.assertFalse(p.auto_connect.isChecked() or p.stop)
+
+    def test_auto_feed_waits_out_cooldown_and_disables_on_refusal(self):
+        p = self.panel
+        self.reader.side_effect = ReadError("wait", status=429, retry_after=59)
+        p.auto_connect.click()
+        p.thread.join(2)
+        p.tick()
+        p.hide()
+        self.advance(30)
+        p.show()
+        self.reader.assert_called_once()
+        self.assertIn("retry in 29s", p.state.text())
+        self.reader.side_effect = ReadError("sensitive detail", status=403)
+        self.advance(60)
+        p.tick()
+        p.thread.join(2)
+        p.tick()
+        self.assertFalse(p.stop or p.auto_connect.isChecked())
+        p.hide()
+        p.show()
+        self.assertEqual(self.reader.call_count, 2)
+        self.assertNotIn("sensitive", p.state.text())
+
+    def test_auto_feed_declines_changed_venue_and_pauses_on_clock_shift(self):
+        p = self.panel
+        self.confirm.side_effect = lambda *_: setattr(p, "venue", "Biconomy") or QMessageBox.Yes
+        p.auto_connect.click()
+        self.assertFalse(p.auto_connect.isChecked() or p.auto_venues or p.stop)
+        self.reader.assert_not_called()
+        self.confirm.side_effect = None
+        p.auto_connect.click()
+        p.thread.join(2)
+        self.clock.time.return_value += 60
+        p.tick()
+        p.resume_feed()
+        self.assertFalse(p.timer.isActive())
+        self.reader.assert_called_once()
+
+    def test_automatic_price_request_never_follows_a_changed_venue(self):
+        p = self.panel
+        p.auto_connect.click()
+        p.thread.join(2)
+        p.venue = "NonKYC"
+        self.advance(5.1)
+        p.tick()
+        self.assertFalse(p.timer.isActive() or p.book)
+        self.reader.assert_called_once()
+
+    def test_unread_prices_are_discarded_but_a_late_refusal_prevents_auto_reconnect(self):
+        p = self.panel
+        p.auto_connect.click()
+        p.thread.join(2)
+        # A setup check interrupts the price view between the worker and GUI ticks.
+        p.hide()
+        self.reader.side_effect = ReadError("refused", status=451)
+        p.show()
+        p.thread.join(2)
+        self.assertIsNone(p.book)
+        self.assertFalse(p.plot.samples or any(self.rules))
+        p.hide()
+        p.show()
+        self.assertFalse(p.auto_connect.isChecked() or p.stop)
+        self.assertEqual(self.reader.call_count, 2)
+
+    def test_opt_out_stops_even_if_the_setting_cannot_be_saved(self):
+        p = self.panel
+        p.profile = Path(self.enterContext(TemporaryDirectory()))
+        p.auto_connect.click()
+        p.thread.join(2)
+        with patch.object(trade_market, "save_price_preference", return_value=False):
+            p.toggle.click()
+        self.assertTrue(p.save_warning.isVisible())
+        p.hide()
+        p.show()
+        self.assertFalse(p.stop or p.auto_connect.isChecked())
+        self.reader.assert_called_once()
+
+    def test_refusal_survives_panel_destruction_and_an_older_display_save(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        self.book = replace(self.book, venue="NonKYC")
+        self.reader.side_effect = ReadError("refused", status=451)
+        p = trade_market.MarketPanel(profile)
+        p.venue = "NonKYC"
+        p.show()
+        self.app.processEvents()
+        p.auto_connect.click()
+        p.thread.join(2)
+        self.assertEqual(p.output.qsize(), 1)
+        # A desk switch can save a GUI snapshot before the queued refusal is seen.
+        old_prefs = {"auto_prices": ["NonKYC"], "chart": 2}
+        self.assertTrue(save_preferences(profile, old_prefs))
+        p.close()
+        p.deleteLater()
+        self.assertNotIn("auto_prices", preferences(profile))
+        again = trade_market.MarketPanel(profile, prefs=old_prefs)
+        self.addCleanup(again.close)
+        again.venue = "NonKYC"
+        again.show()
+        self.app.processEvents()
+        self.assertFalse(again.auto_connect.isChecked() or again.stop)
+        self.reader.assert_called_once()
+        # The operator can explicitly confirm a later authorized connection.
+        self.reader.side_effect = self.read
+        again.auto_connect.click()
+        again.thread.join(2)
+        again.tick()
+        self.assertTrue(again.auto_connect.isChecked() and again.book)
+        self.assertEqual(preferences(profile)["auto_prices"], ["NonKYC"])
+        self.assertEqual(self.confirm.call_count, 2)
+
+    def test_inflight_refusal_retires_auto_connect_after_its_panel_is_deleted(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        ready, release = Event(), Event()
+
+        def refused(venue, cancelled, on_rules):
+            ready.set()
+            release.wait(2)
+            raise ReadError("refused", status=403)
+
+        self.reader.side_effect = refused
+        p = trade_market.MarketPanel(profile)
+        p.venue = "NonKYC"
+        p.show()
+        self.app.processEvents()
+        p.auto_connect.click()
+        worker = p.thread
+        try:
+            self.assertTrue(ready.wait(1))
+            p.close()
+            p.deleteLater()
+            self.app.processEvents()
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertNotIn("auto_prices", preferences(profile))
+        again = trade_market.MarketPanel(profile)
+        self.addCleanup(again.close)
+        again.venue = "NonKYC"
+        again.show()
+        self.app.processEvents()
+        self.assertFalse(again.auto_connect.isChecked() or again.stop)
+        self.reader.assert_called_once()
+
+    def test_supplied_preferences_are_used_without_a_second_disk_read(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        with patch.object(trade_market, "preferences", side_effect=AssertionError):
+            panel = trade_market.MarketPanel(profile, prefs={"auto_prices": ["NonKYC"]})
+        self.addCleanup(panel.close)
+        self.assertEqual(panel.auto_venues, {"NonKYC"})
+
+    def test_new_confirmation_retires_the_processed_refusal_on_the_same_panel(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        p = trade_market.MarketPanel(profile)
+        self.addCleanup(p.close)
+        p.venue = "NonKYC"
+        p.show()
+        self.app.processEvents()
+        self.book = replace(self.book, venue="NonKYC")
+        self.reader.side_effect = ReadError("refused", status=403)
+        p.auto_connect.click()
+        p.thread.join(2)
+        p.tick()
+        self.assertFalse(p.auto_connect.isChecked() or p.stop)
+        self.reader.side_effect = self.read
+        p.auto_connect.click()
+        p.thread.join(2)
+        p.tick()
+        self.assertTrue(p.auto_connect.isChecked() and p.book)
+        self.assertEqual(self.reader.call_count, 2)
+        self.assertEqual(self.confirm.call_count, 2)
 
     def test_instrument_rules_expire_on_a_missed_update(self):
         self.connect()

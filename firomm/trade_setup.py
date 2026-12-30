@@ -29,6 +29,7 @@ from .trade_form import (
     FieldError,
     budget_size,
     field_names,
+    limit_values,
     parse_field,
     sizing_issue,
     strategy_values,
@@ -206,15 +207,20 @@ class BudgetEditor(QWidget):
         self.amounts.setRowVisible(self.inventory, mode not in ("Limit buy", "Buyback"))
         self.refresh()
 
-    def set_balances(self, market):
+    def set_balances(self, market, *, checked_at=None):
         self.expiry.stop()
+        now = time.monotonic()
+        checked = now if checked_at is None else checked_at
+        elapsed = now - checked
+        if not 0 <= elapsed < 60:
+            market = None
         self.balance = None
         self.total_firo = market.total_firo if market is not None else None
         self.touch = (market.bid, market.ask) if market is not None else None
         self.depth = (market.bid_qty, market.ask_qty) if market is not None else None
         if market is not None:
-            self.balance = market.usdt, market.firo, time.monotonic(), time.time()
-            self.expiry.start()
+            self.balance = market.usdt, market.firo, checked, time.time() - elapsed
+            self.expiry.start(max(1, int((60 - elapsed) * 1000)))
         self.shortcuts.setVisible(self.balance is not None)
         self.source.setText(
             f"Free at last check   ·   {number(market.usdt)} USDT   ·   {number(market.firo)} FIRO"
@@ -309,6 +315,8 @@ class BudgetEditor(QWidget):
         """Reprice the draft spread against the most recent checked book."""
         if (
             self.mode != "Two-sided range"
+            # The mode selector changes before the old budget is cleared.
+            or self.mode != self.setup.mode.currentData()
             or not self.rules
             or not self.touch
             or self.free_balances() is None
@@ -675,8 +683,8 @@ class TradeSetup(QFrame):
         self.clear_error()
         self.draft_edited.emit()
 
-    def set_balances(self, market):
-        self.budget.set_balances(market)
+    def set_balances(self, market, *, checked_at=None):
+        self.budget.set_balances(market, checked_at=checked_at)
 
     def forget_balances(self, *, checked_rules=None):
         """Discard untouched percentage inputs without losing an explicitly applied size."""
@@ -703,13 +711,11 @@ class TradeSetup(QFrame):
         # A rejected preview can still supply newer increments. Never extend
         # the lifetime of balance shortcuts from an earlier account check.
         if not self.budget.expiry.isActive():
-            self.budget.expiry.start()
+            self.budget.expiry.start(60_000)
         self.budget.set_rules(rules, from_balance=True)
 
     def clear_budget(self):
-        # A strategy switch has already changed mode when this slot runs.
-        # Don't re-price the old budget using the next strategy's inputs.
-        self.budget.touch = None
+        # The checked book belongs to the venue and expires with the balances.
         if not self.by_budget.isChecked():
             self.budget.clear_amounts()
             return
@@ -798,10 +804,21 @@ class TradeSetup(QFrame):
                     "min_firo" if held < low else "max_firo",
                     f"Total holdings of {number(held)} FIRO are outside your inventory limits. {review}",
                 )
-            if mode in ("Buyback", "Liquidation") or self.budget_pending():
+            if self.budget_pending():
                 return None
             total = parse_field("total", self.fields["total"].text(), mode)
             fee = parse_field("fee_pct", self.fields["fee_pct"].text(), mode)
+            if mode in ("Buyback", "Liquidation"):
+                warning = limit_values(mode, self.values()).paced_warning(
+                    mode,
+                    total,
+                    parse_field("limit", self.fields["limit"].text(), mode),
+                    fee=fee / 100,
+                    held=held,
+                    touch=self.budget.touch,
+                    step=self.budget.rules.step if self.budget.rules else Decimal("1e-12"),
+                )
+                return FieldError(*warning) if warning else None
             if mode in ("Limit buy", "Limit sell"):
                 if mode == "Limit buy" and held + total > high:
                     return FieldError("max_firo", f"A full buy would exceed maximum FIRO. {review}")

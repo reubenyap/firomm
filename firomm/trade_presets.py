@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from threading import RLock
 
 from PySide6.QtWidgets import (
     QComboBox,
@@ -24,6 +25,8 @@ from .venues import local_path
 
 PRESETS = "real-presets.json"
 PREFERENCES = "real-preferences.json"
+_PREFERENCE_LOCK = RLock()
+_REFUSED_PRICES = {}
 
 
 def preferences(profile):
@@ -41,6 +44,16 @@ def preferences(profile):
         prefs["light_theme"] = True
     if raw.get("notify_end") is True:
         prefs["notify_end"] = True
+    venues = raw.get("auto_prices")
+    if (
+        isinstance(venues, list)
+        and 0 < len(venues) <= len(TRADING_VENUES)
+        and all(venue in TRADING_VENUES for venue in venues)
+        and len(set(venues)) == len(venues)
+    ):
+        allowed = [venue for venue in venues if not price_refused(profile, venue)]
+        if allowed:
+            prefs["auto_prices"] = allowed
     rect = raw.get("window")
     if (
         isinstance(rect, list)
@@ -49,6 +62,46 @@ def preferences(profile):
     ):
         prefs["window"] = rect
     return prefs
+
+
+def price_refused(profile, venue):
+    with _PREFERENCE_LOCK:
+        return venue in _REFUSED_PRICES.get(Path(profile) if profile is not None else None, ())
+
+
+def allow_price_feed(profile, venue):
+    """Only a new explicit confirmation can clear an access refusal."""
+    with _PREFERENCE_LOCK:
+        profile = Path(profile)
+        if refused := _REFUSED_PRICES.get(profile):
+            refused.discard(venue)
+            if not refused:
+                del _REFUSED_PRICES[profile]
+
+
+def save_preferences(profile, settings):
+    """Serialize display saves with late public refusals from a closed panel."""
+    with _PREFERENCE_LOCK:
+        settings = dict(settings)
+        settings["auto_prices"] = [
+            venue for venue in settings.get("auto_prices", ()) if not price_refused(profile, venue)
+        ]
+        return write_settings(Path(profile) / PREFERENCES, settings)
+
+
+def save_price_preference(profile, venues):
+    """Save immediately so an explicit disconnect survives an interrupted session."""
+    with _PREFERENCE_LOCK:
+        return save_preferences(profile, {**preferences(profile), "auto_prices": sorted(venues)})
+
+
+def refuse_price_feed(profile, venue):
+    """Remember a refusal before its worker or owning panel can disappear."""
+    if profile is None:
+        return
+    with _PREFERENCE_LOCK:
+        _REFUSED_PRICES.setdefault(Path(profile), set()).add(venue)
+        save_price_preference(profile, preferences(profile).get("auto_prices", ()))
 
 
 def validated(item, venue):
@@ -83,11 +136,15 @@ def import_preset(path, venue):
     return validated(raw["strategy"], venue)
 
 
-def export_preset(path, item):
+def export_preset(path, item, *, omit_target=False):
     path = local_path(Path(path))
     if path.suffix.lower() != ".json":
         raise ValueError
-    data = json.dumps({"version": 1, "strategy": validated(item, item["venue"])}, indent=2)
+    item = validated(item, item["venue"])
+    if omit_target and item["mode"] == "Two-sided range":
+        # Keep the saved strategy intact. A skew has no meaning without its target.
+        item = {**item, "fields": {**item["fields"], "target_firo": "", "skew_bp": ""}}
+    data = json.dumps({"version": 1, "strategy": item}, indent=2)
     # Exclusive create: an export can never replace a profile file or an older export.
     with os.fdopen(
         os.open(path, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600), "w", encoding="utf8"
@@ -137,7 +194,7 @@ class PresetDialog(QDialog):
         box.addWidget(label(f"{venue}   /   Strategy presets", "title"))
         box.addWidget(
             label(
-                "Save this strategy’s numeric settings, including any suggestions on the form. Limits stay with the exchange. Stored locally in plain text. Keep secrets out of preset names.",
+                "Save this strategy’s numeric settings, including suggestions. A suggested inventory target may equal your exact FIRO balance. Other sizes may also reveal holdings. Limits stay with the exchange. Stored locally in plain text. Keep secrets out of preset names.",
                 "muted",
                 wrap=True,
             )
@@ -211,13 +268,22 @@ class PresetDialog(QDialog):
             )
             return
         item = self.selected()
-        lines = [f"{item['mode']}   ·   Current → Preset", ""]
+        current = self.current["fields"] if self.current is not None else None
+        title = "Current → Preset" if current is not None else "Preset"
+        lines = [f"{item['mode']}   ·   {title}", ""]
         for key in field_names(item["mode"]):
-            old = self.current["fields"].get(key) or "—"
             new = item["fields"][key] or "—"
+            old = (current.get(key) or "—") if current is not None else new
             change = f"{old} → {new}" if old != new else new
             lines.append(f"{FIELDS[key]}    {change}")
         self.detail.setPlainText("\n".join(lines))
+
+    def invalidate_current(self):
+        """A setup lock must retire this dialog's copy, including during naming."""
+        self.current = None
+        self.save_button.setEnabled(False)
+        self.compare()
+        self.feedback("Unsaved setup cleared. Review setup and reopen Presets before saving it.")
 
     def feedback(self, text):
         self.notice.setText(text)
@@ -251,6 +317,9 @@ class PresetDialog(QDialog):
         self.commit(updated, name)
 
     def budget_ready(self):
+        if self.current is None:
+            self.feedback("Unsaved setup cleared. Review setup and reopen Presets before saving it.")
+            return False
         if self.budget_pending():
             self.feedback("Apply the budget size in setup before saving.")
             return False
@@ -296,12 +365,32 @@ class PresetDialog(QDialog):
         self.name_item(item)
 
     def write_file(self):
+        item = self.selected()
+        omit_target = False
+        if item["fields"].get("target_firo"):
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("Review strategy before sharing")
+            prompt.setIcon(QMessageBox.Warning)
+            prompt.setText(
+                "The inventory target may equal your exact FIRO balance. "
+                "Other numeric settings can also reveal holdings. Review the file before sharing."
+            )
+            omit = prompt.addButton("Omit target and skew", QMessageBox.AcceptRole)
+            prompt.addButton("Keep complete strategy", QMessageBox.ActionRole)
+            cancel = prompt.addButton(QMessageBox.Cancel)
+            prompt.setDefaultButton(cancel)
+            prompt.exec()
+            clicked = prompt.clickedButton()
+            omit_target = clicked is omit
+            prompt.deleteLater()
+            if clicked in (None, cancel):
+                return
         path, _ = QFileDialog.getSaveFileName(
             self, "Export to a new file", "strategy.json", "Strategy (*.json)"
         )
         if path:
             try:
-                export_preset(path, self.selected())
+                export_preset(path, item, omit_target=omit_target)
                 self.feedback("Exported the selected strategy.")
             except (OSError, ValueError):
                 self.feedback(

@@ -125,13 +125,6 @@ def sweep(levels, qty: D) -> tuple[D, D, D]:
     return value, last, qty
 
 
-def walk(levels, qty: D) -> D:
-    value, _, missing = sweep(levels, qty)
-    if missing:
-        raise ValueError(f"Depth is short by {missing} FIRO")
-    return value
-
-
 def check_book(book: Book, now: int) -> None:
     if not book.healthy or not book.at <= now <= book.valid_until:
         raise ValueError(f"{book.venue} {book.reason or 'stale or disconnected'} ({now - book.at} ms)")

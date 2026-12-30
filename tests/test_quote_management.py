@@ -319,6 +319,41 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIsNone(pending(self.profile))
         self.private.assert_not_called()
 
+    def test_external_cancellation_during_cleanup_stops_after_settling_both_legs(self):
+        for venue in ("NonKYC", "MEXC", "Biconomy"):
+            for trigger in ("age", "opposite fill"):
+                with self.subTest(venue=venue, trigger=trigger), TemporaryDirectory() as directory:
+                    self.now = 0
+                    self.client.reset_mock()
+                    self.client.prices.return_value = price_book(venue=venue)
+                    self.client.query.side_effect = (
+                        (lambda t: report(t, 1) if t.side == "buy" else report(t))
+                        if trigger == "opposite fill"
+                        else report
+                    )
+
+                    def cancel(ticket, trigger=trigger):
+                        # An order already closed at the venue returns before
+                        # any cancellation request. The other leg still needs cleanup.
+                        external = ticket.side == ("buy" if trigger == "age" else "sell")
+                        self.client.cancel_attempted = not external
+                        filled = 1 if trigger == "opposite fill" and ticket.side == "buy" else 0
+                        return report(ticket, filled, terminal=True)
+
+                    self.client.cancel.side_effect = cancel
+                    plan = replace(PAIR, venue=venue, max_age=24)
+                    session = Session(Path(directory), self.entry, plan, self.stop, self.events.append)
+                    with (
+                        patch.dict(trading.CLIENTS, {venue: lambda *args: self.client}),
+                        self.assertRaisesRegex(TradingError, "closed early"),
+                    ):
+                        session.run()
+                    self.assertEqual(self.client.submit.call_count, 2)
+                    self.assertEqual(self.client.cancel.call_count, 2)
+                    self.assertEqual(self.now, 24 if trigger == "age" else 12)
+                    self.assertIsNone(pending(session.profile))
+                    self.assertEqual(session.filled["buy"], trigger == "opposite fill")
+
     def test_undersized_bid_cannot_submit_a_sell_below_target(self):
         self.client.preflight.return_value = replace(BOOK, total_firo=D(99), firo=D(99))
         plan = replace(PAIR, target_firo=D(100), one_sided=True, clip=D("1.83"))

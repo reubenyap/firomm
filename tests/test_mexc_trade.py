@@ -886,15 +886,15 @@ class TradingTests(unittest.TestCase):
 
     def test_damaged_trade_history_retains_distinct_fills_and_forces_a_fresh_lookup(self):
         first, second = trade(), trade(id="fill2")
-        for rows in (
-            [first, second, second],
-            [first, trade(qty="4", quoteQty="2.16")],
-            [trade(qty="4", quoteQty="2.16"), first],
-            [first, second, {}],
-            [first, first, second],
-            [first, trade(id="other", orderId="unrelated"), second],
-            [first, trade(id="oversized", qty="11", quoteQty="5.94"), second],
-            [first, second, *([{}] * 999)],
+        for rows, conflicting_identity in (
+            ([first, second, second], False),
+            ([first, trade(qty="4", quoteQty="2.16")], True),
+            ([trade(qty="4", quoteQty="2.16"), first], True),
+            ([first, second, {}], False),
+            ([first, first, second], False),
+            ([first, trade(id="other", orderId="unrelated"), second], False),
+            ([first, trade(id="oversized", qty="11", quoteQty="5.94"), second], False),
+            ([first, second, *([{}] * 999)], False),
         ):
             with self.subTest(length=len(rows), sample=rows[:3]), TemporaryDirectory() as folder:
                 api._recent.clear()
@@ -921,9 +921,22 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(last_report(profile, BUY), bound)
                 self.orders.append(dict(stale, executedQty="4", cumulativeQuoteQty="2.16"))
                 self.data["myTrades"] = [first, second]
-                resolve(profile, self.entry, "MEXC", cancel=False)
-                self.assertFalse(outstanding(profile))
-                self.assertIn("2.16 USDT gross", history(profile))
+                if conflicting_identity:
+                    # Reusing fill1 for different executions remains unresolved
+                    # even after a later response omits the contradiction.
+                    with self.assertRaisesRegex(TradingError, "Unresolved"):
+                        resolve(profile, self.entry, "MEXC", cancel=False)
+                    self.assertEqual(outstanding(profile), (BUY,))
+                    self.assertEqual(
+                        last_report(profile, BUY),
+                        Report("MEXC123", D(6), False, "Check status", D("3.24")),
+                    )
+                    self.assertNotIn("USDT gross", history(profile))
+                    self.assertFalse(can_verify(profile, BUY))
+                else:
+                    resolve(profile, self.entry, "MEXC", cancel=False)
+                    self.assertFalse(outstanding(profile))
+                    self.assertIn("2.16 USDT gross", history(profile))
                 self.assertFalse(self.writes())
 
     def range_plan(self):
@@ -1653,7 +1666,10 @@ class TradingTests(unittest.TestCase):
             resolve(profile, self.entry, "MEXC", cancel=False)
         self.assertEqual(last_report(profile, BUY).status, "Disputed fill")
         self.orders.append(order(status="PARTIALLY_CANCELED", executedQty="2"))
-        self.data["myTrades"] = [trade()]
+        self.data["myTrades"] = [
+            trade(qty="1", quoteQty="0.54"),
+            trade(id="fill2", qty="1", quoteQty="0.54"),
+        ]
         resolve(profile, self.entry, "MEXC", cancel=False)
         self.assertFalse(outstanding(profile))
 

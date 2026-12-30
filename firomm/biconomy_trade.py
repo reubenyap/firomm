@@ -38,6 +38,7 @@ from .risk import accounting_precision
 
 _HOST = "api.biconomy.com"
 _PAIR = "FIRO_USDT"
+_OPEN_STATUSES = ("NEW", "PARTIALLY_FILLED")
 _PUBLIC = {"time": "time", "symbols": "symbols", "depth": "depth?symbol=FIRO_USDT&limit=100"}
 _lock = Lock()
 _recent = {}
@@ -491,18 +492,25 @@ class Client:
                 reconcile(
                     self._profile, ticket, Report(order_id, filled, False, "Check status", quote, fee)
                 )
-            elif gross or fee or row.get("status") in ("FILLED", "PARTIALLY_FILLED"):
+            else:
                 # Missing or impossible quantity cannot erase independent
                 # totals. Keep a new gross separate from any smaller fill.
+                status = row.get("status")
                 prior = self._known(ticket) if expected is not None else None
-                if not prior or not prior.filled or (gross and gross > (prior.quote or 0)):
+                if (gross or fee or status in ("FILLED", "PARTIALLY_FILLED")) and (
+                    not prior or not prior.filled or (gross and gross > (prior.quote or 0))
+                ):
                     record_identity(
                         self._profile, ticket, order_id, disputed_quote=gross or D(0), disputed_fee=fee
                     )
+                elif prior and prior.terminal and status in _OPEN_STATUSES:
+                    # Matching open status alone contradicts closure. Retain
+                    # the verified fill and let the next check look up this ID.
+                    self._remember(ticket, replace(prior, fee=fee or prior.fee))
                 elif fee and (prior.fee is None or fee > prior.fee):
                     reconcile(self._profile, ticket, replace(prior, fee=fee))
-            elif expected is None:
-                record_identity(self._profile, ticket, order_id)
+                elif expected is None:
+                    record_identity(self._profile, ticket, order_id)
             raise _InvalidTotals("Inconsistent Biconomy order. Verify its status.") from None
 
     def _remember(self, ticket, report):
@@ -557,7 +565,7 @@ class Client:
                 except (_InvalidTotals, TradingError):
                     # Malformed execution fields after exact identity and open
                     # status verification must not prevent the requested cancel.
-                    if self._cancellation and row.get("status") in ("NEW", "PARTIALLY_FILLED"):
+                    if self._cancellation and row.get("status") in _OPEN_STATUSES:
                         self._cancel_once(ticket, prior)
                     raise
                 if report.terminal:

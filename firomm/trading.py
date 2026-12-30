@@ -429,12 +429,49 @@ class Plan:
             raise TradingError("Insufficient available FIRO at the fee ceiling.")
 
 
-class IncompleteSuggestion(TradingError):
+class OrderSizeError(TradingError):
+    """Let setup offer a review of fixed sizing without parsing a message."""
+
+    def __init__(self, message, *, depth_limited=False):
+        super().__init__(message)
+        self.depth_limited = depth_limited
+
+
+class IncompleteSuggestion(OrderSizeError):
     """Keep usable form fields separate from a plan that can be previewed."""
 
-    def __init__(self, message, fields):
-        super().__init__(message)
+    def __init__(self, message, fields, *, depth_limited=False):
+        super().__init__(message, depth_limited=depth_limited)
         self.fields = fields
+
+
+def _size_line(side, qty, price, minimum):
+    return f"\nYour {side} at {price:f} USDT · {qty:f} FIRO · minimum {minimum:f} FIRO"
+
+
+def _depth_line(level, share, depth, needed):
+    return (
+        f"{share.normalize():f}% of the best {level} depth · "
+        f"{depth.normalize():f} FIRO shown, {needed:f} FIRO needed"
+    )
+
+
+def _size_warning(venue, rules, lines, *, depth, paired):
+    minimums = []
+    if rules.min_qty:
+        minimums.append(f"{rules.min_qty.normalize():f} FIRO")
+    if rules.min_value:
+        minimums.append(f"{rules.min_value.normalize():f} USDT")
+    minimum = " and ".join(minimums) or f"{rules.step:f} FIRO"
+    message = [f"{venue} · Minimum per order {minimum}", *lines]
+    if depth:
+        message.append("")
+        message.append(
+            "Wait for more depth or review Fixed size, which ignores depth."
+            if paired
+            else "Wait for more depth and check again."
+        )
+    return "\n".join(message)
 
 
 @accounting_precision
@@ -520,27 +557,25 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
     amounts, depths = [], []
     if buy:
         amounts.append(market.usdt * funds_fraction / (price * (1 + rate)))
-        depths.append(("bid", market.bid_qty, minimum))
+        depths.append(("bid", market.bid_qty, order_price))
     if sell:
         amounts.append(market.firo * funds_fraction / (1 + rate))
-        depths.append(("ask", market.ask_qty, _minimum(rules, ask) if paired else minimum))
+        depths.append(("ask", market.ask_qty, ask if paired else order_price))
     shortfalls = []
     # Only an automatic size suggestion needs the depth allocation on a
     # manual order. The retained quantity must match the proposed limits.
     depth_caps = {}
-    for side, depth, required in () if fixed or manual_total is not None else depths:
+    for side, depth, quote in () if fixed or manual_total is not None else depths:
+        if share <= 0:
+            raise TradingError("Set a depth share above 0% and at most 10%.")
+        required = _minimum(rules, quote)
         available = down(depth * share / 100, rules.step)
         depth_caps[side] = available
         if available < required:
-            shortfalls.append(
-                f"{share:f}% of the best {side} depth allows {available:f} FIRO, "
-                f"below the minimum {required:f} FIRO."
-            )
-    depth_issue = " ".join(shortfalls)
-    if depth_issue:
-        depth_issue += " Wait for more depth."
-        if paired:
-            depth_issue += " Or select Fixed size, then check balances again or enter Max per order."
+            direction = "buy" if side == "bid" else "sell"
+            shortfalls.append(_size_line(direction, available, quote, required))
+            needed = up(required * 100 / share, rules.step)
+            shortfalls.append(_depth_line(side, share, depth, needed))
 
     def incomplete(message):
         return IncompleteSuggestion(message, settings)
@@ -589,8 +624,8 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             advice = f"Review {field}, then try Suggest from balances again."
         raise incomplete(
             f"5% of free funds after fees allows {total:f} FIRO, limited by {asset}. "
-            f"The order minimum {minimum:f} FIRO at {order_price:f} USDT is higher. "
-            + (depth_issue or advice)
+            f"The order minimum {minimum:f} FIRO at {order_price:f} USDT is higher. {advice}"
+            + ("\n" + "\n".join(shortfalls) if shortfalls else "")
         )
     if limits is not None:
         if not limits.min_firo <= held <= limits.max_firo:
@@ -631,8 +666,8 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             )
         if session_cap is None and not unlimited:
             total = min(total, daily_size)
-    if depth_issue and not paired:
-        raise TradingError(depth_issue)
+    if shortfalls and not paired:
+        raise TradingError(_size_warning(venue, rules, shortfalls, depth=True, paired=False))
     # Prefer equal sizes. A thinner ask can qualify below the bid minimum.
     # Plan._slice_size still caps each order by its own side's depth.
     # A fixed quote can cover the venue minimum even at the bottom of the range.
@@ -665,9 +700,13 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             "Reduce Max per order or review Limits.",
             dict(settings, total=ZERO if unlimited else total, **vars(limits)),
         )
-    if depth_issue:
+    if shortfalls:
         settings.update(total=ZERO if unlimited else total, **vars(limits))
-        raise incomplete(depth_issue)
+        raise IncompleteSuggestion(
+            _size_warning(venue, rules, shortfalls, depth=True, paired=True),
+            settings,
+            depth_limited=True,
+        )
     target = held.normalize() if include_target else None
     skew = ZERO
     if target is not None:
@@ -697,10 +736,12 @@ def _zero():
     return {"buy": ZERO, "sell": ZERO}
 
 
-def _slice_errors(plan, market, filled):
+def _slice_error(plan, market, filled):
     """Explain both sides after even a fully released schedule fails to quote."""
     rules = market.rules
     bid, ask = plan._prices(market)
+    details = []
+    depth_limited = False
     for side in plan.sides:
         buy = side == "buy"
         price = bid if buy else ask
@@ -709,19 +750,15 @@ def _slice_errors(plan, market, filled):
         qty = plan._slice_size(market, side, remaining)
         if qty >= minimum or plan._omit_for_inventory(market, side, price):
             continue
-        detail = (
-            f"{plan.venue} {side} at {price:f} USDT would be {qty:f} FIRO, "
-            f"below the {minimum:f} FIRO minimum ({rules.min_qty:f} FIRO and {rules.min_value:f} USDT, "
-            f"step {rules.step:f})."
-        )
+        details.append(_size_line(side, qty, price, minimum))
         if filled[side] and remaining < minimum:
-            detail += f" Check the remaining total of {remaining:f} FIRO."
+            details.append(f"Check the remaining total of {remaining:f} FIRO.")
         room = span = D(1)
         if plan.target_firo is not None:
             room, span = plan._inventory_scale(market, side)
             if room < span:
-                detail += (
-                    f" Inventory sizing applies {room:f}/{span:f} of the order size. "
+                details.append(
+                    f"Inventory sizing applies {room:f}/{span:f} of the order size. "
                     f"Review the {plan.target_firo:f} FIRO target against {market.total_firo:f} held."
                 )
         if room:
@@ -734,19 +771,20 @@ def _slice_errors(plan, market, filled):
                     if not plan.unlimited and plan.total < cap
                     else ""
                 )
-                detail += (
-                    f" Check the {total}order cap of {plan.clip:f} FIRO. "
+                details.append(
+                    f"Check the {total}order cap of {plan.clip:f} FIRO. "
                     f"At least {cap:f} FIRO is needed."
                 )
             level, depth = ("bid", market.bid_qty) if buy else ("ask", market.ask_qty)
             share = depth * plan.participation / 100
             if not plan.fixed_size and share * room < required:
                 needed = up(required * 100 / (room * plan.participation), rules.step)
-                detail += (
-                    f" {plan.participation:f}% of best {level} depth ({depth:f} FIRO) gives "
-                    f"{share:f} FIRO. Wait for {needed:f} FIRO at the best {level}."
-                )
-        yield detail
+                details.append(_depth_line(level, plan.participation, depth, needed))
+                depth_limited = True
+    return OrderSizeError(
+        _size_warning(plan.venue, rules, details, depth=depth_limited, paired=plan.paired),
+        depth_limited=depth_limited and plan.paired,
+    )
 
 
 def _wait_reason(plan, market, filled, elapsed):
@@ -784,7 +822,7 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=No
             # whether even one tradable slice can fit the proposed policy.
             eventual = plan.quotes(market, filled, plan.minutes * 60)
             if not eventual:
-                raise TradingError("\n".join(_slice_errors(plan, market, filled)))
+                raise _slice_error(plan, market, filled)
             if not plan.paired:
                 (ticket,) = eventual
                 minimum = _minimum(market.rules, ticket.price)
@@ -842,6 +880,18 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
         limits.append("Fixed size ignores best-level depth. Either side can fill independently.")
     if risk:
         limits.append(risk.summary(market.bid))
+        warning = risk.limits.paced_warning(
+            plan.mode,
+            plan.total,
+            plan.limit,
+            fee=risk.fee,
+            held=risk.firo,
+            touch=(market.bid, market.ask),
+            step=market.rules.step,
+            used=risk.used,
+        )
+        if warning:
+            limits.append(warning[1])
         if plan.unlimited and orders and not dashboard:
             limits.append(plan.next_cycle_estimate(market, risk))
         if plan.venue == "NonKYC" and live_limits.legacy_nonkyc_fills(profile):
@@ -885,7 +935,10 @@ def setup_preflight(venue, client, control):
         control.notify(f"Waiting for {venue} request capacity. Checking in {ceil(delay)}s.")
         if control.wait(min(1, delay)):
             raise TradingError(f"{venue} check stopped.")
-    return client.preflight()
+    control.checked_at = time.monotonic()
+    market = client.preflight()
+    control.checked_market = market
+    return market
 
 
 def check_key(venue, entry, cancelled, *, trading):
@@ -1070,7 +1123,7 @@ class Session:
         self.deferred_bid = None
         self.rules = None
         self.stream = None
-        self._mexc_client = None
+        self._market_client = None
         self._preview_depth = preview_depth
 
     def _session_deadline(self):
@@ -1114,15 +1167,15 @@ class Session:
             self.notify("Session monitoring failed. Stopping and checking outstanding orders.")
 
     def _client(self, stop):
-        # Keep raw depth continuity across MEXC preflights and price checks.
+        # Keep raw depth continuity across preflights and price checks.
         # Cleanup always uses fresh clients independent of the session stop.
-        if stop is self and self.plan.venue == "MEXC":
-            if self._mexc_client is None:
-                self._mexc_client = _client("MEXC", self.entry, self, self.profile)
+        if stop is self and self.plan.venue in ("MEXC", "NonKYC"):
+            if self._market_client is None:
+                self._market_client = _client(self.plan.venue, self.entry, self, self.profile)
                 # Compare against the raw approved snapshot. The new client
                 # still needs a fresh signed preflight to authorize a write.
-                self._mexc_client.last_depth = self._preview_depth
-            return self._mexc_client
+                self._market_client.last_depth = self._preview_depth
+            return self._market_client
         return _client(self.plan.venue, self.entry, stop, self.profile)
 
     def is_set(self):
@@ -1197,12 +1250,20 @@ class Session:
 
     def _cleanup(self):
         failed = False
+        closed_early = False
         for ticket in tuple(self.active.values()):
             try:
-                self._record(ticket, self._client(Event()).cancel(ticket))
+                client = self._client(Event())
+                report = client.cancel(ticket)
+                closed_early |= (
+                    report.terminal
+                    and report.filled < ticket.qty
+                    and getattr(client, "cancel_attempted", None) is False
+                )
+                self._record(ticket, report)
             except Exception:  # noqa: BLE001 - still cancel the other side
                 failed = True
-        return self._settle_reports(possibly_live=failed or bool(self.active))
+        return self._settle_reports(possibly_live=failed or bool(self.active)), closed_early
 
     def _defer_mark(self, bid, totals=None):
         self.exposure.defer_mark(self.profile, bid, totals)
@@ -1427,7 +1488,7 @@ class Session:
         try:
             return self._run_session()
         finally:
-            self._mexc_client = None
+            self._market_client = None
             self._publish()
 
     def _run_session(self):
@@ -1507,11 +1568,16 @@ class Session:
                 raise
             finally:
                 self.quote_until = None
-                settled = self._cleanup()
+                settled, closed_early = self._cleanup()
                 if self.deferred_bid is not None:
                     self.exposure = self.exposure.after_fills(self.profile)
                     self.exposure.check(self.deferred_bid, profile=self.profile)
                     self.deferred_bid = None
+            if closed_early:
+                raise TradingError(
+                    "Order closed early without a verified full fill. "
+                    "Check the venue before restarting."
+                )
             if change and (not settled or change.totals != (self.exposure.firo, self.exposure.usdt)):
                 raise change
             if missing and not set(missing) <= {
