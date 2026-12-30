@@ -274,7 +274,7 @@ The dashboard shows unresolved buys and sells separately. For potentially live o
 
 Verified executions from an incomplete trade-history response are retained in the real-order journal across retries and restarts. They keep recovery unresolved and remain separate from settled balances, fees and performance until a complete history agrees with all retained evidence. A later shorter or stale response cannot erase an earlier execution. NonKYC's complete per-order history can contain more than 1,000 fills within the existing 2 MiB response limit. Responses beyond the byte limit remain unresolved. MEXC and Biconomy retain their per-page checks.
 
-When records for the same trade ID conflict, **Fill unknown** means the combined quantity cannot be trusted. For a potentially live order the dashboard allows for the entire order to remain open. History leaves the reported quantity blank in the orders CSV. Check the order and individual trades directly on the exchange.
+When records for the same trade ID conflict, **Fill unknown** means the combined quantity cannot be trusted. For a potentially live order the dashboard allows for the entire order to remain open. The orders CSV leaves the reported quantity blank. The fills CSV still lists previously verified trades, which may cover only part of the order. Check the order and individual trades directly on the exchange.
 
 If MEXC temporarily reports a lower commission on an otherwise identical recorded fill, FiroMM keeps the original fee and rejects the stale page. Retry **Check status** once MEXC shows the original commission. A complete matching history is required.
 
