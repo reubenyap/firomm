@@ -16,6 +16,7 @@ from .execution import (
     BookRejected,
     Fill,
     Market,
+    MissingOrders,
     Report,
     Ticket,
     TradeBatch,
@@ -541,8 +542,13 @@ class Client:
                 continue
         if conflict:
             raise conflict
-        if len(rows) != len(active) or verified != expected.keys():
+        if len(rows) != len(verified) or len(expected) != len(active):
             raise MexcError("Resolve all other FIRO/USDT orders on MEXC before trading.")
+        missing = tuple(t for t in active if t.client_id not in verified)
+        if missing:
+            if self._profile is None or not all(last_report(self._profile, t) for t in missing):
+                raise MexcError("Cannot confirm the missing MEXC order identity.")
+            raise MissingOrders(missing)
         if partial:
             raise PartialFill("Range order partly filled during the MEXC check. Check fills.")
 

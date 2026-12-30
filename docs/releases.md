@@ -6,7 +6,7 @@
 2. Check the [Desktop builds run](https://github.com/reubenyap/firomm/actions/workflows/desktop.yml) for the intended commit on `main`. Both platforms must pass the tests and launch a fresh extraction of the packaged app. The Windows job also checks the product name, version and original filename.
 3. Confirm the commit and version before pushing the matching `vX.Y.Z` tag. Team members must use multi-factor authentication on GitHub. Only the maintainer can create version tags. They cannot be moved or deleted. Both packaging jobs reject a tag that differs from the project version.
 
-A version tag starts a new build. The workflow verifies the checksums and confirms that the tag still points to the tested commit before creating a [draft release](https://github.com/reubenyap/firomm/releases). Branch, pull request and manual runs produce workflow artifacts only.
+A version tag starts a new build. The workflow verifies the checksums and confirms that the tag still points to the tested commit before creating a [draft release](https://github.com/reubenyap/firomm/releases). Draft jobs for the same tag run one at a time. The job checks all pages of releases, including drafts, and leaves an existing release for the tag unchanged. A failed lookup stops the job. Branch, pull request and manual runs produce workflow artifacts only.
 
 ## Review and publish
 

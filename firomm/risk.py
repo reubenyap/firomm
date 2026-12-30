@@ -42,6 +42,12 @@ def positive(value) -> bool:
     return isinstance(value, D) and value.is_finite() and value > 0
 
 
+def order_loss(buy, price, qty, bid, fee):
+    """Worst loss at the current bid, without credit for a possible gain."""
+    gain = (bid - price if buy else price - bid) * qty
+    return max(ZERO, max(bid, price) * qty * fee - gain)
+
+
 @dataclass(frozen=True)
 class Fee:
     """A paper fee ceiling. Token fees are covered from cash at a fixed conversion."""

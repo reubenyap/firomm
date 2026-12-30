@@ -14,6 +14,7 @@ from .execution import (
     BookRejected,
     Fill,
     Market,
+    MissingOrders,
     Report,
     Ticket,
     TradeBatch,
@@ -39,14 +40,6 @@ _FILL_LIMIT = 1000
 
 class PartialFill(NonKycError):
     """An expected resting order filled during the account check."""
-
-
-class MissingOrders(NonKycError):
-    """Only expected orders were present, but one or more need a final lookup."""
-
-    def __init__(self, tickets):
-        super().__init__("A NonKYC quote left the open orders list. Checking its final status.")
-        self.tickets = tickets
 
 
 class OperationCanceled(NonKycError):
@@ -334,6 +327,8 @@ class Client:
             if self._signed("triggers") != []:
                 raise NonKycError("Clear existing NonKYC FIRO/USDT orders and triggers first.")
             if missing:
+                if self._profile is None or not all(last_report(self._profile, t) for t in missing):
+                    raise NonKycError("Cannot confirm the missing NonKYC order identity.")
                 raise MissingOrders(missing)
             account = api._parse(signed("balances"), signed("fees"), [], [], self._clock["serverTime"])
             firo, usdt = (balance[1] or D(0) for balance in account.balances)

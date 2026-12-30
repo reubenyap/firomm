@@ -85,6 +85,7 @@ jobs:
     name: Prepare draft release
     needs: checksums
     if: github.event_name == 'push' && github.ref_type == 'tag'
+    concurrency: draft-${{ github.ref }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -101,6 +102,13 @@ jobs:
         run: |
           sha256sum --check --strict SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          # Publishing a manually prepared draft can itself push the tag.
+          # List drafts too, and let an API failure stop the job.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME. Leaving it unchanged."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Firo Market Maker $GITHUB_REF_NAME" \
             --notes "Real trading opens by default. Funded orders on MEXC, NonKYC or an approved Biconomy account require confirmation. This feature is experimental. Built from $GITHUB_SHA. [Download and verify the desktop builds](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#desktop-builds)" \

@@ -73,7 +73,7 @@ def fills(ticket, response):
 
 
 class SuggestionTests(unittest.TestCase):
-    def test_thin_market_snapshots_require_explicit_fixed_size(self):
+    def snapshot_markets(self):
         samples = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())
         n, m, b = (samples[k] for k in ("nonkyc", "mexc", "biconomy"))
         books = [
@@ -89,22 +89,27 @@ class SuggestionTests(unittest.TestCase):
             return D(row[0]), D(row[1])
 
         for venue, book, rules in books:
-            with self.subTest(venue=venue, bid=book["bids"][0]):
-                bid, bid_qty = best(book["bids"][0])
-                ask, ask_qty = best(book["asks"][0])
-                market = Market(
-                    rules,
-                    bid,
-                    ask,
-                    bid_qty,
-                    ask_qty,
-                    D(1000),
-                    D(1000),
-                    D(".002"),
-                    total_firo=D(1000),
-                    total_usdt=D(1000),
-                    server_ms=EPOCH,
-                )
+            bid, bid_qty = best(book["bids"][0])
+            ask, ask_qty = best(book["asks"][0])
+            market = Market(
+                rules,
+                bid,
+                ask,
+                bid_qty,
+                ask_qty,
+                D(1000),
+                D(1000),
+                D(".002"),
+                total_firo=D(1000),
+                total_usdt=D(1000),
+                server_ms=EPOCH,
+            )
+            yield venue, market
+
+    def test_thin_market_snapshots_require_explicit_fixed_size(self):
+        for venue, market in self.snapshot_markets():
+            bid, ask, rules = market.bid, market.ask, market.rules
+            with self.subTest(venue=venue, bid=bid):
                 with self.assertRaisesRegex(trading.IncompleteSuggestion, "Fixed size"):
                     trading.suggest(venue, RANGE.mode, market, entered={"participation": D(10)})
                 plan = trading.suggest(venue, RANGE.mode, market, entered={"fixed_size": True})
@@ -122,6 +127,97 @@ class SuggestionTests(unittest.TestCase):
                     self.assertTrue(all(t.price * t.qty >= rules.min_value for t in orders))
                     with self.assertRaisesRegex(TradingError, "depth"):
                         trading.preview(replace(current, fixed_size=False), market)
+
+    def test_uncapped_inventory_quotes_fund_only_active_sizes_on_captured_books(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        for venue, snapshot in self.snapshot_markets():
+            plan = replace(
+                RANGE,
+                venue=venue,
+                total=D(0),
+                clip=D(20),
+                fixed_size=True,
+                upper=D(".65"),
+                limits=Limits(D(0), D(200), D(100), D(10)),
+                target_firo=D(30),
+            )
+            for held, cash, expected in (
+                (0, 30, [("buy", 20)]),
+                (200, 0, [("sell", 20)]),
+                (15, 30, [("buy", 20), ("sell", 10)]),
+                (115, 7, [("buy", 10), ("sell", 20)]),
+            ):
+                with self.subTest(venue=venue, bid=snapshot.bid, held=held):
+                    book = replace(
+                        snapshot, firo=D(held), total_firo=D(held), usdt=D(cash), total_usdt=D(cash)
+                    )
+                    current = replace(plan, one_sided=len(expected) == 1)
+                    _, orders, _ = trading.preview_details(current, book, profile)
+                    self.assertEqual([(t.side, t.qty) for t in orders], expected)
+                    # The same balances cannot cover a finite cap on both sides.
+                    with self.assertRaisesRegex(TradingError, "Insufficient"):
+                        trading.preview(replace(current, total=plan.clip), book, profile)
+        self.assertFalse(list(profile.iterdir()))
+
+    def test_uncapped_depth_and_fee_checks_use_the_ticket_never_opposite_proceeds(self):
+        plan = replace(RANGE, total=D(0))
+        book = replace(
+            BOOK, bid_qty=D(20), ask_qty=D(30), firo=D("3.006"), usdt=D("1.091178"), fee=D(".001")
+        )
+        orders = plan.quotes(book, {}, 0)
+        self.assertEqual([t.qty for t in orders], [2, 3])
+        for short in (replace(book, firo=D("3.005")), replace(book, usdt=D("1.091177"))):
+            with self.assertRaisesRegex(TradingError, "fee ceiling"):
+                plan.quotes(short, {}, 0)
+
+    def test_unlimited_preview_warns_before_suggested_limits_commit(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        venue, snapshot = next(self.snapshot_markets())
+        market = replace(snapshot, firo=D(100), total_firo=D(100), usdt=D(100), total_usdt=D(100))
+        plan = trading.suggest(
+            venue, RANGE.mode, market, entered={"fixed_size": True, "clip": D(10), "total": D(0)}
+        )
+        with patch.object(trading, "new_id", wraps=trading.new_id) as ids:
+            text, orders, risk = trading.preview_details(plan, market, profile)
+            self.assertEqual(ids.call_count, 2)
+        self.assertEqual(risk.orders, orders)
+        self.assertEqual(plan.limits.daily_usdt, D("12.009"))
+        for side in ("buy", "sell"):
+            self.assertIn(f"After a full {side} → next pair exceeds inventory and daily", text)
+        self.assertIn("midnight UTC", text)
+        self.assertFalse(list(profile.iterdir()))
+        self.assertNotIn("After a full", trading.preview(replace(plan, total=D(10)), market, profile))
+
+    def test_unlimited_preview_recalculates_inventory_sizing_after_each_fill(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        plan = replace(
+            RANGE,
+            total=D(0),
+            target_firo=D(100),
+            one_sided=True,
+            limits=replace(LIMITS, max_firo=D(104), daily_usdt=D("4.4")),
+        )
+        text = trading.preview(plan, BOOK, profile)
+        self.assertIn("After a full buy → next sell fits inventory and daily turnover", text)
+        self.assertIn("After a full sell → next pair exceeds daily turnover", text)
+        text = trading.preview(replace(plan, one_sided=False), BOOK, profile)
+        self.assertIn("After a full buy → no pair", text)
+
+    def test_next_cycle_accounts_for_a_fee_that_changes_the_active_sides(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        plan = replace(
+            RANGE,
+            venue="MEXC",
+            total=D(0),
+            target_firo=D(10),
+            fixed_size=True,
+            one_sided=True,
+            limits=replace(LIMITS, daily_usdt=D(4)),
+        )
+        market = replace(BOOK, firo=D("7.54"), total_firo=D("7.54"))
+        text = trading.preview(plan, market, profile)
+        self.assertIn("With a USDT fee, next pair exceeds daily turnover", text)
+        self.assertIn("With a FIRO fee at the ceiling, next buy fits", text)
 
     def test_zero_session_cap_funds_each_order_and_keeps_all_other_limits(self):
         plan = replace(RANGE, total=D(0), fixed_size=True)
@@ -159,6 +255,27 @@ class SuggestionTests(unittest.TestCase):
         firo=D(50),
         total_firo=D(50),
     )
+
+    def test_suggest_can_fund_the_current_uncapped_bid_below_the_range_ceiling(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        market = replace(self.range_book, usdt=D("10.1"), total_usdt=D("10.1"))
+        inputs = {"total": D(0), "clip": D(10), "fixed_size": True}
+        plan = trading.suggest("MEXC", RANGE.mode, market, entered=inputs)
+        self.assertGreater(plan.buy_cost(plan.clip), market.usdt)
+        _, pair, _ = trading.preview_details(plan, market, profile)
+        self.assertEqual([t.price for t in pair], [D(".99"), D("1.03")])
+        with self.assertRaisesRegex(TradingError, "Free funds"):
+            trading.suggest("MEXC", RANGE.mode, replace(market, usdt=D(9)), entered=inputs)
+
+    def test_typed_sell_needs_free_principal_and_total_inventory_for_fees(self):
+        market = replace(self.range_book, total_firo=D(100))
+        inputs = {"total": D(50), "limit": D("1.02")}
+        plan = trading.suggest("MEXC", "Limit sell", market, entered=inputs)
+        self.assertEqual(plan.limits.min_firo, D("49.95"))
+        trading.preview(plan, market, Path(self.enterContext(TemporaryDirectory())))
+        for changed in (replace(market, total_firo=D(50)), replace(market, firo=D(49))):
+            with self.assertRaisesRegex(TradingError, "Free funds"):
+                trading.suggest("MEXC", "Limit sell", changed, entered=inputs)
 
     def test_every_mode_previews_and_eventually_quotes_within_free_funds_and_depth(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
@@ -277,12 +394,28 @@ class SuggestionTests(unittest.TestCase):
     def test_small_one_way_budgets_give_manual_guidance_without_a_retry_loop(self):
         market = replace(self.range_book, usdt=D(10), firo=D(10))
         for mode in ("Limit buy", "Limit sell", "Buyback", "Liquidation"):
+            entered = {} if mode.startswith("Limit") else {"total": D(2)}
             with (
                 self.subTest(mode=mode),
                 self.assertRaisesRegex(trading.IncompleteSuggestion, "manually") as caught,
             ):
-                trading.suggest("NonKYC", mode, market, entered={"total": D(2)})
+                trading.suggest("NonKYC", mode, market, entered=entered)
             self.assertNotIn("Suggest from balances again", str(caught.exception))
+
+    def test_explicit_manual_size_can_exceed_defaults_but_never_funds_or_saved_limits(self):
+        market = replace(BOOK, bid_qty=D(1), ask_qty=D(1), usdt=D(2), firo=D(2))
+        for mode in ("Limit buy", "Limit sell"):
+            with self.subTest(mode=mode):
+                entered = {"total": D("1.99")}
+                plan = trading.suggest("NonKYC", mode, market, entered=entered)
+                self.assertEqual(plan.total, entered["total"])
+                trading.preview(plan, market)
+                limits = replace(LIMITS, daily_usdt=D("1.05"))
+                with self.assertRaisesRegex(trading.IncompleteSuggestion, "Saved limits"):
+                    trading.suggest("NonKYC", mode, market, limits, entered=entered)
+                for qty in ("1", "1.995", "4"):
+                    with self.assertRaises(trading.IncompleteSuggestion):
+                        trading.suggest("NonKYC", mode, market, entered={"total": D(qty)})
 
     def test_zero_fee_and_zero_firo_allow_buy_with_verified_totals(self):
         market = replace(BOOK, fee=D(0), firo=D(0), total_firo=D(0))
@@ -694,6 +827,42 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.filled, {"buy": 8, "sell": 8})
         self.assertEqual(client.submit.call_count, 4)
         self.assertFalse(outstanding(self.profile))
+
+    def test_uncapped_session_keeps_buying_when_a_fill_removes_the_sell(self):
+        plan = replace(RANGE, total=D(0), fixed_size=True, target_firo=D(10), one_sided=True)
+        client = self.clients[plan.venue].return_value
+        before = replace(BOOK, firo=D(6), total_firo=D(6))
+        cash = BOOK.usdt + D("2.4") * D(".5555")
+        after = replace(BOOK, firo=D("3.6"), total_firo=D("3.6"), usdt=cash, total_usdt=cash)
+        client.preflight.side_effect = [before, before, after]
+        client.query.side_effect = lambda t: (
+            report(t, t.qty, terminal=True) if t.side == "sell" else report(t)
+        )
+
+        def submit(ticket):
+            if client.submit.call_count == 3:
+                self.stop.set()
+            return report(ticket)
+
+        client.submit.side_effect = submit
+        session = self.session(plan)
+        session.run()
+        self.assertEqual(session.filled, {"buy": 0, "sell": D("2.4")})
+        orders = [(c.args[0].side, c.args[0].qty) for c in client.submit.call_args_list]
+        self.assertEqual(orders, [("buy", 4), ("sell", D("2.4")), ("buy", 4)])
+        self.assertFalse(outstanding(self.profile))
+
+    def test_unlimited_preview_counts_existing_turnover_and_only_the_filled_leg(self):
+        client = self.clients["MEXC"].return_value
+        client.submit.side_effect = lambda t: report(t, t.qty, terminal=True)
+        self.session(MANUAL).run()
+        market = replace(BOOK, firo=D(105), total_firo=D(105), usdt=D("97.2"), total_usdt=D("97.2"))
+        plan = replace(RANGE, venue="MEXC", total=D(0), limits=replace(LIMITS, daily_usdt=D("9.4")))
+        text, _, risk = trading.preview_details(plan, market, self.profile)
+        self.assertEqual(risk.used, D("2.8"))
+        # Existing 2.8 plus the 4.4 next pair leaves 2.2 for a fill on either side.
+        self.assertIn("After a full buy → next pair fits inventory and daily turnover", text)
+        self.assertIn("After a full sell → next pair exceeds daily turnover", text)
 
     def test_second_leg_rechecks_changed_depth_and_cleans_up_the_first(self):
         client = self.clients[RANGE.venue].return_value

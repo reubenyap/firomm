@@ -207,6 +207,37 @@ class BudgetSetupTests(unittest.TestCase):
         self.assertEqual(d.values(), before)
         d.check_budget()
 
+    def test_unlimited_advice_uses_current_bid_and_allows_inventory_reductions(self):
+        d = self.setup
+        d.by_budget.click()
+        d.fixed_size.click()
+        d.fields["total"].setText("0")
+        d.fields["clip"].setText("4")
+        d.set_balances(replace(BOOK, usdt=D("2.2")))
+        self.assertIsNone(d.sizing_issue())  # Current buy fits, the ceiling would not.
+        d.fields["target_firo"].setText("10")
+        d.one_sided.setChecked(True)
+        for held, cash in ((0, 7), (200, 0)):
+            d.set_balances(replace(BOOK, total_firo=D(held), firo=D(held), usdt=D(cash)))
+            self.assertIsNone(d.sizing_issue())
+            self.assertIsNone(d.limits_issue())
+        d.set_balances(replace(BOOK, total_firo=D(0), firo=D(0), usdt=D(1)))
+        self.assertIn("USDT free", str(d.sizing_issue()))
+
+    def test_unlimited_free_balance_advice_accounts_for_depth_share(self):
+        d = self.setup
+        d.by_budget.click()
+        d.fields["total"].setText("0")
+        d.fields["clip"].setText("10")
+        d.fields["participation"].setText("5")
+        d.set_balances(replace(BOOK, bid_qty=D(40), ask_qty=D(60), usdt=D("1.1"), firo=D("3.01")))
+        self.assertIsNone(d.sizing_issue())
+        d.fields["participation"].setText("10")
+        self.assertIn("USDT free", str(d.sizing_issue()))
+        d.fields["participation"].setText("5")
+        d.fixed_size.click()
+        self.assertIn("USDT free", str(d.sizing_issue()))
+
     def test_order_cap_advice_checks_candidate_before_applying_and_direct_entries(self):
         d, b = self.setup, self.editor
         b.cash.setText("6.012")

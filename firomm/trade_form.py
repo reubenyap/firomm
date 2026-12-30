@@ -5,7 +5,7 @@ from decimal import Decimal as D
 
 from .execution import TradingError
 from .live_limits import Limits
-from .risk import BP, accounting_precision, up
+from .risk import BP, accounting_precision, down, up
 
 FIELDS = {
     "total": "Total FIRO",
@@ -152,15 +152,25 @@ def sizing_issue(mode, values, rules=None, free=None, *, budget=False):
         return _order_cap_error(mode, total, clip, budget=budget)
     if total == 0:
         total, size_field = clip, "clip"
+        if pair or mode == "Buyback":
+            price = values.get("bid_quote")
     if free is not None and total and values.get("fee_pct"):
         fee = 1 + values["fee_pct"] / 100
         cash, inventory = free
-        if price and (pair or mode in ("Limit buy", "Buyback")) and total * price * fee > cash:
+        buy_size = sell_size = total
+        if rules and values.get("depth"):
+            buy_size, sell_size = (
+                min(total, down(qty * values["participation"] / 100, rules.step))
+                for qty in values["depth"]
+            )
+        buy = mode in ("Limit buy", "Buyback") or (pair and values.get("reduced") != "buy")
+        sell = mode in ("Limit sell", "Liquidation") or (pair and values.get("reduced") != "sell")
+        if buy and price and buy_size * price * fee > cash:
             return FieldError(
                 "cash" if budget else size_field,
                 f"Only {cash:f} USDT free at last check. Reduce the buy size to cover fees.",
             )
-        if (pair or mode in ("Limit sell", "Liquidation")) and total * fee > inventory:
+        if sell and sell_size * fee > inventory:
             if mode == "Limit sell" and total <= inventory:
                 return FieldError(
                     "inventory" if budget else size_field,

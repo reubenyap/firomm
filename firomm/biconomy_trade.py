@@ -19,6 +19,7 @@ from .execution import (
     BookRejected,
     Fill,
     Market,
+    MissingOrders,
     Report,
     Ticket,
     TradeBatch,
@@ -536,8 +537,11 @@ class Client:
                 partial |= bool(report.filled)
         if conflict:
             raise conflict
-        if len(rows) != len(active) or len(matched) != len(active):
+        if len(rows) != len(matched) or len(expected) != len(active):
             raise BiconomyError("Biconomy open orders changed. Check orders and fills.")
+        missing = tuple(t for order_id, t in expected.items() if order_id not in matched)
+        if missing:
+            raise MissingOrders(missing)
         if partial:
             raise PartialFill("Biconomy range order partially filled. Check trades.")
 

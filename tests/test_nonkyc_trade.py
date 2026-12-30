@@ -587,6 +587,76 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertFalse(outstanding(profile))
                 self.assertEqual(len(self.writes()), 3 if race == "after poll" else 1)
 
+    def test_fill_between_open_orders_and_balances_requires_exact_net_settlement(self):
+        snapshot = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"]
+        info, book = snapshot["market"], dict(snapshot["book"], timestamp=EPOCH)
+        bid = dict(NEW, market=info["id"], price="0.56613")
+        resting = dict(RESTING, price=bid["price"])
+        plan = replace(RANGE, total=D(0), clip=D(3), fixed_size=True)
+        for qty, transfer in ((3, 0), (1, 0), (1, 1)):
+            with self.subTest(qty=qty, transfer=transfer), TemporaryDirectory() as folder:
+                profile, stop = Path(folder), Event()
+                gross = D(bid["price"]) * qty
+                fee = gross * D(".002")
+                updated = [
+                    dict(BALANCES[0], available=str(30 + qty)),
+                    dict(BALANCES[1], available=str(50 - gross - fee + transfer)),
+                ]
+                trade_row = dict(
+                    TRADE,
+                    quantity=str(qty),
+                    price=bid["price"],
+                    fee=str(fee),
+                    totalWithFee=str(gross + fee),
+                )
+                partial = dict(ORDER, price=bid["price"])
+                closed = (
+                    dict(FILLED, price=bid["price"])
+                    if qty == 3
+                    else dict(partial, status="Cancelled", isActive=False)
+                )
+                retry = dict(bid, id="replacement", userProvidedId="FD" + "c" * 24)
+                lookup = dict(retry, market=ORDER["market"])
+                self.replies(
+                    *(TIME, info, [], [], BALANCES, FEES, book, bid),
+                    *(TIME, info, [resting], [], updated, FEES, book),
+                    TIME,
+                    *([partial, ACK] if qty == 1 else []),
+                    closed,
+                    TIME,
+                    dict(closed, trades=[trade_row]),
+                    *(TIME, info, book),
+                    *(TIME, info, [], [], updated, FEES, book, retry),
+                    TIME,
+                    lookup,
+                    dict(ACK, id=retry["id"]),
+                    dict(lookup, status="Cancelled", isActive=False),
+                )
+
+                def notify(_, root=profile, cancel=stop, new_id=retry["userProvidedId"]):
+                    if any(t.client_id == new_id for t in outstanding(root)):
+                        cancel.set()
+
+                session = trading.Session(profile, self.entry, plan, stop, notify)
+                ids = [BUY.client_id, SELL.client_id, retry["userProvidedId"], "FD" + "d" * 24]
+                with (
+                    patch.object(trading, "new_id", side_effect=ids),
+                    patch.object(Event, "wait", side_effect=lambda _: api._recent.clear()),
+                ):
+                    if transfer:
+                        with self.assertRaisesRegex(TradingError, "balances changed"):
+                            session.run()
+                    else:
+                        session.run()
+                creates = [
+                    json.loads(c.kwargs["body"])["side"]
+                    for c in self.writes()
+                    if c.args[1].endswith("/createorder")
+                ]
+                self.assertEqual(creates, ["buy"] if transfer else ["buy", "buy"])
+                self.assertEqual(session.filled["buy"], qty)
+                self.assertFalse(outstanding(profile))
+
     def test_unrelated_orders_and_triggers_do_not_count_as_missing_quotes(self):
         for orders, triggers in (([dict(RESTING, userProvidedId="other")], []), ([], [{}])):
             self.ready(orders=orders, triggers=triggers)

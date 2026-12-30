@@ -13,6 +13,7 @@ from .execution import (
     Fill,
     Ledger,
     Market,
+    MissingOrders,
     Report,
     Ticket,
     TradingError,
@@ -309,11 +310,8 @@ class Plan:
         duration = 60 * self.minutes
         return self.total * min(int(elapsed) + CYCLE, duration) / duration
 
-    @accounting_precision
-    def quotes(self, market, filled, elapsed):
-        """Use a book excluding our quotes and balances before our own reservations."""
-        self.check(market)
-        self.cover(market, filled)
+    def _levels(self, market, filled, elapsed):
+        """Size active sides without reserving funds or creating order IDs."""
         rules = market.rules
         bid, ask = self._prices(market)
         result = []
@@ -326,12 +324,60 @@ class Plan:
                     if self._omit_for_inventory(market, side, price):
                         continue
                     return ()
+            result.append((side, price, qty))
+        return tuple(result)
+
+    @accounting_precision
+    def quotes(self, market, filled, elapsed):
+        """Use a book excluding our quotes and balances before our own reservations."""
+        self.check(market)
+        # A finite plan must cover all remaining volume. With no volume cap,
+        # check_order funds each actual ticket independently at the fee ceiling.
+        if not self.unlimited:
+            self.cover(market, filled)
+        result = []
+        for side, price, qty in self._levels(market, filled, elapsed):
             ticket = Ticket(
                 self.venue, side, price, qty, new_id(), self.venue == "MEXC" and not self.manual
             )
             self.check_order(ticket, market)
             result.append(ticket)
         return tuple(result)
+
+    @accounting_precision
+    def next_cycle_estimate(self, market, risk):
+        """Reprice after each possible first fill, without reserving orders or writing a policy."""
+
+        def outcome(held, used):
+            try:
+                levels = self._levels(replace(market, total_firo=held), _zero(), 0)
+            except TradingError:
+                return "no quote fits the price range."
+            if not levels:
+                return "no pair meets the order minimums."
+            inventory, daily = risk.limits.capacity(levels, held=held, used=used, fee=risk.fee)
+            order = "next pair" if len(levels) == 2 else f"next {levels[0][0]}"
+            if inventory and daily:
+                return order + " fits inventory and daily turnover limits."
+            blocked = " and ".join(
+                name for name, ok in (("inventory", inventory), ("daily turnover", daily)) if not ok
+            )
+            return order + f" exceeds {blocked} limits."
+
+        lines = ["Estimated next cycle at this book, including fee reserves"]
+        for ticket in risk.orders:
+            held = risk.firo + (ticket.qty if ticket.side == "buy" else -ticket.qty)
+            used = risk.used + ticket.price * ticket.qty
+            result = outcome(held, used)
+            # An inventory target can change which orders qualify if the fee
+            # comes out of FIRO. NonKYC settlement requires USDT fees.
+            if self.venue != "NonKYC":
+                with_fee = outcome(held - ticket.qty * risk.fee, used)
+                if with_fee != result:
+                    result = f"With a USDT fee, {result} With a FIRO fee at the ceiling, {with_fee}"
+            lines.append(f"After a full {ticket.side} → {result}")
+        lines.append("Once set, you can only tighten these limits until midnight UTC.")
+        return "\n".join(lines)
 
     @accounting_precision
     def retain(self, market, filled, pair, *, bid_only=False):
@@ -402,9 +448,11 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         raise TradingError("The reported fee exceeds 1%. Check the exchange fee schedule.")
     paired = mode == "Two-sided range"
     entered = entered or {}
+    manual = mode in ("Limit buy", "Limit sell")
+    manual_total = entered.get("total") if manual else None
     fixed = paired and entered.get("fixed_size", False)
     include_target = paired and include_target and not fixed
-    unlimited = mode not in ("Limit buy", "Limit sell") and entered.get("total") == ZERO
+    unlimited = not manual and entered.get("total") == ZERO
     session_cap = entered.get("total") if paired and not unlimited else None
     reported_pct = market.fee * 100
     fee_pct = entered.get("fee_pct")
@@ -418,16 +466,25 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             f"of {fee_pct:f}%. Review the maximum fee before sizing orders."
         )
     rate = fee_pct / 100
-    manual = mode in ("Limit buy", "Limit sell")
     minutes = 5 if manual else 10
     share = entered.get("participation", D(5))
     funds_fraction = D(".05")
     buy = paired or mode in ("Limit buy", "Buyback")
     sell = paired or not buy
     limit = market.bid if buy else market.ask
+    if not paired:
+        limit = entered.get("limit", limit)
+        if not amount(limit) or limit % rules.tick:
+            raise TradingError(f"Set the limit price in multiples of {rules.tick:f} USDT.")
     ask = market.ask
     lower = upper = width = ZERO
     settings = {}
+    if manual and "budget" in entered:
+        # Use whole exchange steps, just as Apply size does. Returning price
+        # and fee even on a shortfall keeps the calculator up to date.
+        settings = {"minutes": minutes, "fee_pct": fee_pct, "limit": limit}
+        step_cost = rules.step * (limit if buy else 1) * (1 + rate)
+        manual_total = (entered["budget"] // step_cost) * rules.step
     if paired:
         if include_target and held.normalize().as_tuple().exponent < -12:
             raise TradingError("The FIRO total exceeds 12 decimal places. Set a target manually.")
@@ -454,7 +511,12 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
     # The total must cover the higher minimum at the lower-priced quote.
     price = upper if paired else limit
     turnover = 2 * upper if paired else limit
-    minimum = _minimum(rules, limit)
+    order_price = limit
+    if mode == "Liquidation":
+        order_price = turnover = max(limit, market.ask)
+    elif mode == "Buyback":
+        order_price = min(limit, market.bid)
+    minimum = _minimum(rules, order_price)
     amounts, depths = [], []
     if buy:
         amounts.append(market.usdt * funds_fraction / (price * (1 + rate)))
@@ -463,10 +525,12 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         amounts.append(market.firo * funds_fraction / (1 + rate))
         depths.append(("ask", market.ask_qty, _minimum(rules, ask) if paired else minimum))
     shortfalls = []
-    common = None
-    for side, depth, required in () if fixed else depths:
+    # Only an automatic size suggestion needs the depth allocation on a
+    # manual order. The retained quantity must match the proposed limits.
+    depth_caps = {}
+    for side, depth, required in () if fixed or manual_total is not None else depths:
         available = down(depth * share / 100, rules.step)
-        common = available if common is None else min(common, available)
+        depth_caps[side] = available
         if available < required:
             shortfalls.append(
                 f"{share:f}% of the best {side} depth allows {available:f} FIRO, "
@@ -482,17 +546,30 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         return IncompleteSuggestion(message, settings)
 
     total = down(min(amounts), rules.step)
-    if unlimited and (order_cap := entered.get("clip")):
-        if order_cap % rules.step or order_cap < minimum:
+    order_cap = entered.get("clip") if unlimited else manual_total
+    if order_cap is not None:
+        label = "Order size" if manual else "Max per order"
+        if not amount(order_cap) or order_cap % rules.step or order_cap < minimum:
             raise incomplete(
-                f"Max per order must be at least {minimum:f} FIRO in steps of {rules.step:f}."
+                f"{label} must be at least {minimum:f} FIRO at {order_price:f} USDT, "
+                f"in steps of {rules.step:f} FIRO."
             )
-        if (buy and order_cap * price * (1 + rate) > market.usdt) or (
-            sell and order_cap * (1 + rate) > market.firo
+        # Check the actual quote. Finite strategies also fund the remaining
+        # volume at the ceiling before an order can be submitted.
+        bid_size = min(order_cap, depth_caps.get("bid", order_cap))
+        ask_size = min(order_cap, depth_caps.get("ask", order_cap))
+        sell_reserve = ask_size * (1 + rate)
+        if (buy and bid_size * order_price * (1 + rate) > market.usdt) or (
+            sell and (ask_size > market.firo or sell_reserve > (held if manual else market.firo))
         ):
-            raise incomplete("Free funds cannot cover the order maximum with fees.")
-        # Size initial suggested limits from available funds or an explicit order size.
-        total = max(total, order_cap)
+            if paired:
+                raise incomplete(
+                    "Free funds cannot cover both full-size orders with fees. "
+                    "If inventory sizing reduces or omits an order, Preview checks the actual sizes."
+                )
+            raise incomplete("Free funds cannot cover the entered order with fees.")
+        # A manual order has an exact size. An uncapped session can fund more than one.
+        total = order_cap if manual else max(total, order_cap)
     if paired and session_cap is not None:
         # An operator can explicitly choose a size instead of the 5% default.
         # Never increase it to meet a minimum or rely on either order filling first.
@@ -512,7 +589,7 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             advice = f"Review {field}, then try Suggest from balances again."
         raise incomplete(
             f"5% of free funds after fees allows {total:f} FIRO, limited by {asset}. "
-            f"The order minimum {minimum:f} FIRO at {limit:f} USDT is higher. "
+            f"The order minimum {minimum:f} FIRO at {order_price:f} USDT is higher. "
             + (depth_issue or advice)
         )
     if limits is not None:
@@ -559,19 +636,25 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
     # Prefer equal sizes. A thinner ask can qualify below the bid minimum.
     # Plan._slice_size still caps each order by its own side's depth.
     # A fixed quote can cover the venue minimum even at the bottom of the range.
+    common = min(depth_caps.values(), default=total)
     clip = min(total, _minimum(rules, lower) if fixed else max(minimum, common))
     if daily is not None:
         clip = min(clip, daily_size)
     if manual:
+        if manual_total is not None and clip < manual_total:
+            raise incomplete(
+                f"Saved limits allow at most {clip:f} FIRO for this order. "
+                f"Review the entered amount of {manual_total:f} FIRO."
+            )
         total = clip
     elif (cap := entered.get("clip")) and minimum <= cap <= total and not cap % rules.step:
         # A smaller manual cap can make an otherwise oversized quote eligible.
-        clip = cap if fixed else min(clip, cap)
+        clip = cap if fixed or unlimited else min(clip, cap)
     unit = D("1e-12")
     if limits is None:
         # Preserve sub-cent limits on small accounts within the form's precision.
         limits = live_limits.Limits(
-            down(held - (total * (1 + rate) if sell else ZERO), unit).normalize(),
+            down(max(ZERO, held - (total * (1 + rate) if sell else ZERO)), unit).normalize(),
             up(held + (total if buy else ZERO), unit).normalize(),
             daily if daily is not None else up(total * turnover, unit).normalize(),
             up((cash + held * market.bid) / 100, unit).normalize(),
@@ -759,6 +842,8 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
         limits.append("Fixed size ignores best-level depth. Either side can fill independently.")
     if risk:
         limits.append(risk.summary(market.bid))
+        if plan.unlimited and orders and not dashboard:
+            limits.append(plan.next_cycle_estimate(market, risk))
         if plan.venue == "NonKYC" and live_limits.legacy_nonkyc_fills(profile):
             limits.append(
                 "Older NonKYC fills lack timestamps and are excluded from daily turnover. "
@@ -949,6 +1034,19 @@ class SessionUpdate:
     settled: tuple[tuple[str, Fill], ...] = ()
 
 
+_CANCELED = (
+    mexc_trade.OperationCanceled,
+    nonkyc_trade.OperationCanceled,
+    biconomy_trade.OperationCanceled,
+)
+
+
+class _BalanceChange(TradingError):
+    def __init__(self, venue, totals):
+        super().__init__(f"{venue} balances changed while quoting. Check fills and transfers.")
+        self.totals = totals
+
+
 class Session:
     """Single-use real order loop. Stop requests interrupt reads, never cleanup."""
 
@@ -1056,10 +1154,7 @@ class Session:
             until = min(until, self.quote_until)
         # Coalesce bursts into at most one extra status pass. A stream cannot
         # postpone normal polling, spend cancellation capacity or skip cooldown.
-        watch = self.stream and (
-            len(self.active) == len(self.plan.sides) or (self.active and self.quote_until is None)
-        )
-        while watch and not self.is_set() and now < until:
+        while self.stream and self.active and not self.is_set() and now < until:
             if self.stream.changed.is_set() and can_poll_orders(len(self.active)):
                 if not self._early_check():
                     return False
@@ -1070,7 +1165,7 @@ class Session:
         if self.stop.wait(max(0, until - time.monotonic())):
             return False
         if self.quote_until is not None and time.monotonic() >= self.quote_until:
-            self.notify("Maximum quote age reached. Canceling the pair.")
+            self.notify("Quote lifetime reached. Canceling remaining orders.")
             return False
         return not self.is_set()
 
@@ -1174,7 +1269,7 @@ class Session:
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
                 self._publish()
             if self.active and not self.is_set():
-                if self.quote_until is not None:
+                if len(self.active) == 2:
                     if not self._retain_pair():
                         return
                 else:
@@ -1205,9 +1300,8 @@ class Session:
             # The account and open-orders responses may straddle a fill.
             # Value the actual position after cancellation, even on restart.
             self._defer_mark(market.bid, totals)
-            raise TradingError(
-                f"{self.plan.venue} balances changed while quoting. Check fills and transfers."
-            )
+            self.plan.check(market)
+            raise _BalanceChange(self.plan.venue, totals)
         if self.on_update is not None:
             self._market = market
             self._checked_at = start
@@ -1248,8 +1342,6 @@ class Session:
             return
         alone = self.plan.paired and len(orders) == 1
         if alone:
-            # ponytail: replaced every cycle like a scheduled slice. Keep it in the
-            # queue once the exchange clients accept one resting range order.
             self.notify(
                 f"Inventory sizing left no {'sell' if orders[0].side == 'buy' else 'buy'}. "
                 f"Quoting only the {orders[0].side} toward the target."
@@ -1299,8 +1391,11 @@ class Session:
             if self.is_set():
                 mark_unsent(self.profile, ticket)
                 return
-            if self.plan.paired and not self.active and not alone:
-                self.quote_until = time.monotonic() + self.plan.max_age
+            if self.plan.paired and not self.active:
+                # A lone order rests for two intervals including submission and
+                # polling time. Only a complete pair can pass a retention check.
+                lifetime = min(2 * INTERVAL, self.plan.max_age) if alone else self.plan.max_age
+                self.quote_until = time.monotonic() + lifetime
             self.active[ticket.client_id] = ticket
             try:
                 result = client.submit(ticket)
@@ -1353,6 +1448,20 @@ class Session:
         return result
 
     def _run(self):
+        try:
+            reason = self._run_cycles()
+        except _CANCELED:
+            # A request can straddle expiry even on the final settled price
+            # check. Cleanup and settlement errors must still take precedence.
+            if self.stop.is_set() or time.monotonic() < self._session_deadline():
+                raise
+            reason = ""
+        summary = (
+            f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
+        )
+        return f"{summary} {reason}" if reason else summary
+
+    def _run_cycles(self):
         reason = ""
         while not self.is_set():
             # A quick confirmation can share NonKYC's ten-second window with
@@ -1362,9 +1471,16 @@ class Session:
                 if delay and not self._wait(delay):
                     break
             missing = ()
+            change = None
             try:
                 self._cycle()
-            except nonkyc_trade.MissingOrders as exc:
+            except _BalanceChange as exc:
+                # Only NonKYC reads balances AFTER checking open orders.
+                # A fill between those calls can explain the entire difference.
+                if self.plan.venue != "NonKYC":
+                    raise
+                change = exc
+            except MissingOrders as exc:
                 # A full fill can race the ask preflight or a resting-pair check.
                 # Cleanup looks up each exact ticket before canceling any remainder.
                 missing = exc.tickets
@@ -1373,16 +1489,12 @@ class Session:
                 # The open-orders snapshot verified the entire expected set.
                 # Any conflicting status or identity still stops the session.
                 self.notify("Range fill confirmed. Canceling remaining orders.")
-            except (
-                mexc_trade.OperationCanceled,
-                nonkyc_trade.OperationCanceled,
-                biconomy_trade.OperationCanceled,
-            ):
+            except _CANCELED:
                 # Age can expire during a signed check, not just while waiting.
                 # Cleanup must confirm both orders before a new cycle can start.
                 if self.quote_until is None or time.monotonic() < self.quote_until:
                     raise
-                self.notify("Maximum quote age reached. Canceling the pair.")
+                self.notify("Quote lifetime reached. Canceling remaining orders.")
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -1397,19 +1509,22 @@ class Session:
                 self.quote_until = None
                 settled = self._cleanup()
                 if self.deferred_bid is not None:
-                    self.exposure.after_fills(self.profile).check(
-                        self.deferred_bid, profile=self.profile
-                    )
+                    self.exposure = self.exposure.after_fills(self.profile)
+                    self.exposure.check(self.deferred_bid, profile=self.profile)
+                    self.deferred_bid = None
+            if change and (not settled or change.totals != (self.exposure.firo, self.exposure.usdt)):
+                raise change
             if missing and not set(missing) <= {
                 t for t, report in settled if report.terminal and report.filled == t.qty
             }:
                 raise TradingError(
-                    "A NonKYC quote closed without a verified full fill. Check the order history."
+                    f"A {self.plan.venue} quote closed without a verified full fill. Check the order history."
                 )
             if settled and self.plan.paired and not self.is_set():
                 # Both cancellations and all fills are final. Revalue the
                 # settled balances without subtracting either closed order.
-                self.exposure = self.exposure.after_fills(self.profile)
+                if change is None:
+                    self.exposure = self.exposure.after_fills(self.profile)
                 self._publish()
                 delay = 0
                 if self.plan.venue == "MEXC":
@@ -1426,7 +1541,4 @@ class Session:
                 break
             if not self._wait():
                 break
-        summary = (
-            f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
-        )
-        return f"{summary} {reason}" if reason else summary
+        return reason

@@ -23,14 +23,17 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
-**New in 0.13.2**
+**New in 0.13.3**
+
+* **Unlimited** previews now show whether the next orders would fit your inventory and daily turnover limits after either first order fills. Check those estimates before confirming. A zero session cap leaves all other limits in force.
+* The desk can keep quoting after a verified fill during an order check. It reconciles the fill and fees, checks balances and reviews the market again before placing a replacement. Unexplained changes still stop the session.
+* For **Limit buy** and **Limit sell**, suggestions use your price and quantity to estimate inventory and daily turnover limits. If a change to the spread, price or fee invalidates a budget, review the new amount and choose **Apply size** again.
+
+**Also in the 0.13 series**
 
 * In **Simple → Provide liquidity**, [check balances](docs/operator.md#suggested-settings) to fill missing settings and limits. Rechecking uses the session size you typed or applied. Choose **Suggest from balances** to refresh untouched estimates.
 * The desk now explains when the order minimum, available depth, fee ceiling or inventory limits conflict with your draft. Scheduled purchases and sales also handle exact quantity increments correctly.
 * MEXC checks both proposed orders against known price and value limits before submitting the first. It checks again before sending the second. Either order can still fill independently.
-
-**Also in the 0.13 series**
-
 * The Real and Paper desks share a Firo theme, a mode selector and a stop control in the upper right. Choose the sun or moon to switch between light and dark.
 * Follow **Strategy → Limits → Review** in Simple. Before typing the confirmation, check **Whole session** for the full cap, duration and maximum buy including fees. These limits stay visible while you scroll through the first proposed orders.
 * The market view uses the available window width and shows when stale prices will refresh or a failed request will retry. You can still type prices while chart editing is paused.
@@ -45,7 +48,7 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 For **Simple → Provide liquidity**, choose **Check balances** to fill blank settings and review the limits. A positive session cap applies separately to buys and sells. On thin books, select **Fixed size** and check balances again to suggest an order size without the depth cap. Either side can fill on its own. [Size from budget](docs/operator.md#size-from-budget) uses both a USDT buy budget and a FIRO sell inventory because either order can fill first.
 
-**Optional uncapped sessions.** For Provide liquidity, Buyback or Liquidation, enter **0** as the direct FIRO total to remove the cumulative session cap. Each cycle can place up to **Max per order** immediately. Duration, price, available funds, inventory, daily turnover and loss limits still apply. Budgets always produce a finite total. [Review the sizing options](docs/operator.md#session-volume-and-thin-markets) before confirming.
+**Optional uncapped sessions.** For Provide liquidity, Buyback or Liquidation, enter **0** as the direct FIRO total to remove the cumulative session cap. Each cycle can place up to **Max per order** immediately. Duration, price, available funds, inventory, daily turnover and loss limits still apply. Review shows whether the next orders would fit the inventory and daily turnover limits after either first order fills. Budgets always produce a finite total. [Review the sizing options](docs/operator.md#session-volume-and-thin-markets) before confirming.
 
 **Risk controls since 0.8.0.** All three venues require inventory bounds, a daily turnover cap and a daily loss stop. FiroMM keeps the limits and fill history separate by venue. Authenticated setup checks can trigger an existing loss stop for the rest of the UTC day, even if the price later recovers. A pending order blocks new sessions on every exchange until recovery is complete. Earlier versions lack the new safeguards. Back up the profile and resolve open orders before upgrading.
 
