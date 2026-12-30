@@ -557,6 +557,46 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(d.setup.limits_issue().field, "daily_usdt")
         self.clients["MEXC"].return_value.submit.assert_not_called()
 
+    def test_paced_total_conflicts_with_generated_limits(self):
+        client = self.clients["NonKYC"].return_value
+        for mode, field, capacity in (
+            ("Buyback", "max_firo", "4.9"),
+            ("Liquidation", "min_firo", "2.4"),
+        ):
+            with self.subTest(mode=mode):
+                d = self.dialog("NonKYC")
+                d.mode.select(mode)
+                d.fields["total"].setText("20")
+                self.unlock(d, d.suggest)
+                self.wait(lambda d=d: d.control is None)
+                plan = d.read_plan()
+                self.assertEqual(plan.total, D(20))
+                issue = d.setup.limits_issue()
+                self.assertIsNotNone(issue)
+                self.assertEqual(issue.field, field)
+                self.assertIn(f"{capacity} FIRO", str(issue))
+                self.assertIn("20 FIRO", str(issue))
+                self.assertIn(str(issue), d.status.text())
+                self.assertIn("Review", d.check_buttons["Limits"].text())
+                d.preview.click()
+                self.wait(d.start.isVisible)
+                self.assertIn(str(issue), d.status.text())
+                self.assertEqual(d.plan.limits, plan.limits)
+                d.stop.click()
+                self.wait(lambda d=d: d.control is None)
+                # A typed limit can be more restrictive than the generated one.
+                d.fields["daily_usdt"].setText("2")
+                d.suggest.click()
+                self.wait(lambda d=d: d.control is None)
+                self.assertEqual(d.read_plan().limits.daily_usdt, D(2))
+                self.assertEqual(d.setup.limits_issue().field, "daily_usdt")
+                d.fields["total"].setText("0")
+                self.assertIsNone(d.setup.limits_issue())
+                self.assertNotIn("Review", d.check_buttons["Limits"].text())
+                d.fields["daily_usdt"].clear()
+                d.close()
+        client.submit.assert_not_called()
+
     def test_nonkyc_simple_balance_check_fills_both_steps_without_arming(self):
         d = self.dialog("NonKYC")
         d.mode.select("Two-sided range")
@@ -759,6 +799,41 @@ class TradeDialogTests(unittest.TestCase):
             d.read_plan()
         client.preflight.assert_called_once()
 
+    def test_same_range_budget_after_switching_modes(self):
+        d = self.dialog("NonKYC")
+        self.configure(d, "Two-sided range")
+        client = self.clients["NonKYC"].return_value
+        client.preflight.return_value = replace(
+            client.preflight.return_value, rules=Rules(D(".01"), D(".1"), D(0), D(1))
+        )
+        d.fields["total"].setText("1")
+        d.fields["clip"].setText("1")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        b = d.setup.budget
+        before = b.balance, b.rules, d.setup.values()
+        d.setup.simple.click()
+
+        def check_size():
+            self.assertEqual(before, (b.balance, b.rules, d.setup.values()))
+            self.assertIsNotNone(b.free_balances())
+            d.setup.by_budget.click()
+            b.cash.setText("1.21")
+            b.inventory.setText("1.01")
+            self.assertEqual(b.bid_quote(), D(".99"))
+            self.assertIn("1.1 FIRO", b.result.text())
+            self.assertFalse(b.apply.isEnabled())
+
+        check_size()
+        d.setup.by_budget.click()
+        d.mode.select("Limit buy")
+        d.mode.select("Two-sided range")
+        check_size()
+        d.exchange.setCurrentText("MEXC")
+        self.assertIsNone(b.touch)
+        client.preflight.assert_called_once()
+        client.submit.assert_not_called()
+
     def test_spread_invalidated_budget_cannot_return_on_expiry_lock_or_switch(self):
         for action in ("expire", "lock", "switch"):
             with self.subTest(action=action):
@@ -779,10 +854,12 @@ class TradeDialogTests(unittest.TestCase):
                 self.assertFalse(d.fields["total"].text())
                 if action == "expire":
                     budget.expiry.timeout.emit()
+                    self.assertIsNone(budget.touch)
                     self.assertTrue(d.setup.budget_pending())
                     self.assertEqual(budget.apply.text(), "Apply size")
                 elif action == "lock":
                     d.lock_now.click()
+                    self.assertIsNone(budget.touch)
                 else:
                     d.mode.select("Limit sell")
                 d.close()

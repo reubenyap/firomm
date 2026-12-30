@@ -842,6 +842,18 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
         limits.append("Fixed size ignores best-level depth. Either side can fill independently.")
     if risk:
         limits.append(risk.summary(market.bid))
+        warning = risk.limits.paced_warning(
+            plan.mode,
+            plan.total,
+            plan.limit,
+            fee=risk.fee,
+            held=risk.firo,
+            touch=(market.bid, market.ask),
+            step=market.rules.step,
+            used=risk.used,
+        )
+        if warning:
+            limits.append(warning[1])
         if plan.unlimited and orders and not dashboard:
             limits.append(plan.next_cycle_estimate(market, risk))
         if plan.venue == "NonKYC" and live_limits.legacy_nonkyc_fills(profile):

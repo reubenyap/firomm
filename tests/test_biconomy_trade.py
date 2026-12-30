@@ -29,6 +29,7 @@ from firomm.execution import (
     outstanding,
     pending_fee,
     reconcile,
+    recovery_rows,
     reserve,
 )
 from firomm.model import EPOCH, Rules
@@ -444,6 +445,60 @@ class BiconomyTradeTests(unittest.TestCase):
             trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
         self.assertEqual(pending_fee(self.profile, BUY), D("0.00162"))
 
+    def test_biconomy_incomplete_open_history_retires_closed_status(self):
+        self.prior(CLOSED)
+        current = dict(HISTORY, status="PARTIALLY_FILLED")
+        del current["filledAmount"]
+        self.replies(CLOCK, dict(current, id=32731))
+        with self.assertRaises(TradingError):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertTrue(last_report(self.profile, BUY).terminal)
+        self.assertFalse(self.writes())
+
+        self.replies(CLOCK, current)
+        with self.assertRaises(TradingError):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+        self.assertFalse(self.writes())
+        saved = last_report(self.profile, BUY)
+        self.assertFalse(saved.terminal)
+        self.assertEqual((saved.filled, saved.quote, saved.fee), (D(1), D(".54"), D(".00054")))
+        (row,) = recovery_rows(self.profile, "Biconomy")
+        self.assertTrue(row.possibly_live)
+
+        self.replies(CLOCK, dict(PARTIAL, id=32731))
+        with self.assertRaises(TradingError):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
+        self.assertFalse(self.writes())
+        self.replies(CLOCK, PARTIAL, CANCELED, HISTORY, CLOCK, HISTORY, [TRADE])
+        with self.assertRaisesRegex(TradingError, "fee currency"):
+            trading.resolve(self.profile, self.entry, "Biconomy", cancel=True)
+        detail = self.conn.request.call_args_list[1]
+        self.assertEqual(
+            detail.args, ("GET", "/api/v3/trade/openOrder/detail?orderId=32730&symbol=FIRO_USDT")
+        )
+        (cancel,) = self.writes()
+        self.assertEqual(cancel.args, ("POST", "/api/v3/trade/cancelOrder"))
+        self.assertEqual(json.loads(cancel.kwargs["body"]), {"symbol": "FIRO_USDT", "orderId": 32730})
+
+    def test_open_history_keeps_fill_bounds_despite_bad_or_regressing_amounts(self):
+        for current in (
+            dict(HISTORY, status="PARTIALLY_FILLED", filledAmount="invalid", fee="0.0006"),
+            dict(HISTORY, status="PARTIALLY_FILLED", filledAmount="0", filledTotal="0", fee="0"),
+            dict(HISTORY, status="PARTIALLY_FILLED", filledAmount="0.5", filledTotal="0.27", fee="0"),
+            dict(HISTORY, status="NEW", filledAmount=None, filledTotal=None, fee=None),
+        ):
+            with self.subTest(current=current), TemporaryDirectory() as tmp:
+                self.profile = Path(tmp)
+                self.prior(CLOSED)
+                self.replies(CLOCK, current)
+                with self.assertRaises(TradingError):
+                    trading.resolve(self.profile, self.entry, "Biconomy", cancel=False)
+                self.assertFalse(self.writes())
+                saved = last_report(self.profile, BUY)
+                self.assertFalse(saved.terminal)
+                self.assertEqual((saved.filled, saved.quote), (CLOSED.filled, CLOSED.quote))
+                self.assertEqual(saved.fee, max(CLOSED.fee, D(current["fee"] or 0)))
+
     def test_open_history_with_no_fee_restores_cancel_without_reducing_fill(self):
         self.prior()
         final = dict(HISTORY, fee="0")
@@ -803,8 +858,16 @@ class BiconomyTradeTests(unittest.TestCase):
             ("GET", "/api/v3/trade/orderTrades?orderId=32730&page=2&pageSize=100"),
         )
         self.replies(CLOCK, HISTORY, first, [dict(last, id=1000)])
-        with self.assertRaises(BiconomyError):
+        with self.assertRaises(TradingError):
             self.client.fills(BUY, CLOSED)
+        self.assertEqual(
+            last_report(self.profile, BUY),
+            Report("32730", D("1.091"), True, "Closed", D("0.58914"), D("0.00108")),
+        )
+        self.assertEqual(outstanding(self.profile), (BUY,))
+        self.assertIsNone(pending_fee(self.profile, BUY))
+        self.assertNotIn("USDT gross", history(self.profile))
+        self.assertFalse(self.writes())
 
     def test_bad_row_on_first_page_cannot_hide_later_fees(self):
         self.prior(replace(CLOSED, fee=D(0)))

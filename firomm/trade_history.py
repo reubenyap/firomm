@@ -495,7 +495,9 @@ class TradeHistory(QDialog):
         short_id = self.identity.fontMetrics().elidedText(order.order_id or "—", Qt.ElideMiddle, 290)
         self.identity.setText(f"Ticket   {order.client_id}\nExchange order   {short_id}")
         self.identity.setToolTip(order.order_id)
-        if order.filled is None:
+        if order.filled is None and not order.terminal:
+            message = "Conflicting trade history. Verify fills and fees directly on the exchange."
+        elif order.filled is None:
             message = "Manual closure. Verify fills and fees directly on the exchange."
         elif order.awaiting_settlement:
             message = "Order closed. Fills or fee currency still need verification in Real trading."

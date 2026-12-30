@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
+from shutil import copy2
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
@@ -22,6 +23,7 @@ from firomm.execution import (
     Report,
     Ticket,
     TradingError,
+    dashboard_records,
     history,
     last_report,
     outstanding,
@@ -853,11 +855,13 @@ class NonKycTradeTests(unittest.TestCase):
 
         # A fresh client must require all three FIRO even if a stale reply
         # agrees with the first cancellation report and its trade list.
+        # Durable execution identities also retain their complete gross value.
+        expected = replace(saved, quote=D("1.62"))
         for retry in (dict(closed, trades=[TRADE]), dict(FILLED, trades=[TRADE])):
             self.replies(TIME, retry)
             with self.assertRaisesRegex(TradingError, "Unresolved"):
                 trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-            self.assertEqual(last_report(profile, BUY), saved)
+            self.assertEqual(last_report(profile, BUY), expected)
             self.assertFalse(self.writes())
             with self.assertRaisesRegex(TradingError, "outstanding"):
                 reserve(profile, SELL, self.entry.key)
@@ -866,6 +870,44 @@ class NonKycTradeTests(unittest.TestCase):
         trading.resolve(profile, self.entry, "NonKYC", cancel=False)
         self.assertFalse(self.writes() or outstanding(profile))
         self.assertIn("1.62 USDT gross, fees 0.00324 USDT", history(profile))
+
+    def test_damaged_history_keeps_distinct_trade_ids_across_fresh_recovery_clients(self):
+        profile = self.reserve_bid()
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        second = dict(TRADE, id="trade-02")
+        self.replies(TIME, closed, TIME, dict(closed, trades=[TRADE, {}]))
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 1)
+        self.assertEqual(outstanding(profile), (BUY,))
+        self.assertNotIn("USDT gross", history(profile))
+        self.assertFalse(self.writes())
+
+        # resolve creates a fresh Client and TradeBatch on every attempt.
+        # A different ID with equal totals cannot replace the first execution.
+        reopened = Path(self.enterContext(TemporaryDirectory()))
+        copy2(profile / "real-orders.sqlite", reopened / "real-orders.sqlite")
+        profile = reopened
+        self.replies(TIME, dict(closed, trades=[second]))
+        with self.assertRaisesRegex(TradingError, "Unresolved"):
+            trading.resolve(Path(str(profile)), self.entry, "NonKYC", cancel=False)
+        self.assertEqual(last_report(profile, BUY).filled, 2)
+        self.assertEqual(outstanding(profile), (BUY,))
+        self.assertNotIn("USDT gross", history(profile))
+        self.assertFalse(self.writes())
+        self.assertEqual(dashboard_records(profile, "NonKYC")[0].fills, ())
+        with self.assertRaisesRegex(TradingError, "outstanding"):
+            reserve(profile, SELL, self.entry.key)
+
+        final = dict(closed, executedQuantity="2", remainQuantity="1")
+        self.replies(TIME, dict(final, trades=[TRADE, second]))
+        trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+        self.assertFalse(outstanding(profile) or self.writes())
+        self.assertIn("2 fills, average 0.54, 1.08 USDT gross, fees 0.00216 USDT", history(profile))
+        self.assertEqual(
+            {fill.trade_id for fill in dashboard_records(profile, "NonKYC")[0].fills},
+            {TRADE["id"], second["id"]},
+        )
 
     def test_actual_fee_above_confirmed_ceiling_stops_buyback_before_next_slice(self):
         profile = Path(self.enterContext(TemporaryDirectory()))

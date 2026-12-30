@@ -466,9 +466,12 @@ class Shock:
         # depth baseline. Keep one anchor at or before the five-minute boundary.
         while len(self.closes) > 1 and self.closes[1][0] <= now - 300_000:
             self.closes.pop(0)
+        # The first depth sample keeps the opening midpoint even as ticks
+        # replace the first second's close. Use it until each window fills.
+        opening = self.samples[0][1] if self.samples else mid
         minute = next(
             (p for t, p in reversed(self.closes) if t <= now - 60_000),
-            self.closes[0][1] if self.closes else mid,
+            opening,
         )
         if self.closes and self.closes[-1][0] // 1000 == now // 1000:
             self.closes[-1] = [now, mid]
@@ -476,7 +479,8 @@ class Shock:
             self.closes.append([now, mid])
         five = [p for _, p in self.closes]
         fast = abs(mid / minute - 1)
-        slow = abs(mid / five[0] - 1)
+        baseline = five[0] if self.closes[0][0] <= now - 300_000 else opening
+        slow = abs(mid / baseline - 1)
         volatility = sum((((b - a) / a) ** 2 for a, b in pairwise(five)), ZERO).sqrt()
         caution = slow >= D(".01")
         if self.vols:
@@ -497,6 +501,12 @@ class Shock:
             self.vols.append([now, volatility])
         return caution, failure
 
+    def trip(self, now: int, reason: str):
+        """Start or extend a cooldown without recording an observation."""
+        self.healthy_since = None
+        self.until = max(self.until, now + 1_800_000)
+        self.reason = reason
+
     def update(self, book: Book, now: int, failure: str = "") -> tuple[bool, str]:
         if self.last is not None and not 0 <= now - self.last <= 2000:
             self.healthy_since = None
@@ -508,9 +518,7 @@ class Shock:
             return False, str(error)
         caution, measured = self._measure(book, now)
         if failure or measured:
-            self.healthy_since = None
-            self.until = max(self.until, now + 1_800_000)
-            self.reason = failure or measured
+            self.trip(now, failure or measured)
             return False, self.reason
         if self.healthy_since is None:
             self.healthy_since = now

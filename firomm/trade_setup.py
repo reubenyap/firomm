@@ -29,6 +29,7 @@ from .trade_form import (
     FieldError,
     budget_size,
     field_names,
+    limit_values,
     parse_field,
     sizing_issue,
     strategy_values,
@@ -309,6 +310,8 @@ class BudgetEditor(QWidget):
         """Reprice the draft spread against the most recent checked book."""
         if (
             self.mode != "Two-sided range"
+            # The mode selector changes before the old budget is cleared.
+            or self.mode != self.setup.mode.currentData()
             or not self.rules
             or not self.touch
             or self.free_balances() is None
@@ -707,9 +710,7 @@ class TradeSetup(QFrame):
         self.budget.set_rules(rules, from_balance=True)
 
     def clear_budget(self):
-        # A strategy switch has already changed mode when this slot runs.
-        # Don't re-price the old budget using the next strategy's inputs.
-        self.budget.touch = None
+        # The checked book belongs to the venue and expires with the balances.
         if not self.by_budget.isChecked():
             self.budget.clear_amounts()
             return
@@ -798,10 +799,21 @@ class TradeSetup(QFrame):
                     "min_firo" if held < low else "max_firo",
                     f"Total holdings of {number(held)} FIRO are outside your inventory limits. {review}",
                 )
-            if mode in ("Buyback", "Liquidation") or self.budget_pending():
+            if self.budget_pending():
                 return None
             total = parse_field("total", self.fields["total"].text(), mode)
             fee = parse_field("fee_pct", self.fields["fee_pct"].text(), mode)
+            if mode in ("Buyback", "Liquidation"):
+                warning = limit_values(mode, self.values()).paced_warning(
+                    mode,
+                    total,
+                    parse_field("limit", self.fields["limit"].text(), mode),
+                    fee=fee / 100,
+                    held=held,
+                    touch=self.budget.touch,
+                    step=self.budget.rules.step if self.budget.rules else Decimal("1e-12"),
+                )
+                return FieldError(*warning) if warning else None
             if mode in ("Limit buy", "Limit sell"):
                 if mode == "Limit buy" and held + total > high:
                     return FieldError("max_firo", f"A full buy would exceed maximum FIRO. {review}")

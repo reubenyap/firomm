@@ -863,6 +863,13 @@ class SessionTests(unittest.TestCase):
         # Existing 2.8 plus the 4.4 next pair leaves 2.2 for a fill on either side.
         self.assertIn("After a full buy → next pair fits inventory and daily turnover", text)
         self.assertIn("After a full sell → next pair exceeds daily turnover", text)
+        # The same remaining 6.6 USDT only covers 12 FIRO at the current bid.
+        paced = replace(
+            MANUAL, mode="Buyback", total=D(13), clip=D(3), participation=D(5), limits=plan.limits
+        )
+        text = trading.preview(paced, market, self.profile)
+        self.assertIn("Review the 13 FIRO session cap", text)
+        self.assertIn("up to 12 FIRO at 0.5499 USDT", text)
 
     def test_second_leg_rechecks_changed_depth_and_cleans_up_the_first(self):
         client = self.clients[RANGE.venue].return_value

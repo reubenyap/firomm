@@ -204,6 +204,10 @@ The default size uses up to 5% of the free funds needed for each side, allowing 
 
 If the venue has no saved limits, suggestions estimate the holdings range and daily order value from the initial allocation. With a zero total these limits remain finite. A daily limit you enter can stop a session before its FIRO cap is reached. A one-way plan can leave no room to trade the other way until inventory changes. The proposed loss stop is 1% of FIRO and USDT holdings valued at the best bid, including locked funds. Check these values for your account before starting. Limits can only tighten for the rest of the UTC day after the first eligible order.
 
+For a positive **Buyback** or **Liquidation** cap, **Limits** warns if the current inventory range or daily order value would stop the session early. Setup uses the last checked prices and the full daily limit. Preview also deducts the order value already used that UTC day. The estimate reserves fees on sales. Review the size and limits before confirming. A zero cap leaves the inventory and daily limits in force.
+
+Switching strategies on the same exchange keeps the checked prices for the rest of the original 60-second balance check. Locking the vault or changing exchanges clears them.
+
 **When an order is too small**, check the side, quote price and minimum size in the message. The order must meet both the exchange's FIRO minimum and its minimum USDT value, rounded up to a valid FIRO increment. With depth sizing a buy uses the best bid size and a sale uses the best ask size. For example, at 0.50 USDT with a 1 USDT minimum, you need at least 2 FIRO. A 5% share of 20 FIRO allows only 1 FIRO. At the same price you would need 40 FIRO of depth, assuming the order cap and inventory sizing also allow 2 FIRO. A two-sided range needs both orders to qualify. FiroMM leaves the limits in place if the book is too thin.
 
 ### Quote management
@@ -264,6 +268,14 @@ Starting with the approved preview, FiroMM compares each MEXC order book with th
 
 The dashboard shows unresolved buys and sells separately. For potentially live orders it shows the maximum remaining FIRO based on the last reported fill. **Copy ID** copies the exchange order ID if available or the local ticket otherwise. Be mindful of clipboard history. One side can be closed and waiting for fill details while the other can still trade. If either side may still be live, check that exchange immediately and use **Cancel pending** where available. **Check status** reads order and trade details without requesting cancellation. Each action needs the permission check and the original key, unlocked once. New sessions on every exchange remain blocked until all tracked orders are resolved.
 
+Verified executions from an incomplete trade-history response are retained in the real-order journal across retries and restarts. They keep recovery unresolved and remain separate from settled balances, fees and performance until a complete history agrees with all retained evidence. A later shorter or stale response cannot erase an earlier execution.
+
+When records for the same trade ID conflict, **Fill unknown** means the combined quantity cannot be trusted. For a potentially live order the dashboard allows for the entire order to remain open. History leaves the reported quantity blank in the orders CSV. Check the order and individual trades directly on the exchange.
+
+If MEXC temporarily reports a lower commission on an otherwise identical recorded fill, FiroMM keeps the original fee and rejects the stale page. Retry **Check status** once MEXC shows the original commission. A complete matching history is required.
+
+Use this version or a newer compatible build to finish recovery after incomplete execution evidence has been recorded. Earlier builds do not check this retained evidence. Keep a profile backup before upgrading.
+
 The separate local file `real-orders.sqlite` records intent before submission, including venue, side, quantity, price, a random client ID, a key fingerprint and later order IDs and cumulative filled size. It is private financial history stored in plain SQLite. The vault protects the actual keys. Keep the original profile and vault together. The paper Orders tab, simulation checkpoints and CSV cannot reconcile this account.
 
 For all three venues, FiroMM also records each reported trade ID, timestamp, execution price, FIRO quantity, gross USDT, maker status, fee and fee asset. Recent orders show the average fill price, gross value and fees. The app does not backfill closed orders from earlier versions. NonKYC orders closed before 0.8.0 have no recorded execution timestamps, so their turnover is excluded. Resolve outstanding orders before upgrading. If you traded on NonKYC that day, wait until the next UTC day before starting a new NonKYC session. Existing MEXC daily limits and fills carry over.
@@ -283,6 +295,8 @@ After a restart the app makes no automatic requests. If the journal cannot be re
 ### Biconomy recovery
 
 Use an approved Biconomy V3 trading account. Confirm the API permissions on the exchange. Biconomy assigns its own order ID. The local ticket beginning with FD is only a journal reference. An explicit rejection for an invalid price, size or insufficient balance ends that placement. Check the recorded code and correct the issue before starting again. If a submission reply is lost before the exchange ID is recorded, the app cannot safely locate or cancel that order. Inspect Biconomy directly, cancel any open remainder there and verify fills. Use **Verify manually** only after you have matched the order and confirmed closure. The local hold lasts until midnight UTC. An order with a known exchange ID requires an exact lookup.
+
+If Biconomy identifies a previously closed order as open, FiroMM restores **Cancel pending** even when the latest fill amount is incomplete. Cancellation requires a fresh check of the exact order ID and terms. **Check status** only reads the exchange.
 
 A manually closed ticket shows **fill unknown**. If the balance change on a later UTC day comes from trades on the listed tickets, verify all fills and fees directly on the exchange. Type `FILLS Biconomy` and click **Reconcile balances** within 60 seconds. Use `BALANCES Biconomy` only for a verified transfer. If you cannot explain the difference, leave it unresolved. The desk checks balances again and saves the confirmed totals and ticket references. It creates no synthetic trades. Preview again to start a new session. This option needs a recorded closure day and is unavailable for older closures without one.
 

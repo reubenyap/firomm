@@ -324,6 +324,10 @@ class Engine:
         return self.schedule_start + int(self.config.duration_min) * 60_000
 
     @property
+    def _schedule_minute(self):
+        return 1 + (self.now - self.schedule_start) // 60_000
+
+    @property
     def schedule_done(self):
         # Scheduled sessions are one-sided and prohibit manual loss exits.
         ledger = self.ledgers[self.config.venue]
@@ -830,6 +834,14 @@ class Engine:
                 self.caution |= caution
                 if block:
                     alerts.append(f"{v} {block}")
+        elif failure and any(b.valid_until + 1 == self.now for b in self.books.values()):
+            # Expiry can change reference agreement without a price observation.
+            # As for a market event, only a valid local book can latch a shock.
+            for v, shock in self.shocks.items():
+                with suppress(ValueError):
+                    check_book(self.books[v], self.now)
+                    shock.trip(self.now, failure)
+                    alerts.append(f"{v} {failure}")
         if not marked:
             self.warm_until = self.now + 5000
             for shock in self.shocks.values():
@@ -842,10 +854,10 @@ class Engine:
         if any(o.state == "unknown" for o in self.broker.active):
             self.warm_until = self.now + 5000
             return "Unknown order. Keeping its reservation until reconciliation.", None
-        if not material and any(shock.until for shock in self.shocks.values()):
-            return self.reason or "Shock cooldown", None
         if alerts:
             return "Shock · " + " / ".join(alerts), None
+        if not material and any(shock.until for shock in self.shocks.values()):
+            return self.reason or "Shock cooldown", None
         if failure:
             return failure, None
         if self.now < self.warm_until:
@@ -866,8 +878,7 @@ class Engine:
         if self.now < self.reprice:
             return (), ("Waiting for the next scheduled minute.",)
         # Each minute unlocks another share. Only fills count against it.
-        minute = 1 + (self.now - self.schedule_start) // 60_000
-        released = c.schedule_amount * minute / c.duration_min
+        released = c.schedule_amount * self._schedule_minute / c.duration_min
         return scheduled_plan(
             c,
             ledger,
@@ -1163,6 +1174,11 @@ class Engine:
             deadlines.extend(t for t in (self.reprice, self.warm_until) if t > self.now)
             if self.config.scheduled:
                 cancel = self.broker.latency.cancel
+                # Allocation advances even if the preceding slice was skipped.
+                # A submitted order still has its own full-minute reprice delay.
+                release = self.schedule_start + self._schedule_minute * 60_000
+                if release < self.schedule_end:
+                    deadlines.append(release)
                 deadlines.extend(
                     t
                     for t in (self.reprice - cancel, self.schedule_end - cancel, self.schedule_end)
