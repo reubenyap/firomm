@@ -154,13 +154,6 @@ def _number(raw, step=D("0.00000001"), zero=False) -> D:
     return value
 
 
-def account_fee(percent: str) -> D:
-    rate = _number(percent, zero=True) / 100
-    if rate >= 1:
-        raise ValueError("Invalid percentage")
-    return rate
-
-
 def _integer(raw) -> int:
     if type(raw) not in (str, int) or not re.fullmatch(r"[0-9]{1,19}", str(raw)):
         raise ValueError("Expected an unsigned sequence or UTC millisecond timestamp")

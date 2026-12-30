@@ -19,7 +19,7 @@ from .execution import (
     amount,
     exchange_day,
 )
-from .risk import ZERO, accounting_precision, order_loss
+from .risk import ZERO, accounting_precision, down, order_loss
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,37 @@ class Limits:
             else:
                 low -= qty * (1 + fee)
         return low >= self.min_firo and high <= self.max_firo, used <= self.daily_usdt
+
+    @accounting_precision
+    def paced_warning(self, mode, total, limit, *, held, touch, step, fee, used=ZERO):
+        """Compare a finite session with the inventory and turnover room at this book."""
+        if not total or mode not in ("Buyback", "Liquidation"):
+            return None
+        bid, ask = touch
+        if mode == "Buyback":
+            price = min(bid, limit)
+            inventory = down(self.max_firo - held, step)
+            field = "max_firo"
+            reason = f"Maximum FIRO held leaves room to buy {inventory.normalize():f} FIRO."
+        else:
+            price = max(ask, limit)
+            inventory = down((held - self.min_firo) / (1 + fee), step)
+            field = "min_firo"
+            reason = (
+                f"Minimum FIRO held leaves room to sell {inventory.normalize():f} FIRO "
+                "after reserving fees."
+            )
+        daily = down((self.daily_usdt - used) / price, step)
+        if min(inventory, daily) >= total:
+            return None
+        message = [f"Review the {total.normalize():f} FIRO session cap."]
+        if inventory < total:
+            message.append(reason)
+        if daily < total:
+            message.append(
+                f"Daily order value covers up to {daily.normalize():f} FIRO at {price.normalize():f} USDT."
+            )
+        return ("daily_usdt" if daily < inventory else field), " ".join(message)
 
 
 def _last(db, ledger):

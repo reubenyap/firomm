@@ -23,19 +23,23 @@ from firomm.execution import (
     OrderFilter,
     Report,
     Ticket,
+    TradeBatch,
     TradingError,
     confirm_fee,
     dashboard_records,
     history,
+    last_report,
     mark_unsent,
     new_id,
     order_records,
     pending,
     reconcile,
+    recovery_rows,
     reserve,
     verify_closed,
 )
 from firomm.model import EPOCH
+from firomm.trade_dashboard import TradeDashboard
 from firomm.trade_history import TradeHistory, export_rows
 from tests import delete_widgets
 
@@ -196,6 +200,72 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(two["role"], "Taker")
         self.assertEqual(two["trade_id"], "trade2")
         self.assertEqual(self.path.read_bytes(), original)
+
+    def assert_disputed_history(self, ticket):
+        (row,) = recovery_rows(self.profile, ticket.venue)
+        self.assertEqual(pending(self.profile), ticket)
+        self.assertFalse(row.terminal)
+        self.assertIsNone(row.filled)
+        self.assertIsNone(row.gross)
+        self.assertEqual(dashboard_records(self.profile, ticket.venue)[0].order, row)
+        self.assertIn("fill unknown", history(self.profile))
+        (csv_row,) = self.export("disputed.csv")
+        self.assertFalse(
+            csv_row["reported_firo"] or csv_row["settled_gross_usdt"] or csv_row["settled_fees"]
+        )
+        dialog = self.dialog(ticket.venue)
+        self.assertIn("Conflicting", dialog.details.text())
+        dashboard = TradeDashboard()
+        dashboard.recovery([row], session=False)
+        note = dashboard.sides[ticket.side].note.text()
+        self.assertIn("Fill unknown", note)
+        self.assertNotIn("reported filled", note)
+        return row, note
+
+    def test_mexc_uncertain_fill_does_not_shrink_displayed_maximum_remainder(self):
+        ticket = replace(self.bid, qty=D(10))
+        reserve(self.profile, ticket, self.key)
+        prior = Report("order1", D(2), True, "PARTIALLY_CANCELED", D("1.08"))
+        reconcile(self.profile, ticket, prior)
+        first = replace(self.fill, price=D("0.54"), quote=D("1.08"))
+        larger = replace(first, qty=D(4), quote=D("2.16"))
+        batch = TradeBatch(self.profile, ticket)
+        batch.collect([first, larger], lambda f: f, limit=1000, server_ms=EPOCH + 123)
+        with self.assertRaises(TradingError):
+            batch.verified(prior)
+        current = Report("order1", D(4), False, "PARTIALLY_FILLED", D("2.16"))
+        reconcile(self.profile, ticket, current)
+        batch = TradeBatch(self.profile, ticket)
+        batch.collect(
+            [first, replace(first, trade_id="trade2")], lambda f: f, limit=1000, server_ms=EPOCH + 123
+        )
+        self.assertIsNone(batch.verified(current))
+        self.assertEqual(last_report(self.profile, ticket).filled, D(6))
+        row, note = self.assert_disputed_history(ticket)
+        self.assertTrue(row.possibly_live)
+        self.assertIn("Up to 10 FIRO remaining", note)
+
+    def test_biconomy_conflicting_pagination_is_not_an_exchange_summary(self):
+        ticket = replace(self.bid, venue="Biconomy")
+        reserve(self.profile, ticket, self.key)
+        report = Report("order1", D(1), True, "Canceled", D("0.54"), D("0.00054"))
+        reconcile(self.profile, ticket, report)
+        small = Fill("1000", EPOCH, D("0.54"), D("0.009"), D("0.00486"), D(0), "NONE", True)
+        first = [replace(small, trade_id=str(1000 + i)) for i in range(100)]
+        last = Fill("2000", EPOCH, D("0.54"), D("0.1"), D("0.054"), D("0.00054"), "UNKNOWN", True)
+        for trade in (last, replace(last, trade_id=small.trade_id)):
+            batch = TradeBatch(self.profile, ticket)
+            for page in (first, [trade]):
+                batch.collect(page, lambda f: f, limit=100, server_ms=EPOCH)
+            if trade == last:
+                self.assertEqual(len(batch.verified(report)), 101)
+            else:
+                with self.assertRaises(TradingError):
+                    batch.verified(report)
+        self.assertEqual(last_report(self.profile, ticket).filled, D("1.091"))
+        row, note = self.assert_disputed_history(ticket)
+        self.assertTrue(row.awaiting_settlement)
+        self.assertNotIn("remaining", note)
 
     def test_pending_fee_and_unresolved_order_stay_unresolved_on_export(self):
         ticket = replace(self.bid, venue="Biconomy")

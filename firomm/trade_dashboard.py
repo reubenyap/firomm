@@ -4,6 +4,7 @@ No timers, clients or credentials here. A market snapshot is never extrapolated
 from later fills. Recovery and receipts use the journal, not the progress log.
 """
 
+import time
 from collections import defaultdict
 from decimal import Decimal as D
 from math import ceil
@@ -134,6 +135,18 @@ def tiles(layout, count):
 
 
 @accounting_precision
+def _balances(market):
+    """Spendable funds come from the account check, never from projected fills."""
+    return [
+        (asset, number(free), number(total - free if total is not None else None), number(total))
+        for asset, free, total in (
+            ("FIRO", market.firo, market.total_firo),
+            ("USDT", market.usdt, market.total_usdt),
+        )
+    ]
+
+
+@accounting_precision
 def receipt(rows):
     """Totals for one session only. Never treat missing trades as zero."""
     parts = []
@@ -170,6 +183,25 @@ class TradeDashboard(QWidget):
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(12)
+        # The desk pins this compact setup strip above its scrollable content.
+        self.balances = QFrame()
+        self.balances.setObjectName("card")
+        self.balances.setAccessibleName("Available balances")
+        self.balances.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        grid = QGridLayout(self.balances)
+        grid.setContentsMargins(12, 8, 12, 8)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(3)
+        self.balance_age = label(style="muted")
+        grid.addWidget(label("Available", "subhead"), 0, 0)
+        grid.addWidget(self.balance_age, 1, 0)
+        self.available = [label(style="subhead") for _ in range(2)]
+        self.unavailable = [label(style="muted") for _ in range(2)]
+        for item in (*self.available, *self.unavailable):
+            item.setParent(self.balances)
+            item.setFont(number_font(item))
+            item.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.addWidget(self.balances)
         header = QHBoxLayout()
         self.heading = label(style="title", wrap=True)
         header.addWidget(self.heading, 1)
@@ -193,7 +225,38 @@ class TradeDashboard(QWidget):
         self.start = self.bid = None
         self.reset("")
 
-    def reset(self, title):
+    def set_balances(self, market, now=None):
+        if market is None:
+            self.balance_checked_at = None
+            self.balances.hide()
+            for item in (*self.available, *self.unavailable, self.balance_age):
+                item.clear()
+            return
+        current = time.monotonic()
+        self.balance_checked_at = current if now is None else now
+        self.tick(current)
+        grid = self.balances.layout()
+        for i, (asset, free, unavailable, _) in enumerate(_balances(market)):
+            self.available[i].setText(f"{free} {asset}")
+            self.unavailable[i].setText(f"{unavailable} unavailable")
+            self.unavailable[i].setToolTip(
+                "Includes funds locked in orders or otherwise restricted by the exchange."
+            )
+        # Reserve room for the age and gutters in a compact 480px panel.
+        widths = [
+            max(a.sizeHint().width(), b.sizeHint().width())
+            for a, b in zip(self.available, self.unavailable)
+        ]
+        wide = sum(widths) > 300
+        for i in range(2):
+            row, column = (2 * i, 1) if wide else (0, 1 + i)
+            grid.addWidget(self.available[i], row, column)
+            grid.addWidget(self.unavailable[i], row + 1, column)
+        self.balances.show()
+
+    def reset(self, title, *, keep_balances=False):
+        if not keep_balances:
+            self.set_balances(None)
         self.heading.setText(title)
         self.age.clear()
         self.checked_at = self.book_at = self.deadline = None
@@ -206,7 +269,7 @@ class TradeDashboard(QWidget):
     @accounting_precision
     def draft(self, setup):
         mode = setup.mode.currentData()
-        self.reset(mode)
+        self.reset(mode, keep_balances=True)
         data = setup.values()
 
         def read(name):
@@ -254,14 +317,11 @@ class TradeDashboard(QWidget):
     def _account(self, market, turnover, plan):
         if market is None:
             return
-        for tile, asset, total, free in (
-            (self.metrics[0], "FIRO", market.total_firo, market.firo),
-            (self.metrics[1], "USDT", market.total_usdt, market.usdt),
-        ):
+        for tile, (asset, free, unavailable, total) in zip(self.metrics, _balances(market)):
             tile.display(
-                f"{asset} balance",
-                number(total),
-                f"{number(free)} free   ·   {number(total - free) if total is not None else '—'} locked",
+                f"Available {asset}",
+                free,
+                f"{unavailable} unavailable   ·   {total} total",
             )
             tile.show()
         daily = self.metrics[2]
@@ -311,10 +371,13 @@ class TradeDashboard(QWidget):
                 note = "   ·   ".join(filter(None, (note, progress)))
             tile.display(f"{side.upper()}   /   {status}", value, note)
 
-    def review(self, plan, market, tickets, risk):
+    def review(self, plan, market, tickets, risk, *, checked_at=None):
         self.stats = SessionPerformance()
         self.start = self.bid = None
         self.reset("First proposed orders" if tickets else "No immediate order proposed")
+        now = time.monotonic()
+        self.checked_at = now if checked_at is None else checked_at
+        self.tick(now)
         self._orders(plan, tickets)
         if plan.unlimited and tickets:
             self.outlook.setText(plan.next_cycle_estimate(market, risk))
@@ -440,6 +503,8 @@ class TradeDashboard(QWidget):
             self._results(p, live=True, pending=pending)
 
     def tick(self, now):
+        if self.balance_checked_at is not None:
+            self.balance_age.setText(f"Checked {max(0, int(now - self.balance_checked_at))}s ago")
         if self.checked_at is not None:
             age = f"Account checked {max(0, int(now - self.checked_at))}s ago"
             if self.book_at is not None:

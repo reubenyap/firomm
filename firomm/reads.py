@@ -230,9 +230,9 @@ def _request(
                     raise error(
                         f"{error.venue} temporarily unavailable.", status=status, retry_after=seconds
                     )
-                remaining()
                 if status != 200:
                     raise error(f"{error.venue} read refused (HTTP {status}).", status=status)
+                remaining()
                 data = response.read(_LIMIT + 1)
                 remaining()
                 if len(data) > _LIMIT or response.length:

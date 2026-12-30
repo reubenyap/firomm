@@ -250,7 +250,7 @@ def pending(profile):
 
 
 def last_report(profile, ticket):
-    """Read the verified exchange state for an outstanding ticket, if acknowledged."""
+    """Read reconciliation state, including conservative bounds from disputed trades."""
     with _journal(profile) as db:
         row = (
             db
@@ -307,6 +307,13 @@ def _manual_closure_row(db, ticket):
             raise TradingError("Look up the known Biconomy order before closing.")
         _check_identity(db, ticket, row["order_id"])
     # Client IDs identify a single journal ticket across all venues.
+    if (
+        _has_table(db, "trade_evidence")
+        and db.execute(
+            "SELECT 1 FROM trade_evidence WHERE client_id=? LIMIT 1", (ticket.client_id,)
+        ).fetchone()
+    ):
+        raise TradingError(f"Known {ticket.venue} fills require Check status before closing.")
     for venue in TRADING_VENUES:
         table = Ledger(venue).fills
         if (
@@ -371,6 +378,7 @@ def _validate_fill(ticket, fill, seen):
         and type(fill.time_ms) is int
         and _MIN_VENUE_MS <= fill.time_ms < 32503680000000
         and positive(fill.qty)
+        and fill.qty <= ticket.qty
         and positive(fill.price)
         and positive(fill.quote)
         and fill.quote == fill.price * fill.qty
@@ -435,6 +443,7 @@ def _merge_fills(db, ticket, report, fills, row):
     """Match a complete per-order trade snapshot. Never infer a price from the limit."""
     ledger = Ledger(ticket.venue)
     _ensure_fills(db, ledger)
+    _check_trade_evidence(db, ticket, fills)
     prior = _fills(db, ledger, ticket)
     seen = set()
     qty = quote = D(0)
@@ -464,6 +473,8 @@ def _merge_fills(db, ticket, report, fills, row):
             )
     if prior or qty != report.filled or (report.quote is not None and report.quote != quote):
         raise TradingError(f"{ticket.venue} fills do not match order totals. Retry Check status.")
+    if _has_table(db, "trade_evidence"):
+        db.execute("DELETE FROM trade_evidence WHERE client_id=?", (ticket.client_id,))
     return quote
 
 
@@ -749,6 +760,130 @@ def _merge_fee(row, filled, fee, *, settling):
     return fee, fee_filled, changed_fee
 
 
+def _trade_evidence(db, ticket):
+    if not _has_table(db, "trade_evidence"):
+        return {}, set()
+    rows = db.execute(
+        f"""SELECT {_FILL_FIELDS}, f.conflicted FROM trade_evidence f
+            WHERE f.venue=? AND f.client_id=? ORDER BY f.time_ms,f.trade_id""",
+        (ticket.venue, ticket.client_id),
+    ).fetchall()
+    if any(row["conflicted"] not in (0, 1) for row in rows):
+        raise TradingError("Invalid execution evidence in the journal.")
+    return _read_fills(ticket, rows), {r["trade_id"] for r in rows if r["conflicted"]}
+
+
+def _combine_trade_evidence(prior, fill):
+    """Retain immutable execution facts and monotonic fee floors."""
+    conflict = any(
+        getattr(prior, name) != getattr(fill, name)
+        for name in ("time_ms", "price", "qty", "quote", "maker")
+    ) or (prior.fee > 0 and fill.fee > 0 and prior.fee_asset != fill.fee_asset)
+    strongest = max((prior, fill), key=lambda f: (f.qty, f.quote))
+    paid = prior if prior.fee >= fill.fee else fill
+    return replace(strongest, fee=paid.fee, fee_asset=paid.fee_asset), conflict
+
+
+def _remember_trade_evidence(profile, ticket, fills, conflicts):
+    """Commit observations separately from settled account activity."""
+    with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)).fetchone()
+        if not row or _ticket(row) != ticket or row["terminal"] != 0 or not _valid_id(row["order_id"]):
+            raise TradingError("Order changed. Check the exchange.")
+        _check_identity(db, ticket, row["order_id"])
+        db.execute("""CREATE TABLE IF NOT EXISTS trade_evidence (
+            venue TEXT NOT NULL, trade_id TEXT NOT NULL, client_id TEXT NOT NULL,
+            time_ms INTEGER NOT NULL, price TEXT NOT NULL, qty TEXT NOT NULL,
+            quote TEXT NOT NULL, fee TEXT NOT NULL, fee_asset TEXT NOT NULL,
+            maker INTEGER NOT NULL, conflicted INTEGER NOT NULL,
+            PRIMARY KEY(venue,trade_id)
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS evidence_by_order ON trade_evidence(client_id)")
+        known, disputed = _trade_evidence(db, ticket)
+        blocked = set()
+        ledger = Ledger(ticket.venue)
+        settled_fills = _fills(db, ledger, ticket) if _has_table(db, ledger.fills) else {}
+        for fill in fills:
+            _validate_fill(ticket, fill, ())
+            _check_fill_time(row, fill)
+            owner = db.execute(
+                "SELECT client_id FROM trade_evidence WHERE venue=? AND trade_id=?",
+                (ticket.venue, fill.trade_id),
+            ).fetchone()
+            settled = None
+            if _has_table(db, ledger.fills):
+                settled = db.execute(
+                    f"SELECT client_id FROM {ledger.fills} WHERE trade_id=?", (fill.trade_id,)
+                ).fetchone()
+            if (owner and owner["client_id"] != ticket.client_id) or (
+                settled and settled["client_id"] != ticket.client_id
+            ):
+                blocked.add(fill.trade_id)
+                continue
+            if fill.trade_id in known:
+                fill, conflict = _combine_trade_evidence(known[fill.trade_id], fill)
+                if conflict:
+                    disputed.add(fill.trade_id)
+            if fill.trade_id in settled_fills:
+                previous = settled_fills[fill.trade_id]
+                # Keep a booked commission through a stale, lower reading. The
+                # unmodified page must still match this evidence before settlement.
+                fill, conflict = _combine_trade_evidence(previous, fill)
+                if conflict or fill != previous:
+                    disputed.add(fill.trade_id)
+            if fill.trade_id in conflicts:
+                disputed.add(fill.trade_id)
+            db.execute(
+                """INSERT INTO trade_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(venue,trade_id) DO UPDATE SET
+                   time_ms=excluded.time_ms,price=excluded.price,qty=excluded.qty,
+                   quote=excluded.quote,fee=excluded.fee,fee_asset=excluded.fee_asset,
+                   maker=excluded.maker,conflicted=excluded.conflicted""",
+                (
+                    ticket.venue,
+                    fill.trade_id,
+                    ticket.client_id,
+                    fill.time_ms,
+                    str(fill.price),
+                    str(fill.qty),
+                    str(fill.quote),
+                    str(fill.fee),
+                    fill.fee_asset,
+                    int(fill.maker),
+                    int(fill.trade_id in disputed),
+                ),
+            )
+        known, disputed = _trade_evidence(db, ticket)
+        for key, fill in settled_fills.items():
+            if key in known and known[key] != fill:
+                disputed.add(key)
+            else:
+                known[key] = fill
+        return (known, disputed), blocked
+
+
+def _check_trade_evidence(db, ticket, fills):
+    known, conflicts = _trade_evidence(db, ticket)
+    if conflicts:
+        raise TradingError(f"{ticket.venue} changed an observed trade. Verify trade history.")
+    current = {}
+    for fill in fills:
+        _validate_fill(ticket, fill, current)
+        current[fill.trade_id] = fill
+        if _has_table(db, "trade_evidence"):
+            owner = db.execute(
+                "SELECT client_id FROM trade_evidence WHERE venue=? AND trade_id=?",
+                (ticket.venue, fill.trade_id),
+            ).fetchone()
+            if owner and owner["client_id"] != ticket.client_id:
+                raise TradingError("Observed trade belongs to a different order.")
+    if any(current.get(key) != fill for key, fill in known.items()):
+        raise TradingError(f"{ticket.venue} history omits or changes an observed trade.")
+
+
 class TradeBatch:
     """Keep evidence from damaged pages, but only return complete, matching trades."""
 
@@ -762,7 +897,8 @@ class TradeBatch:
                         "SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)
                     ).fetchone()
         self._trades = {}
-        self._fees = {}
+        self._conflicts = set()
+        self._known = {}
         self._complete = True
 
     def collect(self, rows, parse, *, limit, server_ms):
@@ -770,35 +906,61 @@ class TradeBatch:
         if not isinstance(rows, list):
             self._complete = False
             return
-        if len(rows) > limit:
+        if limit is not None and len(rows) > limit:
             self._complete = False
-        for row in rows[:limit]:
-            try:
-                fill = parse(row)
-                # Invalid dates must not contribute even to a lower bound.
-                _check_fill_time(self._reservation, fill, server_ms)
-            except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
-                self._complete = False
-                continue
-            key = fill.trade_id
-            previous = self._trades.get(key)
-            # A conflicting duplicate counts once. Keep the larger quantity
-            # with its own gross, and the highest observed fee independently.
-            if previous is not None:
-                self._complete = False
-            if previous is None or (fill.qty, fill.quote) > (previous.qty, previous.quote):
+        finished = False
+        try:
+            # Transport bounds response bytes. Oversized venue pages still
+            # contribute evidence, even though this attempt cannot settle.
+            for row in rows:
+                try:
+                    fill = parse(row)
+                    _validate_fill(self._ticket, fill, ())
+                    _check_fill_time(self._reservation, fill, server_ms)
+                except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
+                    self._complete = False
+                    continue
+                key = fill.trade_id
+                if key in self._trades:
+                    self._complete = False
+                    fill, conflict = _combine_trade_evidence(self._trades[key], fill)
+                    if conflict:
+                        self._conflicts.add(key)
                 self._trades[key] = fill
-            if fill.fee and fill.fee > self._fees.get(key, 0):
-                self._fees[key] = fill.fee
+            finished = True
+        finally:
+            self._complete &= finished
+            # A later page or parser failure must not erase this prefix.
+            self._remember()
+
+    def _remember(self):
+        if self._profile is None:
+            self._known = self._trades.copy()
+            return
+        try:
+            (self._known, conflicts), blocked = _remember_trade_evidence(
+                self._profile, self._ticket, self._trades.values(), self._conflicts
+            )
+        except TradingError:
+            self._complete = False
+            raise
+        self._conflicts |= conflicts
+        if blocked:
+            self._complete = False
+            for key in blocked:
+                self._trades.pop(key, None)
 
     def verified(self, report, *, changed=False):
+        self._remember()
         profile, ticket = self._profile, self._ticket
         trades = self._trades.values()
-        qty = sum((f.qty for f in trades), D(0))
-        gross = sum((f.quote for f in trades), D(0))
-        paid = sum(self._fees.values(), D(0)) if ticket.venue == "Biconomy" else None
+        known = self._known.values()
+        qty = sum((f.qty for f in known), D(0))
+        gross = sum((f.quote for f in known), D(0))
+        paid = sum((f.fee for f in known), D(0)) if ticket.venue == "Biconomy" else None
         more = report.filled < qty <= ticket.qty
-        if profile is not None and (changed or more or (paid is not None and paid > report.fee)):
+        higher_fee = paid is not None and (report.fee is None or paid > report.fee)
+        if profile is not None and (changed or more or higher_fee):
             # Record a bound, never settle from a contradictory list. The next
             # lookup and trade list must independently agree before release.
             evidence = replace(
@@ -814,6 +976,8 @@ class TradeBatch:
             reconcile(profile, ticket, evidence)
         if (
             self._complete
+            and not self._conflicts
+            and self._trades == self._known
             and not changed
             and qty == report.filled
             and (report.quote is None or gross == report.quote)
@@ -1198,18 +1362,35 @@ def _order_record(db, ledger, row, *, strict=True) -> OrderRecord:
             # price or use a partial trade list as the final value for a receipt.
             gross = quote
             fees = tuple((asset, value) for asset, value in paid if value)
-    order = _display_row(row, ticket, filled, fees, gross)
+    order = _display_row(db, row, ticket, filled, fees, gross)
     return OrderRecord(row["created"], order, tuple(fills.values()))
 
 
-def _display_row(row, ticket, filled, fees=(), gross=None):
+def _conflicting_trades(db, row):
+    # The journal retains a high-water mark across pages to prevent premature
+    # settlement. Conflicting versions of a trade cannot establish a fill total.
+    return (
+        not row["terminal"]
+        and _has_table(db, "trade_evidence")
+        and db.execute(
+            """SELECT 1 FROM trade_evidence
+               WHERE client_id=? AND venue=? AND conflicted IS NOT 0 LIMIT 1""",
+            (row["client_id"], row["venue"]),
+        ).fetchone()
+        is not None
+    )
+
+
+def _display_row(db, row, ticket, filled, fees=(), gross=None):
+    if row["status"] == "Operator verified closed" or _conflicting_trades(db, row):
+        filled = None
     return OrderRow(
         row["rowid"],
         ticket.venue,
         ticket.side,
         ticket.price,
         ticket.qty,
-        None if row["status"] == "Operator verified closed" else filled,
+        filled,
         row["status"],
         bool(row["terminal"]),
         ticket.client_id,
@@ -1224,6 +1405,7 @@ def recovery_rows(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
     with _journal(profile) as db:
         if db is None:
             return ()
+        db.execute("BEGIN")
         rows = db.execute(
             """SELECT rowid,* FROM orders WHERE venue=? AND (
                    terminal IS NOT 1 OR rowid IN (
@@ -1231,7 +1413,7 @@ def recovery_rows(profile, venue, *, since=None) -> tuple[OrderRow, ...]:
                    )) ORDER BY rowid DESC""",
             (venue, venue, since),
         )
-        return tuple(_display_row(row, _checked_ticket(row), D(row["filled"])) for row in rows)
+        return tuple(_display_row(db, row, _checked_ticket(row), D(row["filled"])) for row in rows)
 
 
 @accounting_precision
@@ -1359,19 +1541,27 @@ def history(profile):
     with _journal(profile) as db:
         if db is None:
             return ""
-        return "\n".join(
-            f"{row['venue']} {row['side']} {row['qty']} at {row['price']}  /  "
-            f"{row['status']}  /  "
-            + (
+        db.execute("BEGIN")
+        lines = []
+        for row in db.execute("SELECT * FROM orders ORDER BY terminal, rowid DESC LIMIT 10"):
+            disputed = _conflicting_trades(db, row)
+            filled = (
                 "fill unknown"
-                if row["status"] == "Operator verified closed"
+                if disputed or row["status"] == "Operator verified closed"
                 else f"filled {row['filled']} FIRO"
             )
-            + f"  /  {row['client_id']}"
-            + (f"  /  order {row['order_id']}" if row["order_id"] else "")
-            + _settlement(db, row)
-            for row in db.execute("SELECT * FROM orders ORDER BY terminal, rowid DESC LIMIT 10")
-        )
+            details = (
+                "\n    Conflicting trade history. Verify fills on the exchange."
+                if disputed
+                else _settlement(db, row)
+            )
+            lines.append(
+                f"{row['venue']} {row['side']} {row['qty']} at {row['price']}  /  "
+                f"{row['status']}  /  {filled}  /  {row['client_id']}"
+                + (f"  /  order {row['order_id']}" if row["order_id"] else "")
+                + details
+            )
+        return "\n".join(lines)
 
 
 def new_id():

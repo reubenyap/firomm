@@ -40,9 +40,8 @@ from .mexc_dialog import AccountDialog
 from .model import LIVE_VENUES, TEMPLATES, VENUES, Command, Config, Table, preset
 from .theme import DeskHeader, color, light_theme, number_font, restyle, set_theme, stylesheet
 from .trade_dialog import TradeDialog
-from .trade_drafts import write_settings
 from .trade_market import feed_prompt
-from .trade_presets import PREFERENCES, preferences
+from .trade_presets import preferences, save_preferences
 from .venues import CAPABILITIES
 from .worker import Worker
 
@@ -972,14 +971,15 @@ class Window(QMainWindow):
             self.last_trading_venue = dialog.venue
             self.trading_display = {
                 "advanced": dialog.setup.advanced.isChecked(),
+                "auto_prices": sorted(dialog.market.auto_venues),
                 "chart": dialog.market.window_size.currentIndex(),
                 "notify_end": dialog.setup.notify_end.isChecked(),
             }
         geometry = (
             self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
         )
-        write_settings(
-            self.worker.profile / PREFERENCES,
+        save_preferences(
+            self.worker.profile,
             {
                 **self.trading_display,
                 "light_theme": light_theme(self),
