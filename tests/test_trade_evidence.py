@@ -2,6 +2,7 @@
 
 import sqlite3
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
@@ -132,7 +133,7 @@ class TradeEvidenceTests(unittest.TestCase):
 
     def test_existing_journal_migrates_and_evidence_survives_reopen(self):
         ticket, report = self.order()
-        with sqlite3.connect(self.profile / "real-orders.sqlite") as db:
+        with closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as db:
             self.assertIsNone(
                 db.execute("SELECT name FROM sqlite_master WHERE name='trade_evidence'").fetchone()
             )
@@ -140,8 +141,8 @@ class TradeEvidenceTests(unittest.TestCase):
 
         reopened = Path(self.enterContext(TemporaryDirectory()))
         with (
-            sqlite3.connect(self.profile / "real-orders.sqlite") as source,
-            sqlite3.connect(reopened / "real-orders.sqlite") as target,
+            closing(sqlite3.connect(self.profile / "real-orders.sqlite")) as source,
+            closing(sqlite3.connect(reopened / "real-orders.sqlite")) as target,
         ):
             source.backup(target)
         self.reject(self.collect(ticket, [self.b], profile=reopened), report)
