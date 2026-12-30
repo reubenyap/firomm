@@ -207,15 +207,20 @@ class BudgetEditor(QWidget):
         self.amounts.setRowVisible(self.inventory, mode not in ("Limit buy", "Buyback"))
         self.refresh()
 
-    def set_balances(self, market):
+    def set_balances(self, market, *, checked_at=None):
         self.expiry.stop()
+        now = time.monotonic()
+        checked = now if checked_at is None else checked_at
+        elapsed = now - checked
+        if not 0 <= elapsed < 60:
+            market = None
         self.balance = None
         self.total_firo = market.total_firo if market is not None else None
         self.touch = (market.bid, market.ask) if market is not None else None
         self.depth = (market.bid_qty, market.ask_qty) if market is not None else None
         if market is not None:
-            self.balance = market.usdt, market.firo, time.monotonic(), time.time()
-            self.expiry.start()
+            self.balance = market.usdt, market.firo, checked, time.time() - elapsed
+            self.expiry.start(max(1, int((60 - elapsed) * 1000)))
         self.shortcuts.setVisible(self.balance is not None)
         self.source.setText(
             f"Free at last check   ·   {number(market.usdt)} USDT   ·   {number(market.firo)} FIRO"
@@ -678,8 +683,8 @@ class TradeSetup(QFrame):
         self.clear_error()
         self.draft_edited.emit()
 
-    def set_balances(self, market):
-        self.budget.set_balances(market)
+    def set_balances(self, market, *, checked_at=None):
+        self.budget.set_balances(market, checked_at=checked_at)
 
     def forget_balances(self, *, checked_rules=None):
         """Discard untouched percentage inputs without losing an explicitly applied size."""
@@ -706,7 +711,7 @@ class TradeSetup(QFrame):
         # A rejected preview can still supply newer increments. Never extend
         # the lifetime of balance shortcuts from an earlier account check.
         if not self.budget.expiry.isActive():
-            self.budget.expiry.start()
+            self.budget.expiry.start(60_000)
         self.budget.set_rules(rules, from_balance=True)
 
     def clear_budget(self):

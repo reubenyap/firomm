@@ -8,7 +8,7 @@ from unittest import TestCase
 from firomm.account import Account
 from firomm.broker import Broker, Latency
 from firomm.model import Book, Config, Quote
-from firomm.risk import Fee, Ledger, check_book, walk
+from firomm.risk import Fee, Ledger, check_book, sweep
 from firomm.store import dumps, loads
 
 BOOK = Book("MEXC", ((D(".5499"), D(500)),), ((D(".5501"), D(500)),), 0)
@@ -421,6 +421,7 @@ class GateTests(TestCase):
                 (".54681", "2.0977"),
             ]
         ]
-        self.assertEqual(walk(levels, D(10)), D("5.49405693"))
-        with self.assertRaisesRegex(ValueError, "short"):
-            walk(levels, D(11))
+        value, _, missing = sweep(levels, D(10))
+        self.assertEqual(value, D("5.49405693"))
+        self.assertEqual(missing, 0)
+        self.assertEqual(sweep(levels, D(11))[2], D("0.5694"))

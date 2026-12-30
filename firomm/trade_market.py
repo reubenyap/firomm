@@ -8,14 +8,30 @@ from threading import Event, Thread
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QMessageBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .market_data import read_depth
+from .model import TRADING_VENUES
 from .reads import ReadError
 from .refresh import access_refused
 from .risk import accounting_precision, down, positive, up
 from .theme import color, number_font, restyle
 from .trade_form import FieldError, parse_field
+from .trade_presets import (
+    allow_price_feed,
+    preferences,
+    price_refused,
+    refuse_price_feed,
+    save_price_preference,
+)
 from .trade_setup import button, label, number
 
 _POLL = 5
@@ -25,7 +41,7 @@ _LABELS = [f"{span // 60} min" for span in _WINDOWS]
 _PRICES = {"lower": ("Floor", "buy"), "upper": ("Ceiling", "sell"), "limit": ("Limit", "warning")}
 
 
-def feed_prompt(venue, *, paper=False):
+def feed_prompt(venue, *, paper=False, automatic=False):
     """Separate consent for this public feed from access to trading keys."""
     compare = venue == "Compare"
     sources = "MEXC and NonKYC" if compare else venue
@@ -44,13 +60,20 @@ def feed_prompt(venue, *, paper=False):
     )
     approval = "I have Biconomy V3 API approval. " if venue == "Biconomy" else ""
     permission = "compare these feeds" if compare else "use this feed"
+    scope = (
+        f"Remember this choice for {venue} on this profile. Public prices will connect when "
+        "you open setup, including at startup, and resume after account checks. "
+        "Disconnect turns off auto-connect."
+        if automatic
+        else "This consent applies only to this connection."
+    )
     return (
-        f"Connect to {sources} for public FIRO/USDT prices? No API key is needed. "
+        f"{'Auto-connect' if automatic else 'Connect'} to {sources} for public FIRO/USDT prices? No API key is needed. "
         f"{purpose}\n\n"
         f"I confirm that I am eligible and outside {exclusions}. {approval}"
         f"I have permission to {permission} in this app under the current terms of {sources}. "
         "I will not record or redistribute the data.\n\n"
-        "If unsure, choose No. This consent applies only to this connection."
+        f"{scope} If unsure, choose No."
     )
 
 
@@ -361,27 +384,36 @@ class DraftPlot(MarketPlot):
         self.panel.apply_prices(edits)
 
 
-def _read(venue, stop, output):
+def _read(venue, stop, output, profile=None):
     """Worker owns no Qt objects, account state or credentials."""
     try:
         rules = []
         book = read_depth(venue, stop, on_rules=rules.append)
         if not stop.is_set():
-            output.put((book, rules[0] if rules else None, None))
+            output.put((venue, stop, book, rules[0] if rules else None, None))
     except ReadError as exc:
-        output.put((None, None, (exc.status, exc.retry_after)))
+        if access_refused(exc.status):
+            refuse_price_feed(profile, venue)
+        output.put((venue, stop, None, None, (exc.status, exc.retry_after)))
     except Exception:  # noqa: BLE001 - never display raw transport errors
-        output.put((None, None, (0, 0)))
+        output.put((venue, stop, None, None, (0, 0)))
 
 
 class MarketPanel(QFrame):
-    """One in-flight request. A cancelled worker has no route to the next view."""
+    """One in-flight request. Only venue restrictions survive a cancelled connection."""
 
     rules_changed = Signal(object)
     prices_edited = Signal(dict)
 
-    def __init__(self):
+    def __init__(self, profile=None, *, prefs=None):
         super().__init__()
+        self.profile = profile
+        if prefs is None:
+            prefs = preferences(profile) if profile is not None else {}
+        self.auto_venues = set(prefs.get("auto_prices", ()))
+        self.paused = set()
+        self.retry_at = {}
+        self.output = Queue()
         self.setObjectName("card")
         box = QVBoxLayout(self)
         box.setContentsMargins(12, 8, 12, 8)
@@ -397,10 +429,25 @@ class MarketPanel(QFrame):
         self.toggle.setToolTip(
             "Read public FIRO/USDT depth without using the vault. Trading always checks independently."
         )
-        row.addWidget(self.state, 1)
+        self.auto_connect = QCheckBox("Auto-connect")
+        self.auto_connect.setToolTip(
+            "Connect public prices whenever this exchange opens in setup. "
+            "No key needed. Disconnect turns this off."
+        )
+        self.auto_connect.clicked.connect(self._auto_clicked)
+        box.addWidget(self.state)
+        row.addWidget(self.auto_connect)
+        row.addStretch()
         row.addWidget(self.window_size)
         row.addWidget(self.toggle)
         box.addLayout(row)
+        self.save_warning = label(
+            "Could not save auto-connect. The previous setting may return on restart.",
+            "warning",
+            wrap=True,
+        )
+        self.save_warning.hide()
+        box.addWidget(self.save_warning)
         self.ticker = label(style="subhead", wrap=True)
         self.ticker.setFont(number_font(self.ticker))
         box.addWidget(self.ticker)
@@ -558,27 +605,97 @@ class MarketPanel(QFrame):
         self.toggle.setText("Connect prices")
         self.rules_changed.emit(None)
 
-    def toggle_feed(self):
-        if self.stop:
-            self.disconnect_feed()
-            return
-        if not self.venue or not self.isVisible():
-            return
+    def _can_connect(self):
+        return (
+            self.venue in TRADING_VENUES
+            and self.isVisible()
+            and self.isEnabled()
+            and not self.window().isMinimized()
+        )
+
+    def _confirm(self, *, automatic):
         venue = self.venue
+        connection = self.stop
         answer = QMessageBox.question(
             self,
             "Public market data",
-            feed_prompt(venue),
+            feed_prompt(venue, automatic=automatic),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
-        if answer != QMessageBox.Yes or venue != self.venue or not self.isVisible() or self.stop:
+        return (
+            answer == QMessageBox.Yes
+            and venue == self.venue
+            and self.stop is connection
+            and self._can_connect()
+        )
+
+    def _set_auto(self, venue, enabled):
+        if venue == self.venue:
+            self.auto_connect.setChecked(enabled)
+        if enabled == (venue in self.auto_venues):
             return
+        if enabled:
+            self.auto_venues.add(venue)
+        else:
+            self.auto_venues.discard(venue)
+        if self.profile is not None:
+            self.save_warning.setVisible(not save_price_preference(self.profile, self.auto_venues))
+
+    def _auto_clicked(self, checked):
+        if not checked:
+            self.disconnect_feed()
+            self._set_auto(self.venue, False)
+        elif self._can_connect() and self._confirm(automatic=True):
+            if self.profile is not None:
+                allow_price_feed(self.profile, self.venue)
+            self._set_auto(self.venue, True)
+            self._start()
+        else:
+            self.auto_connect.setChecked(self.venue in self.auto_venues)
+
+    def toggle_feed(self):
+        if self.stop:
+            self.disconnect_feed()
+            self._set_auto(self.venue, False)
+        elif self._can_connect():
+            if self.venue in self.auto_venues and not price_refused(self.profile, self.venue):
+                self._start()
+            elif self._confirm(automatic=False):
+                if self.profile is not None:
+                    allow_price_feed(self.profile, self.venue)
+                self._start()
+
+    def pause_feed(self):
+        """An explicit stop suppresses auto-connect until a new setup visit or manual restart."""
+        self.paused.add(self.venue)
+        self.disconnect_feed("Prices paused · Connect prices to resume")
+
+    def resume_feed(self):
+        if self.venue in self.auto_venues:
+            if self.venue in self.paused:
+                self.state.setText("Prices paused · Connect prices to resume")
+            else:
+                self._start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.auto_connect.setChecked(self.venue in self.auto_venues)
+        self.resume_feed()
+
+    def _start(self):
+        if self.stop or not self._can_connect():
+            return
+        if price_refused(self.profile, self.venue):
+            self._set_auto(self.venue, False)
+            self.state.setText("Market unavailable · Check exchange access")
+            return
+        self.paused.discard(self.venue)
+        self.connected_venue = self.venue
         self.stop = Event()
-        self.output = Queue()
-        self.next_read = 0
+        self.next_read = self.retry_at.get(self.venue, 0)
         self.offset = time.time() - time.monotonic()
-        self.retry = False
+        self.retry = self.next_read > time.monotonic()
         self.toggle.setText("Disconnect")
         self.timer.start()
         self.tick()
@@ -587,25 +704,42 @@ class MarketPanel(QFrame):
         if not self.stop:
             return
         now = time.monotonic()
-        if (
-            abs(time.time() - now - self.offset) > 3
-            or not self.isVisible()
-            or self.window().isMinimized()
-        ):
+        if abs(time.time() - now - self.offset) > 3:
+            self.pause_feed()
+            return
+        if self.connected_venue != self.venue or not self._can_connect():
             self.disconnect_feed()
             return
+        if price_refused(self.profile, self.venue):
+            self._set_auto(self.venue, False)
+            self.disconnect_feed("Market unavailable · Check exchange access")
+            return
+        # A private check may have interrupted the last price request. Inspect
+        # its access result before allowing another worker to start.
+        idle = self.thread is None or not self.thread.is_alive()
         try:
-            book, rules, error = self.output.get_nowait()
+            venue, token, book, rules, error = self.output.get_nowait()
         except Empty:
             pass
         else:
             if error:
                 status, delay = error
-                if access_refused(status):
-                    self.disconnect_feed("Market unavailable · Check exchange access")
-                    return
-                self.retry = True
-                self.next_read = now + max(10, delay or 0)
+                # New explicit consent can retire an already queued refusal.
+                # A later refusal sets the profile flag again in the worker.
+                if access_refused(status) and (
+                    self.profile is None or token is self.stop or price_refused(self.profile, venue)
+                ):
+                    self._set_auto(venue, False)
+                    if venue == self.venue:
+                        self.disconnect_feed("Market unavailable · Check exchange access")
+                        return
+                elif token is self.stop or delay:
+                    self.retry_at[venue] = now + max(10, delay or 0)
+                    if venue == self.venue:
+                        self.retry = True
+                        self.next_read = self.retry_at[venue]
+            elif token is not self.stop:
+                pass  # Never accept prices or rules from a previous connection.
             elif book.venue == self.venue and book.healthy and book.at <= now * 1000 < book.valid_until:
                 self.retry = False
                 self.book = book
@@ -625,10 +759,10 @@ class MarketPanel(QFrame):
                 self.plot.snapshot(bid, ask, book.bids, book.asks, at=book.at / 1000)
             else:
                 self.retry = True
-        if now >= self.next_read and (self.thread is None or not self.thread.is_alive()):
+        if idle and now >= self.next_read:
             self.thread = Thread(
                 target=_read,
-                args=(self.venue, self.stop, self.output),
+                args=(self.venue, self.stop, self.output, self.profile),
                 name="public-depth",
                 daemon=True,
             )

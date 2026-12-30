@@ -121,7 +121,7 @@ wheels = [
 
 [[package]]
 name = "firomm"
-version = "0.13.3"
+version = "0.14.0"
 source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },

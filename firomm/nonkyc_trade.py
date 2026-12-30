@@ -35,7 +35,6 @@ from .refresh import clock_sample
 from .risk import accounting_precision
 
 _OPEN_STATUSES = ("New", "Active", "Partly Filled")
-_FILL_LIMIT = 1000
 
 
 class PartialFill(NonKycError):
@@ -84,6 +83,7 @@ class Client:
         self._entry, self._cancelled = entry, cancelled
         self._profile = profile
         self._market = None
+        self.last_depth = None
         self.post_attempted = False
         self.cancel_attempted = False
 
@@ -204,6 +204,20 @@ class Client:
         book = Context().run(parse)
         self._depth_deadline = min(requested + MAX_FEED_AGE, book.valid_until)
         self.send_time()
+        # Compare complete exchange levels before removing our own orders.
+        # A refreshed timestamp does not establish a new market version.
+        if self.last_depth is not None:
+            market_id, previous = self.last_depth
+            if (
+                market_id != info["id"]
+                or book.seq < previous.seq
+                or (
+                    book.seq == previous.seq
+                    and (book.bids, book.asks) != (previous.bids, previous.asks)
+                )
+            ):
+                raise NonKycError("NonKYC depth changed inconsistently. Stop and preview again.")
+        self.last_depth = info["id"], book
         return book
 
     def _market_rules(self):
@@ -294,6 +308,7 @@ class Client:
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
         self._market = None
+        self.post_attempted = False
         if allow is not None:
             self._check(allow)
             if allow.side != "buy":
@@ -427,15 +442,29 @@ class Client:
             raise
 
     def _execution(self, ticket, row, order_id, *, creating=False):
-        filled = self._quantity(ticket, row, order_id, creating=creating)
+        filled = None
         try:
+            filled = self._quantity(ticket, row, order_id, creating=creating)
             report = _report(ticket, row, filled)
         except (KeyError, TypeError, ArithmeticError, ValueError):
             # A bad status cannot establish closure or erase a verified fill.
             if self._profile is not None:
-                if filled:
+                prior = last_report(self._profile, ticket)
+                if (
+                    prior is not None
+                    and prior.terminal
+                    and (row.get("isActive") is True or row.get("status") in _OPEN_STATUSES)
+                ):
+                    # Either activity marker can contradict closure even when
+                    # another field is missing, malformed or regresses.
+                    reconcile(
+                        self._profile,
+                        ticket,
+                        Report(order_id, max(prior.filled, filled or D(0)), False, "Check status"),
+                    )
+                elif filled:
                     reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
-                elif creating:
+                elif creating and filled is not None:
                     record_identity(self._profile, ticket, order_id)
             raise
         if creating and self._profile is not None:
@@ -475,7 +504,9 @@ class Client:
             history.collect(
                 row.get("trades"),
                 lambda trade: self._trade(ticket, report, trade),
-                limit=_FILL_LIMIT,
+                # This endpoint returns the complete order history. The
+                # transport bounds its response bytes independently of rows.
+                limit=None,
                 server_ms=_ms() + self._offset,
             )
             # The summary and the list advance independently. If the status

@@ -172,3 +172,19 @@ class MarketDataTests(unittest.TestCase):
         with self.assertRaises(ReadError) as refused:
             read_depth("MEXC", self.stop)
         self.assertEqual(refused.exception.status, 403)
+
+    def test_nonkyc_refusal_header_survives_cancellation_before_the_body(self):
+        def headers():
+            self.stop.set()
+            return self.response
+
+        self.conn.getresponse.return_value.__enter__.side_effect = headers
+        for status in (301, 401, 403, 451):
+            with self.subTest(status=status):
+                self.stop.clear()
+                self.response.status = status
+                with self.assertRaises(ReadError) as refused:
+                    self.fetch("NonKYC")
+                self.assertEqual(refused.exception.status, status)
+                self.assertFalse(self.rules)
+                self.response.read.assert_not_called()

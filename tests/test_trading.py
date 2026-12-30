@@ -363,8 +363,8 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual((bid.price, bid.qty), (D(".99"), D("1.1")))
         self.assertEqual((ask.price, ask.qty), (D("1.03"), D(1)))
         for thin, warning in (
-            (replace(market, ask_qty=D(19)), "ask depth.*minimum 1 FIRO"),
-            (replace(market, bid_qty=D(20)), r"bid depth.*minimum 1\.1 FIRO"),
+            (replace(market, ask_qty=D(19)), r"Your sell .*minimum 1 FIRO\n.*ask depth"),
+            (replace(market, bid_qty=D(20)), r"Your buy .*minimum 1\.1 FIRO\n.*bid depth"),
         ):
             with (
                 self.subTest(warning=warning),
@@ -489,31 +489,77 @@ class SliceErrorTests(unittest.TestCase):
 
     def test_range_reports_each_thin_side_at_its_own_quote_price(self):
         market = replace(BOOK, bid_qty=D("4.2"), ask_qty=D("10.1"))
-        buy, sell = self.error(RANGE, market).splitlines()
-        self.assertIn("NonKYC buy at 0.5445 USDT would be 0.42 FIRO", buy)
-        self.assertIn("1.84 FIRO minimum", buy)
-        self.assertIn("10% of best bid depth (4.2 FIRO)", buy)
-        self.assertIn("Wait for 18.40 FIRO at the best bid", buy)
-        self.assertIn("NonKYC sell at 0.5555 USDT would be 1.01 FIRO", sell)
-        self.assertIn("1.81 FIRO minimum", sell)
-        self.assertIn("Wait for 18.10 FIRO at the best ask", sell)
+        heading, buy, bid, sell, ask, action = filter(None, self.error(RANGE, market).splitlines())
+        self.assertIn("NonKYC · Minimum per order 0.1 FIRO and 1 USDT", heading)
+        self.assertIn("Your buy at 0.5445 USDT · 0.42 FIRO · minimum 1.84 FIRO", buy)
+        self.assertIn("10% of the best bid depth · 4.2 FIRO shown, 18.40 FIRO needed", bid)
+        self.assertIn("Your sell at 0.5555 USDT · 1.01 FIRO · minimum 1.81 FIRO", sell)
+        self.assertIn("10% of the best ask depth · 10.1 FIRO shown, 18.10 FIRO needed", ask)
+        self.assertIn("Fixed size", action)
         self.assertNotIn("order cap", buy + sell)
         deeper = replace(BOOK, bid_qty=D("18.4"), ask_qty=D("18.1"))
         self.assertIn("buy 1.84 at 0.5445", trading.preview(RANGE, deeper))
+
+    def test_nonkyc_thin_book_explains_both_sides_without_changing_size(self):
+        market = replace(
+            BOOK,
+            rules=Rules(D(".00001"), D(".0001"), D(0), D(1)),
+            bid=D(".57045"),
+            ask=D(".58198"),
+            bid_qty=D("2.02610000"),
+            ask_qty=D("2.01340000"),
+        )
+        plan = replace(RANGE, participation=D(5))
+        with self.assertRaises(trading.IncompleteSuggestion) as draft:
+            trading.suggest(plan.venue, plan.mode, market)
+        with self.assertRaises(trading.OrderSizeError) as preview:
+            trading.preview(plan, market)
+        self.assertTrue(draft.exception.depth_limited and preview.exception.depth_limited)
+        self.assertNotIn("clip", draft.exception.fields)
+        self.assertFalse(plan.fixed_size)
+        self.assertEqual(str(draft.exception), str(preview.exception))
+        heading, buy, bid, sell, ask, action = filter(None, str(preview.exception).splitlines())
+        self.assertEqual(heading, "NonKYC · Minimum per order 1 USDT")
+        self.assertEqual(buy, "Your buy at 0.57045 USDT · 0.1013 FIRO · minimum 1.7531 FIRO")
+        self.assertEqual(bid, "5% of the best bid depth · 2.0261 FIRO shown, 35.0620 FIRO needed")
+        self.assertEqual(sell, "Your sell at 0.58198 USDT · 0.1006 FIRO · minimum 1.7183 FIRO")
+        self.assertEqual(ask, "5% of the best ask depth · 2.0134 FIRO shown, 34.3660 FIRO needed")
+        self.assertIn("Wait for more depth or review Fixed size", action)
+        deeper = replace(market, bid_qty=D("35.0620"), ask_qty=D("34.3660"))
+        _, orders, _ = trading.preview_details(plan, deeper)
+        self.assertEqual([o.qty for o in orders], [D("1.7531"), D("1.7183")])
+        self.assertIn("Fixed size", trading.preview(replace(plan, fixed_size=True), market))
+
+    def test_fixed_size_guidance_is_specific_to_depth_limited_ranges(self):
+        thin = replace(BOOK, bid_qty=D(1))
+        for plan, market in (
+            (replace(RANGE, clip=D(1), fixed_size=True), thin),
+            (replace(RANGE, clip=D(1)), BOOK),
+            (replace(MANUAL, mode="Buyback", clip=D(3), participation=D(5)), thin),
+        ):
+            with self.subTest(plan=plan), self.assertRaises(trading.OrderSizeError) as caught:
+                trading.preview(plan, market)
+            self.assertFalse(caught.exception.depth_limited)
+            self.assertNotIn("Fixed size", str(caught.exception))
+        with self.assertRaises(trading.IncompleteSuggestion) as caught:
+            trading.suggest(RANGE.venue, RANGE.mode, replace(thin, usdt=D(1)))
+        self.assertFalse(caught.exception.depth_limited)
+        self.assertIn("limited by USDT", str(caught.exception))
+        self.assertNotIn("Fixed size", str(caught.exception))
 
     def test_paced_order_distinguishes_total_and_cap_from_temporary_wait(self):
         plan = replace(
             MANUAL, mode="Buyback", limit=D(".40"), total=D(2), clip=D(1), participation=D(5)
         )
         message = self.error(plan)
-        self.assertIn("MEXC buy at 0.40 USDT", message)
-        self.assertIn("2.5 FIRO minimum", message)
+        self.assertIn("MEXC · Minimum per order", message)
+        self.assertIn("Your buy at 0.40 USDT · 1 FIRO · minimum 2.5 FIRO", message)
         self.assertIn("total of 2 FIRO and order cap of 1 FIRO", message)
         self.assertNotIn("depth", message)
         plan = replace(plan, venue="Biconomy", mode="Liquidation", limit=D(".59"))
         message = self.error(plan)
-        self.assertIn("Biconomy sell at 0.59 USDT", message)
-        self.assertIn("1.70 FIRO minimum", message)
+        self.assertIn("Biconomy · Minimum per order", message)
+        self.assertIn("Your sell at 0.59 USDT · 1 FIRO · minimum 1.70 FIRO", message)
         self.assertIn("order cap of 1 FIRO", message)
         self.assertNotIn("total", message)
         self.assertIn("Waiting", trading.preview(replace(plan, clip=D("1.70")), BOOK))
@@ -521,12 +567,12 @@ class SliceErrorTests(unittest.TestCase):
     def test_target_scaling_applies_to_both_cap_and_depth_before_rounding(self):
         plan = replace(RANGE, target_firo=D(50))
         message = self.error(plan, replace(BOOK, bid_qty=D(40)))
-        self.assertIn("would be 1.14 FIRO", message)
+        self.assertIn("Your buy at 0.5445 USDT · 1.14 FIRO", message)
         self.assertIn("20/70", message)
         self.assertIn("50 FIRO target against 100 held", message)
         self.assertIn("At least 6.44 FIRO", message)
-        self.assertIn("Wait for 64.40 FIRO at the best bid", message)
-        self.assertNotIn("sell", message)
+        self.assertIn("bid depth · 40 FIRO shown, 64.40 FIRO needed", message)
+        self.assertNotIn("Your sell", message)
         blocked = self.error(plan, replace(BOOK, total_firo=D(120)))
         self.assertIn("0/70", blocked)
         self.assertNotIn("order cap", blocked)
