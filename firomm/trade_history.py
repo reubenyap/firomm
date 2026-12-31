@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import closing, suppress
 from datetime import UTC, datetime
+from decimal import Decimal as D
 
 from PySide6.QtCore import QDir, QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -25,6 +26,7 @@ from .execution import (
     _has_column,
     _has_table,
     _journal,
+    amount,
     order_records,
     session_membership,
 )
@@ -32,9 +34,9 @@ from .model import TRADING_VENUES
 from .risk import accounting_precision
 from .theme import color, number_font
 from .trade_form import field_names
-from .trade_performance import performance
+from .trade_performance import holding_delta, performance
 from .trade_presets import validated
-from .trade_setup import button, estimate, label, number
+from .trade_setup import button, estimate, label, number, signed_estimate
 from .venues import local_path
 
 _PAGE = 50
@@ -56,7 +58,7 @@ def _when(seconds):
     return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def save_session(profile, started, plan, records):
+def save_session(profile, started, plan, records, *, closing_bid=None):
     """Attach a completed session to its exact tickets, independently of order settlement."""
     if not records:
         return None
@@ -76,21 +78,24 @@ def save_session(profile, started, plan, records):
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY, started INTEGER NOT NULL, venue TEXT NOT NULL,
-            settings TEXT NOT NULL, membership TEXT
+            settings TEXT NOT NULL, membership TEXT, closing_bid TEXT
         )""")
         if not _has_column(db, "sessions", "membership"):
             db.execute("ALTER TABLE sessions ADD COLUMN membership TEXT")
+        if not _has_column(db, "sessions", "closing_bid"):
+            db.execute("ALTER TABLE sessions ADD COLUMN closing_bid TEXT")
         db.execute("""CREATE TABLE IF NOT EXISTS session_orders (
             session_id INTEGER NOT NULL, client_id TEXT PRIMARY KEY
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS by_session ON session_orders(session_id)")
         session = db.execute(
-            "INSERT INTO sessions(started, venue, settings, membership) VALUES(?,?,?,?)",
+            "INSERT INTO sessions(started, venue, settings, membership, closing_bid) VALUES(?,?,?,?,?)",
             (
                 started,
                 plan.venue,
                 json.dumps(item),
                 session_membership(r.order.client_id for r in records),
+                str(closing_bid) if amount(closing_bid) else None,
             ),
         ).lastrowid
         linked = db.executemany(
@@ -103,13 +108,24 @@ def save_session(profile, started, plan, records):
         return session
 
 
+def _saved_bid(raw):
+    # A missing or malformed mark must not hide the original trades.
+    if isinstance(raw, str) and len(raw) <= 64:
+        with suppress(ArithmeticError, ValueError):
+            bid = D(raw)
+            if amount(bid) and str(bid) == raw:
+                return bid
+    return None
+
+
 def _sessions(profile):
     with _journal(profile) as db:
         if db is None or not _has_table(db, "sessions") or not _has_table(db, "session_orders"):
             return {}
         sessions = {}
-        for key, started, venue, raw in db.execute(
-            "SELECT id, started, venue, settings FROM sessions ORDER BY started DESC, id DESC"
+        mark = "closing_bid" if _has_column(db, "sessions", "closing_bid") else "NULL"
+        for key, started, venue, raw, bid in db.execute(
+            f"SELECT id, started, venue, settings, {mark} FROM sessions ORDER BY started DESC, id DESC"
         ):
             if type(started) is not int or not 0 <= started < 32503680000:
                 continue
@@ -117,14 +133,24 @@ def _sessions(profile):
                 item = validated(json.loads(raw), venue)
             except (ValueError, TypeError, RecursionError):
                 continue  # Damaged settings must never hide orders from the full history.
-            sessions[key] = (started, item)
+            sessions[key] = (started, item, _saved_bid(bid))
         return sessions
 
 
-def _reported(order):
-    if order.filled is None or (not order.terminal and not order.filled and order.status == "Unknown"):
-        return ""
-    return number(order.filled)
+def _session_summary(p, bid):
+    if p is None:
+        return "Session totals unavailable. Check the order journal."
+    delta = holding_delta(p.firo_change, p.usdt_change, p.fees, bid)
+    comparison = (
+        "P&L vs holding unavailable"
+        if delta is None
+        else f"P&L vs holding {signed_estimate(delta)} USDT at last bid {number(bid)} USDT"
+    )
+    return (
+        f"Whole session   ·   Bought {number(p.bought)} FIRO   ·   Sold {number(p.sold)} FIRO"
+        f"   ·   Volume {number(p.volume)} USDT   ·   Fills {p.makers + p.takers}"
+        f"\n{comparison}   ·   Matched net {estimate(p.net)} USDT"
+    )
 
 
 def _fill_values(fill):
@@ -161,7 +187,7 @@ def _csv_rows(record, fills):
         *base,
         number(order.price),
         number(order.qty),
-        _reported(order),
+        number(order.filled) if order.filled is not None else "",
         number(order.gross) if order.gross is not None else "",
         (fees or "0") if order.gross is not None else "",
     )
@@ -376,7 +402,7 @@ class TradeHistory(QDialog):
         with QSignalBlocker(self.session):
             self.session.clear()
             self.session.addItem("All sessions and ungrouped orders", None)
-            for key, (started, item) in self.sessions.items():
+            for key, (started, item, _) in self.sessions.items():
                 if venue is None or venue == item["venue"]:
                     self.session.addItem(
                         f"Session {key}   ·   {_when(started)} UTC   ·   {item['venue']}   ·   {item['mode']}",
@@ -398,17 +424,14 @@ class TradeHistory(QDialog):
             self.session_summary.hide()
         elif self.filters.session != session:
             # Summarize all pages and both sides, independently of the table filters.
-            exchange = self.sessions[session][1]["venue"]
+            _, item, bid = self.sessions[session]
             try:
-                p = performance(order_records(self.profile, OrderFilter(exchange, session=session)))
+                p = performance(
+                    order_records(self.profile, OrderFilter(item["venue"], session=session))
+                )
             except TradingError:
                 p = None
-            self.session_summary.setText(
-                "Session totals unavailable. Check the order journal."
-                if p is None
-                else f"Whole session   ·   Bought {number(p.bought)} FIRO   ·   Sold {number(p.sold)} FIRO"
-                f"   ·   Volume {number(p.volume)} USDT   ·   Matched net {estimate(p.net)} USDT"
-            )
+            self.session_summary.setText(_session_summary(p, bid))
             self.session_summary.show()
         self.filters = OrderFilter(venue, side, terminal, start, end, session)
         self._load(0)
@@ -445,7 +468,7 @@ class TradeHistory(QDialog):
                     order.side.upper(),
                     number(order.price),
                     number(order.qty),
-                    _reported(order) or "Unknown",
+                    number(order.filled) if order.filled is not None else "Unknown",
                     number(order.gross),
                     order.status if order.terminal else f"Unresolved · {order.status}",
                 )
@@ -495,8 +518,10 @@ class TradeHistory(QDialog):
         short_id = self.identity.fontMetrics().elidedText(order.order_id or "—", Qt.ElideMiddle, 290)
         self.identity.setText(f"Ticket   {order.client_id}\nExchange order   {short_id}")
         self.identity.setToolTip(order.order_id)
-        if order.filled is None and not order.terminal:
+        if order.conflicting:
             message = "Conflicting trade history. Verify fills and fees directly on the exchange."
+        elif order.filled is None and not order.terminal:
+            message = "Possibly live. Fill quantity unknown. Check the exchange."
         elif order.filled is None:
             message = "Manual closure. Verify fills and fees directly on the exchange."
         elif order.awaiting_settlement:

@@ -80,6 +80,8 @@ QLabel#buy { color: $buy; font-weight: 600; }
 QLabel#sell { color: $sell; font-weight: 600; }
 QLabel#title { font-size: 20px; font-weight: 700; }
 QLabel#value { font-size: 18px; font-weight: 600; }
+QLabel#value[change="gain"] { color: $buy; }
+QLabel#value[change="loss"] { color: $sell; }
 QLabel#muted { color: $muted; }
 QLabel#subhead { color: $heading; font-weight: 600; }
 QLabel#state { background: $head; color: $heading; padding: 5px 9px; border-radius: 5px; font-weight: 600; }

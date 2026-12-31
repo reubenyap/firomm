@@ -7,7 +7,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath
+from PySide6.QtGui import QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -146,13 +146,18 @@ class MarketPlot(QWidget):
         data = [(at, value) for at, value in self.samples if at >= end - self.span]
         lo, hi = min(v for _, v in data), max(v for _, v in data)
         self._draw(painter, 0, 0, w, "Midpoint · USDT", "muted")
+        limits = [p for _, p in self.markers]
+        if limits:
+            lo, hi = min(lo, *limits), max(hi, *limits)
         if self.draft:
             lo, hi = min(lo, *self.draft.values()), max(hi, *self.draft.values())
             padding = (hi - lo) / 4 or hi / 100
             lo, hi = lo - padding, hi + padding
         else:
-            self._draw(painter, 0, 20, w, number(hi))
-            self._draw(painter, 0, h - 35, w, number(lo) if lo != hi else "", "muted")
+            if hi not in limits:
+                self._draw(painter, 0, 20, w, number(hi))
+            if lo != hi and lo not in limits:
+                self._draw(painter, 0, h - 35, w, number(lo), "muted")
         self._draw(painter, 0, h - 16, w, f"−{self.span // 60} min", "muted")
         self._draw(painter, 0, h - 16, w, "Latest", "muted", right=True)
         top, base = 41, h - 40
@@ -194,8 +199,23 @@ class MarketPlot(QWidget):
             previous = at, point
         painter.setBrush(color(self, "text"))
         painter.drawEllipse(point, 2.5, 2.5)
-        if len(data) == 1 and not self.draft:
+        if len(data) == 1 and not self.draft and not self.markers:
             self._draw(painter, 0, top + 8, w, "Collecting samples…", "muted")
+        # Current limits are references, not a time series of historical orders.
+        # Label opposite sides of the lines even for a one-tick spread.
+        for side, price in self.markers:
+            y = ordinate(price)
+            ink = color(self, side)
+            painter.setPen(QPen(ink, 1, Qt.DashLine))
+            painter.drawLine(QPointF(0, y), QPointF(w - 7, y))
+            painter.setPen(ink)
+            painter.setBrush(ink)
+            painter.drawEllipse(QPointF(w - 7, y), 3, 3)
+            text = f"Your {side}  {number(price)}"
+            width = painter.fontMetrics().horizontalAdvance(text) + 6
+            label_y = y - 20 if side == "sell" else y + 3
+            painter.fillRect(QRectF(w - width, label_y, width, 17), color(self, "panel"))
+            self._draw(painter, 0, label_y, w, text, side, right=True)
         for key, y in self.handles.items():
             title, role = _PRICES[key]
             painter.setPen(color(self, role))
@@ -301,6 +321,9 @@ class MarketPlot(QWidget):
                 self._draw(painter, 0, 0, width, "Price levels · USDT", "muted")
                 for i, (price, title, role) in enumerate(self.lines):
                     y = 24 + i * 24
+                    if title.startswith("Your "):
+                        fill = "bid_fill" if role == "buy" else "ask_fill"
+                        painter.fillRect(QRectF(0, y - 3, width, 23), color(self, fill))
                     self._draw(painter, 0, y, width, title, role)
                     self._draw(painter, 0, y, width, number(price), role, right=True)
             elif self.samples:
@@ -819,7 +842,12 @@ class CheckedMarket(QFrame):
         row.addWidget(self.view)
         box.addLayout(row)
         self.impact = label(wrap=True)
-        for item in (self.impact, self.plot):
+        self.legend = label(
+            "Depth shows up to five external levels per side. Your orders are shown separately.",
+            "muted",
+            wrap=True,
+        )
+        for item in (self.impact, self.legend, self.plot):
             box.addWidget(item)
         self.hide()
 
@@ -839,8 +867,8 @@ class CheckedMarket(QFrame):
 
     @accounting_precision
     def show_orders(self, plan, book, tickets, *, review=None):
-        if book is None:
-            self.hide()
+        if not (book and book.venue == plan.venue and book.healthy and book.bids and book.asks):
+            self.clear()
             return
         bid, ask = book.bids[0][0], book.asks[0][0]
         bounds = (plan.lower, plan.upper) if plan.paired else None

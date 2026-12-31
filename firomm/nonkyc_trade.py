@@ -31,10 +31,16 @@ from .nonkyc_feed import _ms, _rules, _Stream
 from .nonkyc_http import NonKycError
 from .offline import nonkyc_network
 from .reads import _amount, _when, order_json, read_json
-from .refresh import clock_sample
+from .refresh import SlowClockSample, clock_sample
 from .risk import accounting_precision
 
 _OPEN_STATUSES = ("New", "Active", "Partly Filled")
+
+# Ordinary calls per operation, excluding the optional public clock retry.
+PRICE_REQUESTS = 3  # Clock, market and depth
+PREFLIGHT_REQUESTS = PRICE_REQUESTS + 4  # Orders, triggers, balances and fees
+ORDER_REQUESTS = PREFLIGHT_REQUESTS + 1  # One submission
+_FILL_REQUESTS = 2  # Clock and order history
 
 
 class PartialFill(NonKycError):
@@ -47,13 +53,13 @@ class OperationCanceled(NonKycError):
 
 def public_depth(cancelled):
     """Share the public clock, market identity and depth checks with prices()."""
-    # In addition to the emergency cancellation reserve, leave eight ordinary
-    # requests for an immediate preflight and submission.
-    if delay := api.read_delay(3 + 8):
+    # Leave ordinary capacity for an immediate preflight and submission.
+    requests = PRICE_REQUESTS + ORDER_REQUESTS
+    if delay := api.read_delay(requests):
         raise NonKycError("Waiting for NonKYC public capacity.", retry_after=int(delay) + 1)
     client = Client(None, cancelled)
     with client._session():
-        clock, info, rules = client._market_rules()
+        clock, info, rules = client._market_rules(retry_requests=requests)
         book = client._book(clock, info, rules)
         return venues.display_depth(book, client._depth_deadline - MAX_FEED_AGE), rules
 
@@ -83,6 +89,7 @@ class Client:
         self._entry, self._cancelled = entry, cancelled
         self._profile = profile
         self._market = None
+        self.on_partial = None
         self.last_depth = None
         self.post_attempted = False
         self.cancel_attempted = False
@@ -121,23 +128,28 @@ class Client:
         self._market = None
         api.check_key(self._entry, self._cancelled)
 
+    def _read_clock(self, *, cancellation=False):
+        self._remaining()
+        self._start = _ms()
+        self._clock = api._get("time", account_time=self._remaining, cancellation=cancellation)
+        self._offset = _when(self._clock["serverTime"]) - self._start
+        self._remaining()
+
     @contextmanager
     def _session(self, *, new=True, cancellation=False):
         try:
             with nonkyc_network():
                 if new:
                     self._market = None
-                    self._start = _ms()
-                    self._deadline = self._start + 25_000
+                    self._deadline = _ms() + 25_000
+                    self._read_clock(cancellation=cancellation)
+                else:
                     self._remaining()
-                    self._clock = api._get(
-                        "time", account_time=self._remaining, cancellation=cancellation
-                    )
-                    self._offset = _when(self._clock["serverTime"]) - self._start
-                self._remaining()
                 yield
         except (NonKycError, TradingError):
             raise
+        except SlowClockSample as exc:
+            raise NonKycError(f"NonKYC {exc} Wait a moment and check again.") from None
         except (KeyError, TypeError, AttributeError, ArithmeticError, ValueError):
             raise NonKycError("NonKYC returned unexpected order or market data.") from None
 
@@ -220,8 +232,33 @@ class Client:
         self.last_depth = info["id"], book
         return book
 
-    def _market_rules(self):
-        clock = clock_sample(self._clock, self._start, _ms())
+    def _market_clock(self, retry_requests):
+        # Retry only the public clock, before any signed requests. A new sample
+        # changes the offset, never the deadline or the permitted UTC day.
+        try:
+            return clock_sample(self._clock, self._start, _ms())
+        except SlowClockSample as exc:
+            self._day_left()
+            day = self._clock["serverTime"] // DAY_MS
+            if delay := api.read_delay(retry_requests):
+                raise NonKycError(
+                    f"NonKYC {exc} Check stopped. Wait for request capacity and preview again.",
+                    retry_after=int(delay) + 1,
+                ) from None
+            if notify := getattr(self._cancelled, "notify", None):
+                notify(f"NonKYC {exc} Retrying the public clock once.")
+        self._read_clock()
+        if self._clock["serverTime"] // DAY_MS != day:
+            raise NonKycError("NonKYC UTC day changed. Preview again.")
+        try:
+            return clock_sample(self._clock, self._start, _ms())
+        except SlowClockSample as exc:
+            raise NonKycError(
+                f"NonKYC {exc} Check stopped after one retry. Wait a moment and preview again."
+            ) from None
+
+    def _market_rules(self, *, retry_requests=PRICE_REQUESTS):
+        clock = self._market_clock(retry_requests)
         info = api._get("market", account_time=self._remaining)
         rules = _rules(info, self._clock["serverTime"])
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", info["id"]):
@@ -276,9 +313,7 @@ class Client:
                 if self._profile is not None:
                     # Keep a partial even if another row or a trigger blocks the next quote.
                     if filled:
-                        reconcile(
-                            self._profile, ticket, Report(order_id, filled, False, "Check status")
-                        )
+                        self._save_active(ticket, Report(order_id, filled, False, "Check status"))
                     elif prior.filled:
                         raise TradingError("NonKYC open order lost a recorded fill.")
                 if not (
@@ -325,7 +360,8 @@ class Client:
                 raise NonKycError("Expected both resting NonKYC range orders.")
         active = (allow,) if allow is not None else resting
         with self._session():
-            clock, info, rules = self._market_rules()
+            requests = ORDER_REQUESTS if allow is not None else PREFLIGHT_REQUESTS
+            clock, info, rules = self._market_rules(retry_requests=requests)
             self._day_left()
 
             def signed(name):
@@ -426,6 +462,12 @@ class Client:
         order_id = self._identity(ticket, row, market_id)
         return self._execution(ticket, row, order_id, creating=market_id is not None)
 
+    def _save_active(self, ticket, report):
+        """Publish fill evidence after recording it, before waiting on cancellation."""
+        reconcile(self._profile, ticket, report)
+        if report.filled and self.on_partial is not None:
+            self.on_partial(ticket, report)
+
     def _quantity(self, ticket, row, order_id, *, creating=False):
         """Only call after matching identity, including for open-order snapshots."""
         indicates_fill = row.get("status") in ("Filled", "Partly Filled")
@@ -439,6 +481,8 @@ class Client:
                 record_identity(
                     self._profile, ticket, order_id, disputed_quote=D(0) if indicates_fill else None
                 )
+                if indicates_fill and self.on_partial is not None:
+                    self.on_partial(ticket, Report(order_id, D(0), False, "Disputed fill"))
             raise
 
     def _execution(self, ticket, row, order_id, *, creating=False):
@@ -457,13 +501,12 @@ class Client:
                 ):
                     # Either activity marker can contradict closure even when
                     # another field is missing, malformed or regresses.
-                    reconcile(
-                        self._profile,
+                    self._save_active(
                         ticket,
                         Report(order_id, max(prior.filled, filled or D(0)), False, "Check status"),
                     )
                 elif filled:
-                    reconcile(self._profile, ticket, Report(order_id, filled, False, "Check status"))
+                    self._save_active(ticket, Report(order_id, filled, False, "Check status"))
                 elif creating and filled is not None:
                     record_identity(self._profile, ticket, order_id)
             raise
@@ -488,7 +531,7 @@ class Client:
         self._check(ticket)
         if not isinstance(report, Report) or not 0 < report.filled <= ticket.qty:
             raise NonKycError("Verify the NonKYC order before reading fills.")
-        if report.terminal and self._profile is not None and (delay := api.read_delay(2)):
+        if report.terminal and self._profile is not None and (delay := api.read_delay(_FILL_REQUESTS)):
             # Two cancellations can consume the remaining ordinary budget.
             # Never make an unresolved live order wait for settlement capacity.
             first = pending(self._profile)
@@ -496,7 +539,11 @@ class Client:
             if prior and prior.terminal and self._cancelled.wait(delay):
                 raise OperationCanceled("NonKYC settlement interrupted.")
         with self._session():
+            # A slow clock request must not add its round trip to the allowed
+            # fill skew. Advance the exchange sample only from receipt.
+            received = _ms()
             row = self._signed("fills", ticket)
+            server_ms = self._clock["serverTime"] + (_ms() - received)
             order_id = self._identity(ticket, row)
             if order_id != report.order_id:
                 raise NonKycError("NonKYC trade history belongs to another order.")
@@ -507,7 +554,7 @@ class Client:
                 # This endpoint returns the complete order history. The
                 # transport bounds its response bytes independently of rows.
                 limit=None,
-                server_ms=_ms() + self._offset,
+                server_ms=server_ms,
             )
             # The summary and the list advance independently. If the status
             # is invalid, matching trades can still raise the known quantity.
@@ -579,7 +626,7 @@ class Client:
             if self._profile is not None:
                 try:
                     # A failed POST or final lookup must never erase a verified fill.
-                    reconcile(self._profile, ticket, before)
+                    self._save_active(ticket, before)
                 except TradingError:
                     # Matching identity permits cleanup even on a regressing fill.
                     # Keep the hold until the exchange supplies a consistent report.

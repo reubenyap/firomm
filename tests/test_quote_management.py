@@ -307,6 +307,7 @@ class MaintenanceTests(unittest.TestCase):
         self.client.submit.side_effect = submit
         self.session(replace(PAIR, max_age=61)).run()
         self.assertEqual([at for at, _ in orders], [0, 0, 73, 73])
+        self.assertEqual(sum(line.startswith("Scheduled refresh") for line in self.events), 1)
         self.assertEqual(self.now, 120)
         self.assertEqual(len({t.client_id for _, t in orders}), 4)
         self.assertEqual([c.args[0] for c in self.client.cancel.call_args_list], [t for _, t in orders])
@@ -496,6 +497,7 @@ class MaintenanceTests(unittest.TestCase):
         self.client.query.side_effect = query
         with patch.object(trading.mexc_trade, "time", trading.time):
             session.run()
+        self.assertTrue(any(line.startswith("Scheduled refresh") for line in self.events))
         self.assertEqual(self.now, 60)
         self.assertEqual(self.client.submit.call_count, 4)
         self.assertEqual(self.client.cancel.call_count, 4)

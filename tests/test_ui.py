@@ -190,6 +190,22 @@ class DesktopTests(unittest.TestCase):
         self.wait(setup.next.isEnabled)
         self.assertGreater(w.view.request_id, previous.request_id)
 
+    def test_paper_preview_arriving_on_real_page_is_ready_on_return(self):
+        w = self.window
+        setup = w.setup
+        setup.next.click()
+        setup.next.click()
+        self.assertFalse(setup.next.isEnabled())
+        w.real.click()
+        self.assertFalse(setup.isVisible())
+        self.wait(lambda: w.view.request_id == setup.request_id and w.view.valid)
+        w.real_dialog.close_button.click()
+        self.assertTrue(setup.isVisible())
+        self.assertEqual(setup.preview.toPlainText(), w.view.preview)
+        self.assertTrue(setup.next.isEnabled())
+        setup.next.click()
+        self.wait(lambda: w.view.status == "Running")
+
     def test_scheduled_limits_and_protection(self):
         w = self.window
         setup = w.setup
@@ -362,6 +378,32 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(w.setup.isVisible() and w.feed_source.isEnabled())
         self.assertTrue(w.tabs.isTabVisible(w.tabs.indexOf(w.sheets["Orders"])))
         self.assertFalse(w.setup.read().live)
+
+    def test_compare_disconnect_restores_single_feed_and_remembered_trading_venue(self):
+        self.enterContext(patch("firomm.mexc_feed.MarketFeed"))
+        self.enterContext(patch("firomm.nonkyc_feed.MarketFeed"))
+        for venue in ("NonKYC", "Biconomy"):
+            with self.subTest(venue=venue):
+                w = self.window
+                w.feed_source.setCurrentText("NonKYC")
+                w.real.click()
+                w.real_dialog.exchange.setCurrentText(venue)
+                w.real_dialog.close_button.click()
+                w.feed_source.setCurrentText("Compare")
+                with patch.object(w, "confirm", return_value=True):
+                    w.feed.click()
+                self.wait(lambda: self.window.view.live_venue == "Compare")
+                self.assertFalse(w.real.isEnabled())
+                w.feed.click()
+                self.wait(lambda: not self.window.view.live_status)
+                self.assertEqual(w.feed_source.currentText(), "NonKYC")
+                self.assertTrue(w.real.isEnabled())
+                self.close_window()
+                self.open_window()
+                w = self.window
+                w.real.click()
+                self.assertEqual(w.real_dialog.venue, venue)
+                w.real_dialog.close_button.click()
 
     def test_switching_live_venues_discards_the_previous_paper_setup(self):
         w = self.window

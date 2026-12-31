@@ -229,6 +229,7 @@ def outstanding(profile, key=None):
         return tuple(_ticket(row) for row in rows)
 
 
+UNVERIFIED_STATUSES = ("Unknown", "Disputed fill", "Check status")
 _SETTLING = ("Awaiting fills", "Awaiting fee")
 _FILL_STATUSES = (
     *_SETTLING,
@@ -1262,6 +1263,7 @@ class OrderRow:
     order_id: str
     fees: tuple[tuple[str, D], ...]
     gross: D | None
+    conflicting: bool = False
 
     @property
     def awaiting_settlement(self):
@@ -1381,22 +1383,31 @@ def _conflicting_trades(db, row):
     )
 
 
+def _reported_fill(row, filled, conflicting):
+    """A reserved quantity of zero is not evidence of a zero fill."""
+    if conflicting or row["status"] == "Operator verified closed":
+        return None
+    if not row["terminal"] and not filled and row["status"] in UNVERIFIED_STATUSES:
+        return None
+    return filled
+
+
 def _display_row(db, row, ticket, filled, fees=(), gross=None):
-    if row["status"] == "Operator verified closed" or _conflicting_trades(db, row):
-        filled = None
+    conflicting = _conflicting_trades(db, row)
     return OrderRow(
         row["rowid"],
         ticket.venue,
         ticket.side,
         ticket.price,
         ticket.qty,
-        filled,
+        _reported_fill(row, filled, conflicting),
         row["status"],
         bool(row["terminal"]),
         ticket.client_id,
         row["order_id"],
         fees,
         gross,
+        conflicting,
     )
 
 
@@ -1545,11 +1556,8 @@ def history(profile):
         lines = []
         for row in db.execute("SELECT * FROM orders ORDER BY terminal, rowid DESC LIMIT 10"):
             disputed = _conflicting_trades(db, row)
-            filled = (
-                "fill unknown"
-                if disputed or row["status"] == "Operator verified closed"
-                else f"filled {row['filled']} FIRO"
-            )
+            quantity = _reported_fill(row, D(row["filled"]), disputed)
+            filled = "fill unknown" if quantity is None else f"filled {row['filled']} FIRO"
             details = (
                 "\n    Conflicting trade history. Verify fills on the exchange."
                 if disputed

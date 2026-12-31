@@ -74,6 +74,89 @@ class QuoteMonitorTests(unittest.TestCase):
         self.assertIn("Account checked 19s ago", self.dash.age.text())
         self.assertIn("Book 1s ago", self.dash.age.text())
 
+    def test_500_firo_quotes_show_limits_against_mid_even_outside_external_depth(self):
+        self.plan = replace(RANGE, total=D(0), clip=D(500), fixed_size=True)
+        book = price_book(".57784", ".58075", venue=self.plan.venue, at=30000)
+        pair = tuple(
+            replace(t, venue=self.plan.venue, qty=D(500), price=D(price))
+            for t, price in ((self.buy, ".57350"), (self.sell, ".58509"))
+        )
+        update = replace(
+            self.update,
+            book=book,
+            active=pair,
+            active_reports=(Report("bid", D(0), False, "New"), Report("ask", D(0), False, "Active")),
+            bought=D(0),
+        )
+        buy, sell = self.display(update)
+        chart = self.dash.quote_map
+        text = chart.accessibleName()
+        self.assertIn("Mid 0.579295 USDT", text)
+        self.assertIn("Your buy  ·  1.00% below mid at 0.5735 USDT", text)
+        self.assertIn("Your sell  ·  1.00% above mid at 0.58509 USDT", text)
+        for tile in (buy, sell):
+            self.assertIn("Open", tile.title.text())
+            self.assertIn("Filled 0 of 500 FIRO", tile.note.text())
+            self.assertIn("500 FIRO remaining", tile.note.text())
+            self.assertIn("Session filled 0 FIRO", tile.note.text())
+        self.dash.tick(42)
+        self.assertEqual(chart.accessibleName(), text)
+        self.assertIn("Book 12s ago", self.dash.age.text())
+        self.assertNotIn("behind best", buy.note.text())
+        self.display(replace(update, active=(), active_reports=()))
+        self.assertFalse(chart.orders)
+        self.assertNotIn("Your buy", chart.accessibleName())
+
+    def test_target_distance_is_distinct_from_tick_rounded_quote_offsets(self):
+        market = replace(BOOK, bid=D(1), ask=D("1.02"), rules=replace(BOOK.rules, tick=D(".01")))
+        plan = replace(self.plan, lower=D(".95"), upper=D("1.10"))
+        tickets = plan.quotes(market, {"buy": D(0), "sell": D(0)}, 0)
+        self.dash.review(plan, market, tickets, self.risk)
+        self.assertIn("Target distance from midpoint 1% per side", self.dash.summary.text())
+        chart = self.dash.quote_map.accessibleName()
+        self.assertIn("1.98% below mid at 0.99 USDT", chart)
+        self.assertIn("1.98% above mid at 1.03 USDT", chart)
+
+    def test_price_map_separates_preview_unverified_and_missing_market_data(self):
+        chart = self.dash.quote_map
+        self.dash.review(self.plan, BOOK, (self.buy,), self.risk)
+        self.assertIn("Proposed buy", chart.accessibleName())
+        self.assertNotIn("Your buy", chart.accessibleName())
+        buy, _ = self.display(
+            replace(self.update, active_reports=(None, self.update.active_reports[1]))
+        )
+        self.assertIn("Session total awaiting verification", buy.note.text())
+        self.assertNotIn("Session filled", buy.note.text())
+        self.assertNotIn("buy", chart.accessibleName())
+        self.assertIn("Your sell", chart.accessibleName())
+        for book in (
+            None,
+            replace(self.update.book, venue="NonKYC"),
+            replace(self.update.book, healthy=False),
+        ):
+            self.display(replace(self.update, book=book))
+            self.assertTrue(chart.isHidden())
+            self.assertEqual(chart.accessibleName(), "")
+            self.assertNotIn("Book ", self.dash.age.text())
+        self.display()
+        self.dash.reset("Stopped")
+        self.assertTrue(chart.isHidden())
+        self.assertFalse(chart.orders)
+
+    def test_one_sided_limit_can_cross_the_midpoint_and_small_offsets_are_not_zero(self):
+        chart = self.dash.quote_map
+        for price, expected in (
+            (".555", "at mid"),
+            (".555001", "<0.01% above mid"),
+            (".56", "0.90% above mid"),
+        ):
+            buy = replace(self.buy, price=D(price))
+            self.display(
+                replace(self.update, active=(buy,), active_reports=self.update.active_reports[:1])
+            )
+            self.assertIn(expected, chart.accessibleName())
+            self.assertNotIn("Your sell", chart.accessibleName())
+
     def test_distance_expires_without_another_snapshot_and_never_refreshes_account(self):
         buy, _ = self.display()
         self.dash.tick(32.001)
@@ -170,6 +253,16 @@ class QuoteMonitorTests(unittest.TestCase):
         self.assertIn("Last verified: Partially filled", buy.note.text())
         self.assertIn("Cancelling", sell.title.text())
         self.assertIn("Last verified: Open", sell.note.text())
+        for status in ("Unknown", "Check status", "Disputed fill"):
+            reports = (
+                replace(self.update.active_reports[0], status=status),
+                self.update.active_reports[1],
+            )
+            buy, _ = self.display(
+                replace(self.update, phase="Cancelling", active_reports=reports, cancel_unsent=("buy",))
+            )
+            self.assertIn("Cancel not sent", buy.title.text())
+            self.assertNotIn("Last verified", buy.note.text())
 
     def test_disputed_full_fill_does_not_clear_other_sides_unsent_warning(self):
         disputed = replace(self.update.active_reports[0], status="Check status", filled=self.buy.qty)
@@ -185,6 +278,7 @@ class QuoteMonitorTests(unittest.TestCase):
         self.assertIn("Check status", buy.title.text())
         self.assertIn("Reported fill 4 of 4 FIRO", buy.note.text())
         self.assertIn("Remainder unverified", buy.note.text())
+        self.assertNotIn("Your buy", self.dash.quote_map.accessibleName())
         self.assertNotIn("0 FIRO remaining", buy.note.text())
         self.assertIn("Cancel not sent", sell.title.text())
 

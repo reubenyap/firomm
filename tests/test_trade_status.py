@@ -68,15 +68,30 @@ class TradingStatusTests(unittest.TestCase):
         d.operation_status.action.click()
         self.harness.wait(d.start.isVisible)
         self.assertIn("Review before trading", d.operation_status.heading.text())
-        self.assertEqual(d.operation_status.action.text(), "Review confirmation")
-        d.confirm.setText("TRADE NonKYC")
+        self.assertEqual(d.operation_status.action.text(), "View order details")
+        self.assertTrue(d.confirm.isHidden())
         self.assertTrue(d.start.isEnabled())
         d.operation_status.action.click()
         self.assertFalse(d.control.confirm.is_set())
         client = self.harness.clients[d.venue].return_value
         client.preflight.assert_called_once()
         client.submit.assert_not_called()
-        self.assertTrue(d.confirm.hasFocus())
+        self.assertFalse(d.start.hasFocus())
+        bar = d.scroll.verticalScrollBar()
+        self.assertEqual(bar.value(), min(d.response.y(), bar.maximum()))
+
+    def test_balance_review_hint_never_records_totals(self):
+        d, client, transfer = self.harness.balance_transfer("NonKYC")
+        client.preflight.return_value = transfer
+        self.harness.unlock(d, d.preview)
+        self.harness.wait(d.confirm_transfer.isVisible)
+        self.assertIn("Review balance difference", d.operation_status.heading.text())
+        self.assertTrue(d.operation_status.action.isHidden())
+        d.operation_status.action.click()
+        self.assertFalse(d.control.confirm.is_set())
+        self.assertFalse(d.confirm_transfer.hasFocus())
+        client.preflight.assert_called_once()
+        client.submit.assert_not_called()
 
     def test_retired_preview_hint_cannot_read_after_an_unpainted_lock(self):
         d = self.dialog()
@@ -125,7 +140,10 @@ class TradingStatusTests(unittest.TestCase):
         self.assertIn("Waiting", d.operation_status.heading.text())
         self.assertIn("Inventory limit", d.operation_status.detail.text())
         self.assertIn("5s", d.operation_status.detail.text())
+        self.assertEqual(d.operation_status.action.text(), "View your orders")
         d.operation_status.action.click()
+        self.assertFalse(d.control.abort.is_set())
+        d.stop.click()
         self.assertTrue(d.control.abort.is_set())
         self.assertIn("Stopping", d.operation_status.heading.text())
         self.assertNotIn("Inventory limit", d.operation_status.detail.text())
@@ -252,7 +270,6 @@ class TradingStatusTests(unittest.TestCase):
         client.preflight.side_effect = [client.preflight.return_value, ReadError("Preflight error")]
         self.harness.unlock(d, d.preview)
         self.harness.wait(d.start.isVisible)
-        d.confirm.setText("TRADE NonKYC FIXED")
         d.start.click()
         self.harness.wait(lambda: d.control is None)
         self.assertIn("Preflight error", d.operation_status.detail.text())

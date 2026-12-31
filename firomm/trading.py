@@ -9,6 +9,7 @@ from threading import Event
 
 from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
 from .execution import (
+    UNVERIFIED_STATUSES,
     BookRejected,
     Fill,
     Ledger,
@@ -44,6 +45,9 @@ CLIENTS = {"MEXC": mexc_trade.Client, "NonKYC": nonkyc_trade.Client, "Biconomy":
 MODES = ("Limit buy", "Limit sell", "Buyback", "Liquidation", "Two-sided range")
 # Leave the venue request windows clear for emergency cancellation.
 INTERVAL = 12
+_QUOTE_EXPIRED = (
+    "Scheduled refresh. Quote lifetime reached. Cancelling remaining orders before rechecking."
+)
 CYCLE = 3 * INTERVAL
 OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
 
@@ -926,10 +930,17 @@ def preview_details(plan, market, profile=None, *, dashboard=False):
     return text, orders, risk
 
 
+def _nonkyc_delay(count):
+    # Allow one public clock retry for the entire batch, even for a pair.
+    return read_delay(count + 1)
+
+
 def setup_preflight(venue, client, control):
     """Wait for a whole account check without spending the cancellation reserve."""
     while venue in ("NonKYC", "MEXC"):
-        delay = read_delay(7) if venue == "NonKYC" else mexc_setup_delay()
+        delay = (
+            _nonkyc_delay(nonkyc_trade.PREFLIGHT_REQUESTS) if venue == "NonKYC" else mexc_setup_delay()
+        )
         if not delay:
             break
         control.notify(f"Waiting for {venue} request capacity. Checking in {ceil(delay)}s.")
@@ -1118,6 +1129,20 @@ class SessionUpdate:
     reconciling: tuple[str, ...] = ()
     cancel_unsent: tuple[str, ...] = ()
 
+    @property
+    def verified_orders(self):
+        """Price markers require a working order report, not just a reservation."""
+        if self.phase == "Check status":
+            return ()
+        return tuple(
+            ticket
+            for ticket, report in zip(self.active, self.active_reports, strict=True)
+            if report
+            and not report.terminal
+            and report.status not in UNVERIFIED_STATUSES
+            and ticket.side not in self.cancel_unsent
+        )
+
 
 _CANCELED = (
     mexc_trade.OperationCanceled,
@@ -1232,14 +1257,17 @@ class Session:
     def _client(self, stop):
         # Keep raw depth continuity across preflights and price checks.
         # Cleanup always uses fresh clients independent of the session stop.
-        if stop is self and self.plan.venue in ("MEXC", "NonKYC"):
-            if self._market_client is None:
-                self._market_client = _client(self.plan.venue, self.entry, self, self.profile)
-                # Compare against the raw approved snapshot. The new client
-                # still needs a fresh signed preflight to authorize a write.
-                self._market_client.last_depth = self._preview_depth
+        if stop is self and self._market_client is not None:
             return self._market_client
-        return _client(self.plan.venue, self.entry, stop, self.profile)
+        client = _client(self.plan.venue, self.entry, stop, self.profile)
+        if stop is self and self.plan.venue in ("MEXC", "NonKYC"):
+            # The approved depth is for comparison only. Sending an order
+            # still requires a fresh signed preflight.
+            client.last_depth = self._preview_depth
+            self._market_client = client
+        if self.plan.venue == "NonKYC" and self.on_update is not None:
+            client.on_partial = self._pending_report
+        return client
 
     def is_set(self):
         now = time.monotonic()
@@ -1261,6 +1289,14 @@ class Session:
             if report.filled and not self.plan.manual:
                 return False  # cancel remaining size before settling the cycle
         return bool(self.active)
+
+    def _nonkyc_capacity(self, count):
+        """Wait only between orders, with room for one extra public clock read."""
+        delay = _nonkyc_delay(count)
+        if not delay:
+            return True
+        self._publish(phase="Waiting", reason="Waiting for exchange request capacity.")
+        return self._wait(delay)
 
     def _wait(self, seconds=INTERVAL):
         if self.is_set():
@@ -1298,7 +1334,7 @@ class Session:
         if self.stop.wait(max(0, until - time.monotonic())):
             return False
         if self.quote_until is not None and time.monotonic() >= self.quote_until:
-            self.notify("Quote lifetime reached. Canceling remaining orders.")
+            self.notify(_QUOTE_EXPIRED)
             return False
         return not self.is_set()
 
@@ -1330,9 +1366,10 @@ class Session:
             self._publish(phase="Quoting", reason="Working order status verified by the exchange.")
         else:
             self._publish(phase="Waiting", reason="Order closure verified.")
+        state = f"closed ({report.status})" if report.terminal else "open"
         self.notify(
-            f"{ticket.side} {ticket.qty:f} at {ticket.price:f}   /   {report.status}   /   "
-            f"Filled {report.filled:f} FIRO"
+            f"{ticket.side} order {state} at {ticket.price:f} USDT   ·   "
+            f"Filled {report.filled:f} of {ticket.qty:f} FIRO"
         )
 
     def _revision(self, ticket, saved):
@@ -1361,6 +1398,20 @@ class Session:
             self._publish(settled=tuple(fills), phase="Reconciled", reason="Fills and fees reconciled.")
         return reports
 
+    def _pending_report(self, ticket, report, *, publish=True):
+        # Watch for fills between status checks. A failed cancellation also
+        # invalidates the marker even if the journal quantity did not change.
+        prior = self._latest_reports.get(ticket.client_id)
+        if prior and prior.filled > report.filled:
+            report = prior
+        if report != prior:
+            self._active_checked_at.pop(ticket.client_id, None)
+        if report.status not in UNVERIFIED_STATUSES:
+            report = replace(report, status="Check status")
+        self._latest_reports[ticket.client_id] = report
+        if publish and report != prior:
+            self._publish()
+
     def _cleanup(self):
         failed = False
         closed_early = False
@@ -1380,10 +1431,11 @@ class Session:
                 self._record(ticket, report)
             except Exception:  # noqa: BLE001 - still cancel the other side
                 failed = True
-                saved = _saved_report(self.profile, ticket)
-                if saved and not saved.terminal and saved != self._latest_reports.get(ticket.client_id):
-                    self._latest_reports[ticket.client_id] = saved
-                    self._active_checked_at.pop(ticket.client_id, None)
+                saved = _saved_report(self.profile, ticket) or self._latest_reports.get(
+                    ticket.client_id
+                )
+                if saved and not saved.terminal:
+                    self._pending_report(ticket, saved, publish=False)
                 if _cancel_unsent(client):
                     self._skipped_cancels.append(ticket.side)
                     self._publish(
@@ -1554,6 +1606,13 @@ class Session:
                     # The first bid filled completely. Even a rejected book or
                     # lagging account snapshot must mark the settled position.
                     self.exposure = self.exposure.after_fills(self.profile)
+                    # Fill history used two slots. Only wait once the bid is closed.
+                    if (
+                        allow is None
+                        and self.plan.venue == "NonKYC"
+                        and not self._nonkyc_capacity(nonkyc_trade.PREFLIGHT_REQUESTS)
+                    ):
+                        return
                 client = self._client(self)
                 market = self._preflight(client, allow=allow, bounds=self.bounds)
                 if allow is None:
@@ -1676,11 +1735,9 @@ class Session:
             # A quick confirmation can share NonKYC's ten-second window with
             # the preview. Leave room for both legs before placing the bid.
             if self.plan.venue == "NonKYC":
-                delay = read_delay(16 if self.plan.paired else 8)
-                if delay:
-                    self._publish(phase="Waiting", reason="Waiting for exchange request capacity.")
-                    if not self._wait(delay):
-                        break
+                legs = 2 if self.plan.paired else 1
+                if not self._nonkyc_capacity(legs * nonkyc_trade.ORDER_REQUESTS):
+                    break
             missing = ()
             change = None
             try:
@@ -1705,7 +1762,7 @@ class Session:
                 # Cleanup must confirm both orders before a new cycle can start.
                 if self.quote_until is None or time.monotonic() < self.quote_until:
                     raise
-                self.notify("Quote lifetime reached. Canceling remaining orders.")
+                self.notify(_QUOTE_EXPIRED)
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -1742,12 +1799,12 @@ class Session:
                 if change is None:
                     self.exposure = self.exposure.after_fills(self.profile)
                 self._publish()
-                delay = 0
                 if self.plan.venue == "MEXC":
-                    delay = depth_delay()
-                elif self.plan.venue == "NonKYC":
-                    delay = read_delay(3)
-                if delay and not self._wait(delay):
+                    if (delay := depth_delay()) and not self._wait(delay):
+                        break
+                elif self.plan.venue == "NonKYC" and not self._nonkyc_capacity(
+                    nonkyc_trade.PRICE_REQUESTS
+                ):
                     break
                 self._mark()
             if self.plan.manual:

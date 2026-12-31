@@ -61,6 +61,11 @@ class SessionProgressTests(unittest.TestCase):
         self.client.query.side_effect = lambda t: report(t, 1)
         self.client.cancel.side_effect = lambda t: report(t, 1, terminal=True)
         self.run_plan(MANUAL)
+        self.assertIn("buy order open at 0.56 USDT   ·   Filled 0 of 5 FIRO", self.messages)
+        self.assertIn("buy order open at 0.56 USDT   ·   Filled 1 of 5 FIRO", self.messages)
+        self.assertIn(
+            "buy order closed (Cancelled) at 0.56 USDT   ·   Filled 1 of 5 FIRO", self.messages
+        )
         first = self.updates[0]
         self.assertEqual(first.started, 10)
         self.assertIsNone(first.checked_at)

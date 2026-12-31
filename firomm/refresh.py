@@ -39,12 +39,18 @@ def close_stream(ws, sock):
                 connection.close()
 
 
+class SlowClockSample(ValueError):
+    """A valid server timestamp arrived too late to use for pricing."""
+
+
 def clock_sample(data, requested, received, previous=None):
     # Charge the entire request time to the earliest possible execution.
     server = data["serverTime"]
     elapsed = received - requested
-    if type(server) is not int or not 0 < server < 32503680000000 or not 0 <= elapsed <= 1000:
+    if type(server) is not int or not 0 < server < 32503680000000 or not 0 <= elapsed:
         raise ValueError("Invalid server time")
+    if elapsed > 1000:
+        raise SlowClockSample(f"clock check too slow ({elapsed} ms, limit 1000 ms).")
     offset = server - requested
     if previous is not None and abs(offset - previous) > 1000:
         raise ValueError("Unexpected server clock change")
