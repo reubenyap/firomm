@@ -211,6 +211,13 @@ class TradeDashboard(QWidget):
         self.sides = dict(zip(("buy", "sell"), tiles(box, 2), strict=True))
         for name, tile in self.sides.items():
             tile.title.setObjectName(name)
+        self.quote_timing = label(style="muted", wrap=True)
+        self.quote_timing.setAccessibleName("Planned quote checks")
+        self.quote_timing.setToolTip(
+            "Planned local checks can be delayed by requests or exchange cooldowns. "
+            "A quote deadline requests cancellation; it does not confirm closure."
+        )
+        box.addWidget(self.quote_timing)
         self.outlook = label(style="subhead", wrap=True)
         box.addWidget(self.outlook)
         self.metrics = tiles(box, 3)
@@ -260,6 +267,9 @@ class TradeDashboard(QWidget):
         self.heading.setText(title)
         self.age.clear()
         self.checked_at = self.book_at = self.deadline = None
+        self._live = None
+        self.quote_timing.clear()
+        self.quote_timing.hide()
         self.summary.clear()
         self.outlook.hide()
         self.breakdown.hide()
@@ -333,13 +343,15 @@ class TradeDashboard(QWidget):
         daily.show()
 
     @accounting_precision
-    def _orders(self, plan, tickets, reports=None, totals=None):
+    def _orders(self, plan, tickets, reports=None, totals=None, *, update=None, now=None):
         for side, tile in self.sides.items():
             if side not in plan.sides:
                 tile.hide()
                 continue
             tile.show()
-            ticket = next((t for t in tickets if t.side == side), None)
+            index, ticket = next(
+                ((i, t) for i, t in enumerate(tickets) if t.side == side), (None, None)
+            )
             status = "Waiting"
             value = "No order"
             note = ""
@@ -353,15 +365,31 @@ class TradeDashboard(QWidget):
                     status = (
                         "Awaiting exchange"
                         if report is None
+                        else "Closure verified"
+                        if report.terminal
                         else "Partially filled"
                         if report.filled
                         else "Open"
                     )
+                    if update and update.phase == "Cancelling" and not (report and report.terminal):
+                        status = "Cancellation requested"
                     note = (
                         f"Filled {number(report.filled)} of {number(ticket.qty)} FIRO"
                         if report
                         else "Submission may be live"
                     )
+                    if report:
+                        remaining = ticket.qty - report.filled
+                        note += (
+                            f"   ·   {number(remaining)} FIRO unfilled, order closed"
+                            if report.terminal
+                            else f"   ·   {number(remaining)} FIRO remaining"
+                        )
+                        if status == "Cancellation requested":
+                            note += f"   ·   Last verified: {report.status}"
+            elif update and update.phase == "Reconciling":
+                status = "Reconciling fills"
+                note = "Checking recorded fills and fees before another cycle."
             if totals is not None:
                 progress = (
                     f"Session {number(totals[side])} FIRO · no session cap"
@@ -369,7 +397,71 @@ class TradeDashboard(QWidget):
                     else f"Session {number(totals[side])} / {number(plan.total)} FIRO"
                 )
                 note = "   ·   ".join(filter(None, (note, progress)))
+            if ticket and update:
+                details = []
+                since = update.active_since[index] if index < len(update.active_since) else None
+                checked = (
+                    update.active_checked_at[index] if index < len(update.active_checked_at) else None
+                )
+                if since is not None and 0 <= since <= now:
+                    details.append(f"Attempt started {int(now - since)}s ago")
+                if reports.get(ticket) is not None:
+                    details.append(
+                        f"Status checked {int(now - checked)}s ago"
+                        if checked is not None and 0 <= checked <= now
+                        else "Status check time unavailable"
+                    )
+                details.append(self._quote_distance(plan, ticket, update.book, now))
+                note += "\n" + "   ·   ".join(details)
             tile.display(f"{side.upper()}   /   {status}", value, note)
+
+    @accounting_precision
+    def _quote_distance(self, plan, ticket, book, now):
+        if not (
+            book
+            and book.venue == plan.venue
+            and book.healthy
+            and book.bids
+            and book.asks
+            and book.at <= now * 1000 <= book.valid_until
+        ):
+            return "No fresh external price"
+        buy = ticket.side == "buy"
+        best = book.bids[0][0] if buy else book.asks[0][0]
+        side = "bid" if buy else "ask"
+        behind = best - ticket.price if buy else ticket.price - best
+        if not behind:
+            return f"At best external {side}"
+        direction = "behind" if behind > 0 else "ahead of"
+        return f"{number(abs(behind))} USDT {direction} best external {side}"
+
+    def _quote_checks(self, now):
+        if self._live is None:
+            return
+        plan, update = self._live
+        self._orders(
+            plan,
+            update.active,
+            dict(zip(update.active, update.active_reports, strict=True)),
+            {"buy": update.bought, "sell": update.sold},
+            update=update,
+            now=now,
+        )
+        timing = []
+        if update.next_check is not None:
+            timing.append(
+                f"Next planned check in {ceil(update.next_check - now)}s"
+                if update.next_check > now
+                else "Planned check due"
+            )
+        if update.quote_deadline is not None and update.active:
+            timing.append(
+                f"Quote lifetime ends in {ceil(update.quote_deadline - now)}s"
+                if update.quote_deadline > now
+                else "Quote lifetime reached; closure unverified"
+            )
+        self.quote_timing.setText("   ·   ".join(timing))
+        self.quote_timing.setVisible(bool(timing))
 
     def review(self, plan, market, tickets, risk, *, checked_at=None):
         self.stats = SessionPerformance()
@@ -472,12 +564,8 @@ class TradeDashboard(QWidget):
         if update.checked_at is not None:
             self.checked_at = update.checked_at
         self.heading.setText(plan.mode + "   /   Session monitor")
-        self._orders(
-            plan,
-            update.active,
-            dict(zip(update.active, update.active_reports, strict=True)),
-            {"buy": update.bought, "sell": update.sold},
-        )
+        self._live = plan, update
+        self._quote_checks(time.monotonic())
         self._account(update.market, update.turnover, plan)
         book = update.book
         if book:
@@ -503,6 +591,7 @@ class TradeDashboard(QWidget):
             self._results(p, live=True, pending=pending)
 
     def tick(self, now):
+        self._quote_checks(now)
         if self.balance_checked_at is not None:
             self.balance_age.setText(f"Checked {max(0, int(now - self.balance_checked_at))}s ago")
         if self.checked_at is not None:

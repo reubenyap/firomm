@@ -1,7 +1,7 @@
 """Bounded, one-venue real spot sessions. No paper balances, fill models or restart automation."""
 
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal as D
 from math import ceil
@@ -1070,6 +1070,8 @@ class SessionUpdate:
     external book has its own monotonic timestamp in ms. Reports line up with
     active tickets, with None until a verified response. Turnover includes open
     reservations at their limits. Bought and sold include reported partial fills.
+    Attempt/report times are local monotonic timestamps aligned with active.
+    next_check is a planned wake-up, not a promise of a completed network check.
     """
 
     started: float | None
@@ -1085,6 +1087,13 @@ class SessionUpdate:
     book: Book | None = None
     # Only executions newly reconciled for closed tickets, once per batch.
     settled: tuple[tuple[str, Fill], ...] = ()
+    phase: str = ""
+    reason: str = ""
+    next_check: float | None = None
+    # Local attempt times and verified report times line up with active tickets.
+    active_since: tuple[float | None, ...] = ()
+    active_checked_at: tuple[float | None, ...] = ()
+    quote_deadline: float | None = None
 
 
 _CANCELED = (
@@ -1111,6 +1120,9 @@ class Session:
         self.on_update = on_update
         self._market = self._checked_at = self._book = self._closed_turnover = None
         self._open_reports = {}
+        self._active_since = {}
+        self._active_checked_at = {}
+        self._phase, self._reason, self._next_check = "Checking", "Checking balances and prices.", None
         self.filled = _zero()
         self.active = {}
         self.reports = []
@@ -1130,7 +1142,9 @@ class Session:
         until = self.started + self.plan.minutes * 60
         return min(until, self.midnight) if self.midnight is not None else until
 
-    def _publish(self, reserved=None, *, settled=()):
+    def _publish(self, reserved=None, *, settled=(), phase=None, reason="", next_check=None):
+        if phase is not None:
+            self._phase, self._reason, self._next_check = phase, reason, next_check
         if self.on_update is None:
             return
         active = tuple(self.active.values())
@@ -1158,13 +1172,20 @@ class Session:
             self._session_deadline(),
             self._book,
             settled,
+            self._phase,
+            self._reason,
+            self._next_check,
+            tuple(self._active_since.get(t.client_id) for t in active),
+            tuple(self._active_checked_at.get(t.client_id) for t in active),
+            min(self.quote_until, self._session_deadline()) if self.quote_until is not None else None,
         )
         try:
             self.on_update(update)
         except Exception:  # noqa: BLE001 - never interrupt cancellation or mask a failed settlement
             self.on_update = None
             self.stop.set()
-            self.notify("Session monitoring failed. Stopping and checking outstanding orders.")
+            with suppress(Exception):
+                self.notify("Session monitoring failed. Stopping and checking outstanding orders.")
 
     def _client(self, stop):
         # Keep raw depth continuity across preflights and price checks.
@@ -1191,6 +1212,7 @@ class Session:
         # A private message is only a wake-up signal. Use the signed status
         # lookup for identity and quantities, even on duplicates or reconnect.
         self.stream.changed.clear()
+        self._publish(phase="Checking", reason="Checking working orders after a private update.")
         for ticket in tuple(self.active.values()):
             report = self._client(self).query(ticket)
             self._observe(ticket, report)
@@ -1205,12 +1227,28 @@ class Session:
         until = min(now + seconds, self._session_deadline())
         if self.quote_until is not None:
             until = min(until, self.quote_until)
+        self._publish(
+            phase="Quoting" if self.active else "Waiting",
+            reason=(
+                "Working orders last verified by the exchange."
+                if self.active
+                else self._reason
+                if self._phase == "Waiting"
+                else "Waiting for the next quote cycle."
+            ),
+            next_check=until,
+        )
         # Coalesce bursts into at most one extra status pass. A stream cannot
         # postpone normal polling, spend cancellation capacity or skip cooldown.
         while self.stream and self.active and not self.is_set() and now < until:
             if self.stream.changed.is_set() and can_poll_orders(len(self.active)):
                 if not self._early_check():
                     return False
+                self._publish(
+                    phase="Quoting",
+                    reason="Working order status verified after a private update.",
+                    next_check=until,
+                )
                 break
             if self.stop.wait(min(0.25, until - now)):
                 return False
@@ -1227,6 +1265,8 @@ class Session:
         if report.terminal:
             del self.active[ticket.client_id]
             self._open_reports.pop(ticket.client_id, None)
+            self._active_since.pop(ticket.client_id, None)
+            self._active_checked_at.pop(ticket.client_id, None)
             if self._closed_turnover is not None:
                 self._closed_turnover += ticket.price * report.filled
             if report.filled:
@@ -1234,7 +1274,19 @@ class Session:
             self.filled[ticket.side] += report.filled
         elif self.on_update is not None:
             self._open_reports[ticket.client_id] = report
-        self._publish()
+            self._active_checked_at[ticket.client_id] = time.monotonic()
+        if self._phase == "Cancelling" and self.active:
+            self._publish()
+        elif report.terminal and self.active:
+            self._publish(
+                phase="Checking", reason="An order closed. Other tracked orders may still be live."
+            )
+        elif report.terminal and self.reports:
+            self._publish(phase="Reconciling", reason="Order closure verified. Fills and fees pending.")
+        elif self.active:
+            self._publish(phase="Quoting", reason="Working order status verified by the exchange.")
+        else:
+            self._publish(phase="Waiting", reason="Order closure verified.")
         self.notify(
             f"{ticket.side} {ticket.qty:f} at {ticket.price:f}   /   {report.status}   /   "
             f"Filled {report.filled:f} FIRO"
@@ -1242,15 +1294,25 @@ class Session:
 
     def _settle_reports(self, *, possibly_live=False):
         reports, self.reports = self.reports, []
+        if reports and not (possibly_live or self.active):
+            self._publish(
+                phase="Reconciling", reason="Order closure verified. Reconciling fills and fees."
+            )
         fills = _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
         self.plan.check_fees(fill for _, fill in fills)
         if reports:
-            self._publish(settled=tuple(fills))
+            self._publish(
+                settled=tuple(fills), phase="Reconciling", reason="Fills and fees reconciled."
+            )
         return reports
 
     def _cleanup(self):
         failed = False
         closed_early = False
+        if self.active:
+            self._publish(
+                phase="Cancelling", reason="Cancellation requested. Waiting for verified closure."
+            )
         for ticket in tuple(self.active.values()):
             try:
                 client = self._client(Event())
@@ -1282,6 +1344,7 @@ class Session:
         # Strip only the confirmed remainder. Keep original tickets intact for
         # order lookup, cancellation and validating subsequent executions.
         client = self._client(self)
+        self._publish(phase="Checking", reason="Checking market prices.")
         if self.active:
             book = client.prices(self.exposure.orders, self.bounds)
         else:
@@ -1306,6 +1369,7 @@ class Session:
         self.notify(
             f"Keeping both {self.plan.venue} quotes. Bid {pair[0].price:f} / ask {pair[1].price:f}."
         )
+        self._publish(phase="Quoting", reason="Keeping both verified quotes.")
         return True
 
     def _rest(self):
@@ -1315,6 +1379,7 @@ class Session:
             polls += 1
             if not self.plan.manual and self.quote_until is None and polls >= 2:
                 return
+            self._publish(phase="Checking", reason="Checking working order status.")
             for ticket in tuple(self.active.values()):
                 client = self._client(self)
                 report = client.query(ticket)
@@ -1323,12 +1388,16 @@ class Session:
                     return  # Retire range quotes and fee-bearing remainders before trade history.
                 if report.terminal or report.filled <= partials.get(ticket, ZERO):
                     continue
+                self._publish(
+                    phase="Reconciling",
+                    reason="Verifying partial fills and fees. The remaining order may still be live.",
+                )
                 fills = client.fills(ticket, report)
                 reconcile(self.profile, ticket, report, fills=fills)
                 self.plan.check_fees(fills)
                 partials[ticket] = report.filled
                 self.exposure = self.exposure.after_partial(self.profile, ticket, report.filled)
-                self._publish()
+                self._publish(phase="Quoting", reason="Partial fills verified; the order remains open.")
             if self.active and not self.is_set():
                 if len(self.active) == 2:
                     if not self._retain_pair():
@@ -1342,6 +1411,7 @@ class Session:
             raise TradingError("Order closed early. Check the venue before restarting.")
 
     def _preflight(self, client, **kwargs):
+        self._publish(phase="Checking", reason="Checking balances, prices and existing orders.")
         start = time.monotonic()
         market = client.preflight(**kwargs)
         day = live_limits.exchange_day(market.server_ms)
@@ -1396,6 +1466,7 @@ class Session:
         self._publish()
         if not orders:
             reason = _wait_reason(self.plan, market, self.filled, elapsed)
+            self._publish(phase="Waiting", reason=reason)
             message = f"{reason} No order sent this cycle."
             if now + INTERVAL < self._session_deadline():
                 message += f" Next check in about {INTERVAL} seconds."
@@ -1448,9 +1519,15 @@ class Session:
             if self.is_set():
                 return
             reserve(self.profile, ticket, self.entry.key, allow, server_ms=market.server_ms)
-            self._publish(reserved=ticket)
+            self._active_since[ticket.client_id] = time.monotonic()
+            self._publish(
+                reserved=ticket,
+                phase="Submitting",
+                reason=f"Submitting the {ticket.side}. Waiting for an exchange response.",
+            )
             if self.is_set():
                 mark_unsent(self.profile, ticket)
+                self._active_since.pop(ticket.client_id, None)
                 return
             if self.plan.paired and not self.active:
                 # A lone order rests for two intervals including submission and
@@ -1463,12 +1540,14 @@ class Session:
             except biconomy_trade.OrderRejected as exc:
                 mark_rejected(self.profile, ticket, exc.code)
                 del self.active[ticket.client_id]
+                self._active_since.pop(ticket.client_id, None)
                 raise
             except (TradingError, ReadError):
                 # A deadline or local request budget can expire during the journal commit.
                 if client.post_attempted is False:
                     del self.active[ticket.client_id]
                     mark_unsent(self.profile, ticket)
+                    self._active_since.pop(ticket.client_id, None)
                 raise
             self._observe(ticket, result)
             if self.active and result.filled and (self.plan.paired or result.fee):
@@ -1489,6 +1568,7 @@ class Session:
             return self._run_session()
         finally:
             self._market_client = None
+            self._next_check = None
             self._publish()
 
     def _run_session(self):
@@ -1529,8 +1609,10 @@ class Session:
             # the preview. Leave room for both legs before placing the bid.
             if self.plan.venue == "NonKYC":
                 delay = read_delay(16 if self.plan.paired else 8)
-                if delay and not self._wait(delay):
-                    break
+                if delay:
+                    self._publish(phase="Waiting", reason="Waiting for exchange request capacity.")
+                    if not self._wait(delay):
+                        break
             missing = ()
             change = None
             try:

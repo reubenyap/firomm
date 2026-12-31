@@ -28,7 +28,10 @@ class SetupLayoutTests(unittest.TestCase):
 
     def test_paired_inputs_share_a_row_and_keep_labels_when_switching_views(self):
         panel = self.panel
-        for first, second in (("total", "clip"), ("lower", "upper"), ("spread", "fee_pct")):
+        # Quote size and the session allowance have their own sections.
+        self.assertLess(panel.fields["clip"].y(), panel.fields["total"].y())
+        self.assertTrue(panel.sizing_heading.isVisible() and panel.session_heading.isVisible())
+        for first, second in (("lower", "upper"), ("spread", "fee_pct")):
             left, right = (panel.labels[key].buddy() for key in (first, second))
             self.assertEqual(left.y(), right.y())
             self.assertLess(left.geometry().right(), right.x())

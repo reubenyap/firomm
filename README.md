@@ -23,6 +23,12 @@ Upgrading from FIRO Paper Desk keeps the same [profile directory](docs/operator.
 
 ## Real trading
 
+**New in 0.15.0**
+
+* A persistent status panel shows the current check, waiting reason or recovery step while you scroll. Its actions use the existing setup, preview and stop controls. Starting a session still requires the full confirmation.
+* **Simple → Provide liquidity** separates **Quote size** from **Session allowance**. Choose a depth share or fixed size, then a finite cap, a budget calculation or **Unlimited session volume**. The sizing summary explains which limits apply.
+* The live quote monitor shows remaining FIRO, time since the local submission attempt and last verified order status, distance from a fresh external best price and the next planned check. Cancellation requests remain distinct from verified closure.
+
 **New in 0.13.3**
 
 * **Unlimited** previews now show whether the next orders would fit your inventory and daily turnover limits after either first order fills. Check those estimates before confirming. A zero session cap leaves all other limits in force.
