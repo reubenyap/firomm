@@ -483,8 +483,6 @@ class TradeSetup(QFrame):
         self.by_budget.toggled.connect(self._toggle_budget)
         self.mode.currentIndexChanged.connect(self.clear_budget)
         self.venue = None
-        form.addWidget(self.by_budget)
-        form.addWidget(self.budget)
         self.fixed_size = QCheckBox("Fixed size (ignore depth share)")
         self.fixed_size.setToolTip(
             "Use Max per order even on thin books. Remaining size and inventory targeting "
@@ -529,9 +527,24 @@ class TradeSetup(QFrame):
         self._editing_spread = False
         self.spread.textChanged.connect(self._set_width)
         self.fields["width"].textChanged.connect(self._set_spread)
-        self._row(form, "total", "clip")
+        self._row(form, "clip")
         self._row(form, "participation")
         self.fixed_size.toggled.connect(self._fixed_changed)
+        self.session_heading = label("Session allowance", "subhead")
+        form.addWidget(self.session_heading)
+        self.unlimited = QCheckBox("Unlimited session volume")
+        self.unlimited.setToolTip(
+            "Remove only the cumulative FIRO cap. Order size, funds, duration, inventory "
+            "and daily limits still apply. Turning this off requires a new finite cap."
+        )
+        self.unlimited.toggled.connect(self._toggle_unlimited)
+        form.addWidget(self.unlimited)
+        self._row(form, "total")
+        form.addWidget(self.by_budget)
+        form.addWidget(self.budget)
+        self.size_summary = label(style="muted", wrap=True)
+        self.size_summary.setAccessibleName("Sizing summary")
+        form.addWidget(self.size_summary)
         self.price_heading = label("Pricing and duration", "subhead")
         form.addWidget(self.price_heading)
         self._row(form, "lower", "upper")
@@ -597,6 +610,9 @@ class TradeSetup(QFrame):
         self.draft_edited.connect(self._show_sizing_note)
         self.budget_changed.connect(self._show_sizing_note)
         self.step_changed.connect(self._show_sizing_note)
+        self.draft_edited.connect(self._sync_sizing)
+        self.budget_changed.connect(self._sync_sizing)
+        self.step_changed.connect(self._sync_sizing)
         self.feedback = label(style="warning", wrap=True)
         self.feedback.hide()
         layout.addWidget(self.feedback)
@@ -676,6 +692,82 @@ class TradeSetup(QFrame):
         if active and self.mode.currentData() == "Two-sided range":
             self.budget.seed_range()
         self.budget.edited()
+
+    def _toggle_unlimited(self, active):
+        total = self.fields["total"]
+        if active:
+            # This is an explicit choice, never a side effect of a budget error.
+            self.by_budget.setChecked(False)
+            total.setText("0")
+        elif zero_total(total.text()):
+            total.setText("")
+        self.clear_error()
+        self.draft_edited.emit()
+
+    def _sync_sizing(self):
+        """Reflect canonical values without storing another sizing policy."""
+        mode = self.mode.currentData()
+        simple = self.simple.isChecked()
+        automated = not mode.startswith("Limit")
+        paired = mode == "Two-sided range"
+        unlimited = (
+            automated and not self.by_budget.isChecked() and zero_total(self.fields["total"].text())
+        )
+        with QSignalBlocker(self.unlimited):
+            self.unlimited.setChecked(unlimited)
+        self.unlimited.setVisible(simple and automated and not self.limits_page)
+        self._show_field(
+            "total",
+            not self.limits_page and not self.by_budget.isChecked() and not (simple and unlimited),
+        )
+        if simple and paired:
+            self._show_field("participation", not self.limits_page and not self.fixed_size.isChecked())
+        self.size_summary.setText(self.sizing_summary())
+        self.size_summary.setVisible(simple and not self.limits_page)
+
+    def sizing_summary(self):
+        """Describe current amounts; preview remains the authority for valid orders."""
+        mode = self.mode.currentData()
+        paired = mode == "Two-sided range"
+        data = self.values()
+        if self.by_budget.isChecked() and self.budget_pending():
+            return "Apply the budget calculation to set a finite FIRO cap."
+        try:
+            total = parse_field("total", data["total"], mode)
+        except FieldError:
+            total = None
+        if mode.startswith("Limit"):
+            side = "Buy" if mode == "Limit buy" else "Sell"
+            return (
+                f"{side} up to {number(total)} FIRO in one order."
+                if total is not None
+                else "Enter the FIRO amount for this order, or calculate it from a budget."
+            )
+        try:
+            clip = parse_field("clip", data["clip"], mode)
+        except FieldError:
+            clip = None
+        parts = [f"Up to {number(clip)} FIRO per order" if clip else "Set Max per order"]
+        if total == 0:
+            parts.append("unlimited session volume")
+        elif total is None:
+            parts.append("set a session cap or choose Unlimited")
+        else:
+            unit = "per side" if paired else "for the session"
+            parts.append(f"up to {number(total)} FIRO {unit}")
+        if paired and self.fixed_size.isChecked():
+            parts.append("depth share ignored")
+        else:
+            try:
+                share = parse_field("participation", data["participation"], mode)
+                parts.append(f"at most {number(share)}% of the best level")
+            except FieldError:
+                parts.append("check the depth share")
+        if self.by_budget.isChecked():
+            parts.append("cap calculated from budgets")
+        if total == 0:
+            parts.append("duration, inventory and daily limits still apply")
+        return "; ".join(parts) + "."
 
     def _fixed_changed(self, checked):
         self.fields["participation"].setEnabled(not checked)
@@ -913,7 +1005,14 @@ class TradeSetup(QFrame):
         relevant = field_names(mode)
         for widget in (self.mode_label, self.mode, self.hint):
             widget.setVisible(not self.limits_page)
-        self.sizing_heading.setVisible(not simple)
+        self.sizing_heading.setText("Quote size" if simple else "Order sizing")
+        self.sizing_heading.setVisible(
+            not self.limits_page and (not simple or not mode.startswith("Limit"))
+        )
+        self.session_heading.setText(
+            "Order amount" if mode.startswith("Limit") else "Session allowance"
+        )
+        self.session_heading.setVisible(simple and not self.limits_page)
         self.price_heading.setVisible(not simple)
         for name in FIELDS:
             visible = (
@@ -997,7 +1096,11 @@ class TradeSetup(QFrame):
         return self.fields[name]
 
     def focus_field(self, name):
-        if name in _ADVANCED and name != "width":
+        if (
+            name in _ADVANCED
+            and name != "width"
+            and not (name == "participation" and self.mode.currentData() == "Two-sided range")
+        ):
             self.advanced.setChecked(True)
         self.show_step(name in LIMITS)
         field = self._field(name)

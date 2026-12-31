@@ -74,6 +74,8 @@ The panel requests a snapshot about every five seconds. The age includes request
 
 New profiles start in **Simple**. Follow **Strategy → Limits → Review**. **Advanced** groups order sizing, prices and fees, quote refresh, inventory and daily limits on one form, showing only the settings for your strategy. Both views share a draft. Your advanced settings still apply when you switch back to Simple. Each exchange keeps [its own draft](#remembered-settings). Switching exchanges restores that venue's settings and saved limits, if any. Confirm permissions once per exchange after unlocking.
 
+The status panel above the scrolling desk stays visible through setup, review, trading and recovery. It identifies the current check or waiting reason and offers the existing control for the next step. A permissions hint focuses the checkbox; you must confirm it yourself. **Review confirmation** takes you to the phrase field and cannot start trading. During a session, **Stop and cancel** requests cleanup. **Stopping**, **Cancelling** and **Reconciling** do not confirm that every order is closed.
+
 Simple labels the strategies by goal. **Buy at a specific price** and **Sell at a specific price** use one limit order. **Accumulate FIRO** uses Buyback, **Sell FIRO gradually** uses Liquidation and **Provide liquidity** uses Two-sided range. Switching to Advanced shows the strategy name and keeps the same values.
 
 For **Simple → Provide liquidity**, choose **Check balances** after unlocking. One read fills blank strategy and limit fields where possible. It uses your typed session cap or applied size, even when that amount exceeds the 5% default. Rechecking keeps existing entries. If your holdings or planned fills conflict with retained limits, review **Limits**. Use **Suggest from balances** to refresh generated settings. In Advanced, **Check balances** only reads the account and size rules. Neither action authorizes an order. When rapid checks would exhaust the local request allowance on NonKYC or MEXC, a countdown appears. You can stop the lookup while it waits.
@@ -95,6 +97,8 @@ In review, compare **Your buy** or **Your sell** with the last checked external 
 ### Session volume and thin markets
 
 **Session cap per side** in Provide liquidity and **Total FIRO** in Buyback or Liquidation accept **0**. This explicitly removes the cumulative FIRO cap for the session. A blank field still needs a value. With zero, the desk checks funding for the next order on each active side and can keep replacing filled orders until time runs out or another limit stops it. Buyback and Liquidation can place up to **Max per order** immediately and again each cycle, since there is no finite amount to spread over the duration.
+
+Simple separates **Quote size** from **Session allowance**. The first controls the maximum for each order and its share of the best level, or fixed sizing for Provide liquidity. The second controls cumulative FIRO across the session, directly or through a budget. The summary below these controls describes the current values; preview still checks whether actual orders fit. In Simple, **Unlimited session volume** writes the same zero used in Advanced. Turning it off clears zero so you can enter a finite cap. Selecting Unlimited turns budget sizing off; selecting budget sizing requires a finite calculation again.
 
 **Max per order** stays positive. The desk still checks funds, price, fees, order increments and minimums, inventory bounds, daily order value and the daily loss stop. A single manual limit order requires a positive quantity. **Size from budget** always sets a positive, finite cap. Turn it off to enter zero directly.
 
@@ -135,6 +139,8 @@ Check the settings shown with the draft. In either view, a blank **Share of best
 ### Session monitor
 
 After confirmation, follow the time left, working orders and cumulative FIRO on each side. Totals include reported partial fills. The app still has to verify those fills and their fees against trade history. A waiting strategy may need more time or depth to meet the exchange minimum. Check the status message before changing settings. Daily turnover includes working orders at their limit prices.
+
+Each active quote shows its remaining FIRO, elapsed time since the local submission attempt and age of its last verified order status. Attempt time is not an exchange creation timestamp. Distance compares your price with the same-side best external price only while that book is fresh and healthy; otherwise it says **No fresh external price**. These details use existing checks and add no polling. The next planned check and quote lifetime are local deadlines that requests or exchange cooldowns can delay. A reached deadline or **Cancellation requested** cannot establish closure. An unacknowledged submission remains **Awaiting exchange** until verified.
 
 Recent activity is timestamped in UTC and clears when the session ends. The estimated distance to the daily loss stop uses settled holdings at the last checked bid. It excludes possible fills on working orders. When fills still need to settle, the desk shows the configured stop instead. On the Limits step, **Alert me when a session ends** enables an additional desktop alert. Alerts for problems remain enabled independently.
 

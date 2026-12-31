@@ -252,6 +252,170 @@ class SessionProgressTests(unittest.TestCase):
         self.client.submit.assert_not_called()
         self.assertIsNone(live_limits.saved(self.profile))
 
+    def test_quote_timestamps_separate_attempt_report_and_market_checks(self):
+        def submit(ticket):
+            self.now += 3
+            return report(ticket)
+
+        def query(ticket):
+            self.now += 1
+            return report(ticket)
+
+        def prices(*args, **kwargs):
+            self.now += 0.5
+            return price_book(at=int(self.now * 1000))
+
+        self.client.submit.side_effect = submit
+        self.client.query.side_effect = query
+        self.client.prices.side_effect = prices
+        self.run_plan(MANUAL)
+
+        submitting = next(u for u in self.updates if u.phase == "Submitting")
+        self.assertEqual(submitting.active_since, (10,))
+        self.assertEqual(submitting.active_checked_at, (None,))
+        self.assertEqual(submitting.active_reports, (None,))
+        acknowledged = next(u for u in self.updates if u.active_reports and u.active_reports[0])
+        self.assertEqual(acknowledged.active_since, (10,))
+        self.assertEqual(acknowledged.active_checked_at, (13,))
+        waiting = next(u for u in self.updates if u.next_check is not None)
+        self.assertEqual((waiting.phase, waiting.next_check), ("Quoting", 25))
+        market_check = next(u for u in self.updates if u.book and u.book.at == 26500)
+        self.assertEqual(market_check.active_since, (10,))
+        self.assertEqual(market_check.active_checked_at, (26,))
+        self.assertEqual(market_check.checked_at, 10)
+        self.assertEqual(self.now, 70)
+        self.client.preflight.assert_called_once_with()
+        self.assertEqual(self.client.query.call_count, 4)
+        self.assertEqual(self.client.prices.call_count, 4)
+        self.client.submit.assert_called_once()
+        self.client.cancel.assert_called_once()
+        self.assertEqual(self.updates[-1].active_since, ())
+        self.assertEqual(self.updates[-1].active_checked_at, ())
+        self.assertIsNone(self.updates[-1].next_check)
+
+    def test_quote_timing_uses_existing_lifetime_and_midnight_bound(self):
+        plan = replace(RANGE, venue="MEXC", minutes=1)
+        self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms - 5000)
+        self.run_plan(plan)
+        working = [u for u in self.updates if u.active and u.quote_deadline is not None]
+        self.assertTrue(working)
+        self.assertEqual({u.quote_deadline for u in working}, {15})
+        timed = [u for u in working if u.next_check is not None]
+        self.assertTrue(timed)
+        self.assertEqual({u.next_check for u in timed}, {15})
+        self.assertEqual(self.now, 15)
+        self.client.query.assert_not_called()
+        self.assertEqual(self.client.cancel.call_count, 2)
+
+    def test_waiting_progress_reuses_the_actual_skipped_cycle_reason(self):
+        plan = replace(MANUAL, mode="Buyback", minutes=3, clip=D(3), participation=D(5))
+
+        def stop_after_wait(seconds):
+            self.now += seconds
+            self.stop.set()
+            return True
+
+        with patch.object(self.stop, "wait", side_effect=stop_after_wait):
+            self.run_plan(plan)
+        waiting = next(u for u in self.updates if u.next_check is not None)
+        self.assertEqual(waiting.phase, "Waiting")
+        self.assertIn("Waiting for the buy schedule", waiting.reason)
+        self.assertIn("minimum 1.82 FIRO", waiting.reason)
+        self.assertEqual(waiting.next_check, 22)
+        self.assertEqual(waiting.active, ())
+        self.client.preflight.assert_called_once_with()
+        self.client.submit.assert_not_called()
+
+    def test_cancel_closure_and_reconciliation_are_distinct_progress(self):
+        def cancel(ticket):
+            self.assertEqual(self.updates[-1].phase, "Cancelling")
+            self.assertIn(ticket, self.updates[-1].active)
+            self.assertIn("Waiting for verified closure", self.updates[-1].reason)
+            return report(ticket, 1, terminal=True)
+
+        def trades(ticket, closed):
+            self.assertEqual(self.updates[-1].phase, "Reconciling")
+            self.assertEqual(self.updates[-1].active, ())
+            self.assertIn("Reconciling fills and fees", self.updates[-1].reason)
+            return fills(ticket, closed)
+
+        self.client.cancel.side_effect = cancel
+        self.client.fills.side_effect = trades
+        self.run_plan(MANUAL)
+        completed = [u for u in self.updates if u.settled]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(completed[0].phase, "Reconciling")
+        self.assertEqual(completed[0].reason, "Fills and fees reconciled.")
+        self.assertFalse(outstanding(self.profile))
+
+    def test_failed_cancellation_cannot_claim_all_order_closures_are_verified(self):
+        self.client.cancel.side_effect = TimeoutError
+        with self.assertRaisesRegex(TradingError, "may still be live"):
+            self.run_plan(MANUAL)
+        last = self.updates[-1]
+        self.assertEqual(last.phase, "Cancelling")
+        self.assertEqual(len(last.active), 1)
+        self.assertEqual(last.active_checked_at, (58,))
+        self.assertEqual(last.active_since, (10,))
+        self.assertIsNone(last.next_check)
+        self.assertTrue(outstanding(self.profile))
+        self.assertFalse(any(u.settled for u in self.updates))
+
+    def test_progress_failure_before_submit_keeps_the_reservation_unsent(self):
+        def broken(update):
+            if update.phase == "Submitting":
+                raise RuntimeError("internal details")
+
+        self.run_plan(MANUAL, broken)
+        self.client.submit.assert_not_called()
+        self.client.cancel.assert_not_called()
+        self.assertTrue(self.stop.is_set())
+        self.assertFalse(outstanding(self.profile))
+        self.assertNotIn("internal details", " ".join(self.messages))
+
+    def test_failed_cleanup_display_and_its_notice_cannot_skip_either_cancel(self):
+        def broken(update):
+            if update.phase == "Cancelling":
+                raise RuntimeError("internal monitor details")
+
+        def notify(message):
+            if message.startswith("Session monitoring failed"):
+                raise RuntimeError("internal notice details")
+            self.messages.append(message)
+
+        trading.Session(
+            self.profile,
+            self.entry,
+            replace(RANGE, venue="MEXC"),
+            self.stop,
+            notify,
+            on_update=broken,
+        ).run()
+        self.assertTrue(self.stop.is_set())
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertFalse(outstanding(self.profile))
+        self.assertNotIn("internal", " ".join(self.messages))
+
+    def test_private_check_preserves_the_original_next_scheduled_check(self):
+        changed = Event()
+        changed.set()
+        stream = Mock(changed=changed, throttled=False)
+        with (
+            patch.object(trading, "PrivateStream", return_value=stream),
+            patch.object(trading, "can_poll_orders", return_value=True),
+        ):
+            self.run_plan(replace(MANUAL, private_updates=True))
+        early = next(
+            i
+            for i, update in enumerate(self.updates)
+            if update.reason == "Checking working orders after a private update."
+        )
+        next_check = next(u for u in self.updates[early + 1 :] if u.next_check is not None)
+        self.assertEqual((next_check.phase, next_check.next_check), ("Quoting", 22))
+        self.assertEqual(self.client.query.call_count, 5)
+        self.client.preflight.assert_called_once_with()
+        self.assertEqual(self.now, 70)
+
 
 if __name__ == "__main__":
     unittest.main()

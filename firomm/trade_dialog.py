@@ -62,6 +62,7 @@ from .trade_market import CheckedMarket, MarketPanel
 from .trade_presets import PresetDialog, preferences
 from .trade_setup import _QUOTE_OPTIONS, TradeSetup, label, number
 from .trade_setup import button as action_button
+from .trade_status import TradingStatus
 from .trading import (
     CLIENTS,
     INTERVAL,
@@ -159,6 +160,7 @@ class _Control:
         self.deadline = None
         self.session_cursor = None
         self.session_error = False
+        self.problem = False
         self.interrupted = False
         self.external_ids = ()
         self.confirm_fills = False
@@ -277,6 +279,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                 _Suggestions(venue, plan, fields, warning, action == "suggest"),
                 market,
             )
+            control.problem = bool(warning)
             return
         try:
             summary, tickets, risk = preview_details(plan, market, profile, dashboard=True)
@@ -330,9 +333,11 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     control.session_error = True
                 return
     except (TradingError, ReadError) as exc:
+        control.problem = True
         control.depth_limited = isinstance(exc, OrderSizeError) and exc.depth_limited
         result = str(exc)
     except Exception:  # noqa: BLE001 - never log a request or secret from this thread
+        control.problem = True
         result = "Real trading stopped unexpectedly. Check open orders directly on the exchange."
     finally:
         control.events.put(("done", result))
@@ -349,6 +354,11 @@ class TradeDialog(QDialog):
         self.invalidated = False
         self.setup_visited = False
         self._showing_result = False
+        self._status_problem = ""
+        self._status_operation = ""
+        self._status_update = None
+        self._status_target = None
+        self._recovery_status = ""
         self._suggested = {}
         self.held = _Keys()
         self.needs_setup = False
@@ -420,6 +430,8 @@ class TradeDialog(QDialog):
         checks.addWidget(self.review_step)
         checks.addStretch()
         layout.addWidget(self.readiness)
+        self.operation_status = TradingStatus(self._activate_status)
+        layout.addWidget(self.operation_status)
         body = QHBoxLayout()
         body.setSpacing(14)
         layout.addLayout(body, 1)
@@ -699,11 +711,131 @@ class TradeDialog(QDialog):
             not self.setup.isHidden() and not self.control and not (shortcut and self.needs_setup)
         )
         self.preview.setEnabled(not self.needs_setup)
+        self._refresh_status()
 
     def show_diagnostics(self):
         self.tests.setVisible(
             self.diagnostics.isChecked() and not self.guide.isHidden() and self.venue == "MEXC"
         )
+
+    def _refresh_status(self):
+        """Describe existing state; only the original controls can perform an action."""
+        target = None
+        action = ""
+        if self.invalidated:
+            state, detail = "Trading unavailable", "The profile worker stopped. Check the desk."
+        elif self.control:
+            update = self._status_update if self.monitoring else None
+            phase = getattr(update, "phase", "")
+            reason = getattr(update, "reason", "")
+            if self.control.abort.is_set():
+                state = phase if phase in ("Cancelling", "Reconciling") else "Stopping"
+                detail = (
+                    reason
+                    if phase in ("Cancelling", "Reconciling") and reason
+                    else "Stop requested. Order closure and fills still need verification."
+                )
+            elif self.monitoring:
+                state = phase or "Checking"
+                detail = reason or "Checking prices, balances and order status."
+                next_check = getattr(update, "next_check", None)
+                if next_check is not None:
+                    remaining = next_check - time.monotonic()
+                    timing = (
+                        f"Next planned check in {ceil(remaining)}s."
+                        if remaining > 0
+                        else "Next planned check is due."
+                    )
+                    detail = f"{detail} {timing}"
+                if phase not in ("Cancelling", "Reconciling"):
+                    target, action = self.stop, "Stop and cancel"
+            elif not self.start.isHidden():
+                state = "Review before trading" if self.plan else "Review balance difference"
+                detail = "No new orders authorized. Review the details and enter the displayed phrase."
+                target, action = self.confirm, "Review confirmation"
+            else:
+                state = {
+                    "balances_read": "Checking balances",
+                    "suggest": "Checking suggested settings",
+                    "preview": "Checking draft",
+                    "query": "Checking recovery",
+                    "cancel": "Cancelling",
+                    "fee": "Recording fee verification",
+                    "verify": "Recording external verification",
+                }.get(self._status_operation, "Checking")
+                detail = self.status.text() or "Waiting for the exchange check."
+                if not self.stop.isHidden():
+                    target, action = self.stop, self.stop.text()
+        elif self.order:
+            if self.fee_detail:
+                state = "Fee confirmation required"
+                target, action = self.confirm, "Review fee confirmation"
+            elif not self.query.isHidden() and self.cancel.isHidden():
+                state = "Fills need verification"
+                target, action = self.query, "Check status"
+            else:
+                state = "Recovery required"
+                target, action = self.response, "Review recovery"
+            detail = self._recovery_status or "Verify outstanding orders on the exchange."
+        elif self.session_cursor is not None:
+            state = "Session needs review" if self._status_problem else "Session stopped"
+            detail = self._status_problem or "Review the receipt before preparing another session."
+            target, action = self.return_button, "Return to setup"
+        elif self.setup.isHidden():
+            state, detail = "Check orders", self.status.text() or "Check the exchange directly."
+        elif self.needs_setup:
+            state = "Set up trading keys"
+            detail = "Public prices need no key. Save a trading key before previewing real orders."
+            target, action = self.keys, "Set up API keys"
+        elif problems := getattr(self, "problems", {}):
+            step = "Strategy" if "Strategy" in problems else "Limits"
+            state, detail = f"{step} needs attention", str(problems[step])
+            target, action = self.check_buttons[step], f"Review {step.lower()}"
+        elif self._status_problem:
+            state, detail = "Review required", self._status_problem
+            target, action = (
+                (self.review_fixed, "Review fixed size")
+                if not self.review_fixed.isHidden()
+                else (self.response, "View details")
+            )
+        elif not self.held.unlocked:
+            state = "Unlock to preview"
+            detail = "Local fields are complete. Unlock and confirm this exchange's permissions."
+            target, action = self.phrase, "Review access"
+        elif self.held.get(self.venue) is None:
+            state, detail = "Trading key missing", f"Save a dedicated {self.venue} trading key."
+            target, action = self.keys, "Set up API keys"
+        elif not self.permission.isChecked() or self.venue not in self.held.consent:
+            state = "Confirm permissions"
+            detail = "Review eligibility and key permissions for this exchange before previewing."
+            target, action = self.permission, "Review access"
+        else:
+            state = "Ready to preview"
+            detail = "Local fields are complete. Preview checks current account and market data."
+            target, action = self.preview, "Preview real orders"
+        if target is not None and (not target.isEnabled() or target.isHidden()):
+            target, action = None, ""
+        self._status_target = target
+        self.operation_status.display(f"{self.venue} · {state}", detail, action)
+
+    def _activate_status(self):
+        # A late click cannot turn an old hint into a different operation.
+        target = self._status_target
+        context = self.venue, self.control
+        self._refresh_status()
+        if (
+            target is None
+            or target is not self._status_target
+            or context != (self.venue, self.control)
+            or self.invalidated
+        ):
+            return
+        if target is self.response:
+            self.scroll.verticalScrollBar().setValue(self.response.y())
+        elif isinstance(target, QPushButton):
+            target.click()
+        else:
+            target.setFocus()
 
     def clear_summary(self):
         self.whole_session.hide()
@@ -845,6 +977,8 @@ class TradeDialog(QDialog):
         self._clear_result()
 
     def _clear_result(self):
+        if not self.control:
+            self._status_problem = ""
         self._refresh_draft()
         if self._showing_result and not self.control:
             self._showing_result = False
@@ -853,6 +987,7 @@ class TradeDialog(QDialog):
     def refresh_checks(self):
         """Local checks only. Never imply that a venue has authorized trading."""
         if self._draft_mode is None or self.control or self.order:
+            self._refresh_status()
             return
         problems = {}
         mode = self.mode.currentData()
@@ -884,6 +1019,7 @@ class TradeDialog(QDialog):
                 if issue or hint
                 else "Form complete. Preview checks current balances and venue rules."
             )
+        self._refresh_status()
 
     def review_check(self, name):
         if self.control or self.order or self.invalidated:
@@ -1056,6 +1192,7 @@ class TradeDialog(QDialog):
             self.reset("Balance lookup stopped. No suggestions applied.")
             return
         if missing := balance_warning(market):
+            self.control.problem = True
             self._forget_balances(checked_rules=market.rules)
             self.reset(missing)
             return
@@ -1126,6 +1263,7 @@ class TradeDialog(QDialog):
             else:
                 summary.append("Review your budget and choose Apply size.")
         depth_limited = self.control.depth_limited
+        self.control.problem = bool(warning)
         self.reset("\n".join(summary), title="Check settings" if warning else "Balances checked")
         if refresh:
             self.setup.show_step(False)
@@ -1221,6 +1359,11 @@ class TradeDialog(QDialog):
         window.activateWindow()
 
     def reset(self, message="", *, title=""):
+        self._status_problem = (
+            message if self.control and (self.control.problem or self.control.session_error) else ""
+        )
+        self._status_update = None
+        self._status_operation = ""
         recovery = self.order is not None
         depth_limited = (
             self.control is not None
@@ -1435,6 +1578,7 @@ class TradeDialog(QDialog):
         self.status.setText(text)
         self.review_fixed.setVisible(depth_limited)
         self.response.setVisible(bool(text))
+        self._refresh_status()
 
     def _review_fixed(self):
         if self.control or self.order or self.mode.currentData() != "Two-sided range":
@@ -1573,14 +1717,15 @@ class TradeDialog(QDialog):
         try:
             self._read_keys()
         except (TradingError, VaultError) as exc:
-            self._key_message(str(exc))
+            self._key_message(str(exc), problem=True)
         else:
             self._key_message(
                 f"Trading keys unlocked. They lock after {KEY_IDLE // 60} minutes without input."
             )
             self._check_on_unlock()
 
-    def _key_message(self, message):
+    def _key_message(self, message, *, problem=False):
+        self._status_problem = message if problem else ""
         if self.order:
             message = f"{self._recovery_status}\n{message}"
         self._message(message)
@@ -1719,7 +1864,7 @@ class TradeDialog(QDialog):
             self.phrase.clear()
             if isinstance(exc, FieldError):
                 self.setup.show_error(exc)
-            self._key_message(str(exc))
+            self._key_message(str(exc), problem=True)
             return
         lookup = action in ("balances_read", "suggest")
         entered = (
@@ -1730,6 +1875,8 @@ class TradeDialog(QDialog):
         self._showing_result = testing or lookup or action == "preview"
         self._set_balances()
         self.control = _Control(self.worker_failed)
+        self._status_operation = action
+        self._status_update = None
         self.market.disconnect_feed()
         self.market.hide()
         self.readiness.hide()
@@ -1765,6 +1912,7 @@ class TradeDialog(QDialog):
                 name="real-spot",
             ).start()
         except RuntimeError:
+            self.control.problem = True
             self.reset("Could not start the real trading thread.")
             return
         self.timer.start()
@@ -1809,6 +1957,7 @@ class TradeDialog(QDialog):
         else:
             self.stage.setText("Reconciling")
         self.control.confirm.set()
+        self._refresh_status()
 
     def _set_balances(self, market=None, checked_at=None, *, forget=False, checked_rules=None):
         """Publish or retire one account snapshot for both setup views."""
@@ -1912,6 +2061,7 @@ class TradeDialog(QDialog):
                     self._suggested.clear()
                     if not self.control.abort.is_set():
                         self.stage.setText("Running")
+                    self._status_update = message
                     self.dashboard.running(self.plan, message)
                     self.checked_market.show_orders(self.plan, message.book, message.active)
                 elif stage == "progress":
@@ -1925,16 +2075,20 @@ class TradeDialog(QDialog):
             pass
         except TradingError:
             self.halt()
-        if self.control and not self.control.abort.is_set():
+        if self.control:
             now = time.monotonic()
-            if not self.start.isHidden():
+            if self.monitoring:
+                # Ages must keep advancing while cancellation is in flight.
+                remaining = self.dashboard.tick(now)
+                if not self.control.abort.is_set():
+                    self.clock.setText(remaining)
+            elif not self.control.abort.is_set() and not self.start.isHidden():
                 remaining = f"Confirm in {max(0, ceil(self.control.deadline - now))}s"
                 if self.whole_session.isHidden():
                     self.clock.setText(remaining)
                 else:
                     self.whole_session.set_countdown(remaining)
-            elif self.monitoring:
-                self.clock.setText(self.dashboard.tick(now))
+        self._refresh_status()
 
     def invalidate(self):
         """Do not allow another preview after the profile worker fails."""
