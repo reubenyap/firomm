@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -518,6 +519,7 @@ class TradeSetup(QFrame):
                     field.textChanged.connect(self.budget.recheck)
                 field.textChanged.connect(self.draft_edited)
         self.fields["total"].textChanged.connect(self.budget.refresh)
+        self.fields["total"].editingFinished.connect(self._finish_total)
         self.spread = _amount(
             "Target spread (%)",
             "Total width before price rounding and book adjustments. 2% means 1% on each side.",
@@ -538,6 +540,8 @@ class TradeSetup(QFrame):
             "and daily limits still apply. Turning this off requires a new finite cap."
         )
         self.unlimited.toggled.connect(self._toggle_unlimited)
+        for option in (self.unlimited, self.by_budget):
+            option.installEventFilter(self)
         form.addWidget(self.unlimited)
         self._row(form, "total")
         form.addWidget(self.by_budget)
@@ -704,14 +708,28 @@ class TradeSetup(QFrame):
         self.clear_error()
         self.draft_edited.emit()
 
+    def _finish_total(self):
+        # The checkbox gets focus on press, but changes state on release.
+        self.fields["total"].setModified(False)
+        if QApplication.mouseButtons() & Qt.LeftButton and QApplication.focusWidget() in (
+            self.unlimited,
+            self.by_budget,
+        ):
+            return
+        self._sync_sizing()
+
     def _sync_sizing(self):
         """Reflect canonical values without storing another sizing policy."""
         mode = self.mode.currentData()
         simple = self.simple.isChecked()
         automated = not mode.startswith("Limit")
         paired = mode == "Two-sided range"
+        total = self.fields["total"]
+        # A zero can be the first digit of 0.5 or the middle of editing 20 to 10.
+        # Hiding the editor now would send the next keystroke to another control.
+        editing = total.hasFocus() and total.isModified()
         unlimited = (
-            automated and not self.by_budget.isChecked() and zero_total(self.fields["total"].text())
+            automated and not self.by_budget.isChecked() and not editing and zero_total(total.text())
         )
         with QSignalBlocker(self.unlimited):
             self.unlimited.setChecked(unlimited)
@@ -970,6 +988,9 @@ class TradeSetup(QFrame):
             self.help.hide()
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonRelease and obj in (self.unlimited, self.by_budget):
+            # Also finish a zero edit when the press ended outside the checkbox.
+            QTimer.singleShot(0, self, self._sync_sizing)
         if event.type() == QEvent.FocusIn and self.invalid is None and self.sizing_note.isHidden():
             self.help.setText(obj.toolTip())
             self.help.show()

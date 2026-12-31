@@ -6,13 +6,15 @@ from decimal import Decimal as D
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from firomm.theme import stylesheet
 from firomm.trade_form import FieldError, plan_values
 from firomm.trade_setup import TradeSetup
 from firomm.trading import MODES, Plan
-from tests import delete_widgets
+from tests import delete_widgets, test_trade_dialog
 from tests.test_trading import BOOK
 
 
@@ -92,6 +94,88 @@ class SimpleSizingTests(unittest.TestCase):
         self.assertFalse(panel.fields["total"].text())
         with self.assertRaises(FieldError):
             self.plan()
+
+    def test_decimal_cap_keeps_focus_through_a_leading_zero(self):
+        panel = self.panel
+        total = panel.fields["total"]
+        panel.fields["clip"].setText("0.1")
+        panel.fields["limit"].setText("0.55")
+        for mode in ("Two-sided range", "Buyback", "Liquidation"):
+            with self.subTest(mode=mode):
+                panel.mode.select(mode)
+                panel.show_step(False)
+                total.setFocus()
+                total.selectAll()
+                for digit in "0.5":
+                    self.assertIs(self.app.focusWidget(), total)
+                    QTest.keyClicks(self.app.focusWidget(), digit)
+                    self.app.processEvents()
+                    self.assertFalse(panel.unlimited.isChecked())
+                total.clearFocus()
+                self.assertEqual(self.plan().total, D("0.5"))
+
+    def test_paste_undo_and_finishing_a_zero_cap(self):
+        panel = self.panel
+        total = panel.fields["total"]
+        total.setFocus()
+        total.selectAll()
+        if self.app.platformName() == "offscreen":
+            self.app.clipboard().setText("0.00")
+            total.paste()
+        else:
+            total.insert("0.00")  # Leave the desktop clipboard untouched.
+        self.assertEqual(total.text(), "0.00")
+        self.assertTrue(total.hasFocus())
+        self.assertFalse(panel.unlimited.isChecked())
+        total.undo()
+        self.assertEqual(self.plan().total, 20)
+        total.selectAll()
+        QTest.keyClick(total, Qt.Key_0)
+        QTest.keyClick(total, Qt.Key_Return)
+        self.assertTrue(panel.unlimited.isChecked() and total.isHidden())
+        self.assertTrue(self.plan().unlimited)
+        panel.unlimited.click()
+        total.setFocus()
+        QTest.keyClick(total, Qt.Key_0)
+        total.clearFocus()
+        self.assertTrue(panel.unlimited.isChecked() and total.isHidden())
+
+    def test_clicking_sizing_options_while_entering_zero(self):
+        panel = self.panel
+        total = panel.fields["total"]
+        for option in (panel.unlimited, panel.by_budget):
+            with self.subTest(option=option.text()):
+                total.setFocus()
+                total.selectAll()
+                QTest.keyClick(total, Qt.Key_0)
+                QTest.mouseClick(option, Qt.LeftButton, pos=QPoint(10, option.height() // 2))
+                self.assertTrue(option.isChecked())
+                option.click()
+                self.app.processEvents()
+
+    def test_cancelled_checkbox_click_finishes_zero_edit(self):
+        panel = self.panel
+        total = panel.fields["total"]
+        for option in (panel.unlimited, panel.by_budget):
+            for drag_out in (False, True):
+                with self.subTest(option=option.text(), drag_out=drag_out):
+                    total.setText("10")
+                    total.setFocus()
+                    total.selectAll()
+                    QTest.keyClick(total, Qt.Key_0)
+                    y = option.height() // 2
+                    if drag_out:
+                        QTest.mousePress(option, Qt.LeftButton, pos=QPoint(10, y))
+                        QTest.mouseRelease(option, Qt.LeftButton, pos=QPoint(-10, y))
+                    else:
+                        QTest.mouseClick(option, Qt.LeftButton, pos=QPoint(option.width() - 5, y))
+                    self.app.processEvents()
+                    panel.fields["clip"].setFocus()
+                    self.assertTrue(panel.unlimited.isChecked())
+                    self.assertTrue(self.plan().unlimited)
+                    self.assertTrue(total.isHidden())
+                    self.assertFalse(panel.by_budget.isChecked())
+                    panel.unlimited.click()
 
     def test_budget_is_an_explicit_finite_alternative_to_unlimited(self):
         panel = self.panel
@@ -193,3 +277,26 @@ class SimpleSizingTests(unittest.TestCase):
                 self.assertEqual(panel.scroll.horizontalScrollBar().maximum(), 0)
                 self.assertTrue(panel.unlimited.isVisible())
                 self.assertGreaterEqual(panel.unlimited.width(), panel.unlimited.sizeHint().width())
+
+
+class RememberedCapTests(unittest.TestCase):
+    def test_replacing_the_leading_digit_saves_a_finite_cap(self):
+        harness = test_trade_dialog.TradeDialogTests()
+        self.addCleanup(harness.doCleanups)
+        harness.setUp()
+        dialog = harness.dialog("NonKYC")
+        harness.configure(dialog, "Two-sided range")
+        dialog.setup.simple.click()
+        total = dialog.fields["total"]
+        total.setText("20")
+        total.setFocus()
+        total.setCursorPosition(1)
+        for key in (Qt.Key_Backspace, Qt.Key_1):
+            harness.app.processEvents()
+            self.assertIs(harness.app.focusWidget(), total)
+            QTest.keyClick(harness.app.focusWidget(), key)
+        self.assertEqual(dialog.read_plan().total, 10)
+        dialog.close()
+        reopened = harness.dialog("NonKYC")
+        self.assertFalse(reopened.setup.unlimited.isChecked())
+        self.assertEqual(reopened.read_plan().total, 10)

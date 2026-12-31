@@ -997,7 +997,20 @@ def _client(venue, entry, stop, profile):
     return CLIENTS[venue](entry, stop, profile)
 
 
-def _settle(profile, entry, reports, *, possibly_live=False, skipped=()):
+def _cancel_unsent(client):
+    """Only an explicit pre-dispatch failure proves that no cancel could have been sent."""
+    return client is None or getattr(client, "cancel_attempted", None) is False
+
+
+def _saved_report(profile, ticket):
+    """A failed request can still record a partial fill or contradict a closure."""
+    try:
+        return last_report(profile, ticket)
+    except TradingError:
+        return None
+
+
+def _settle(profile, entry, reports, *, possibly_live=False, skipped=(), on_revision=None):
     """Attempt both cancellations first. A live order always outranks a ledger error."""
     warning = OPEN_WARNING
     if skipped:
@@ -1016,6 +1029,12 @@ def _settle(profile, entry, reports, *, possibly_live=False, skipped=()):
             settled.extend((ticket.side, fill) for fill in fills)
         except Exception:  # noqa: BLE001 - keep the reservation, try every order
             failed = True
+            saved = _saved_report(profile, ticket)
+            if saved is None:
+                saved = replace(report, terminal=False, status="Check status")
+            possibly_live |= not saved.terminal
+            if on_revision and (not saved.terminal or saved.filled != report.filled):
+                on_revision(ticket, saved)
     if possibly_live:
         extra = f" {venue} fills also need reconciliation." if failed else ""
         raise TradingError(warning + extra)
@@ -1052,7 +1071,7 @@ def resolve(profile, entry, venue, *, cancel):
                 reports.append((ticket, report))
         except Exception:  # noqa: BLE001 - preserve both reservations on uncertainty
             possibly_live = True
-            if cancel and (client is None or getattr(client, "cancel_attempted", None) is False):
+            if cancel and _cancel_unsent(client):
                 skipped.append(ticket.side)
     _settle(profile, entry, reports, possibly_live=possibly_live, skipped=skipped)
     remaining = pending(profile)
@@ -1094,6 +1113,10 @@ class SessionUpdate:
     active_since: tuple[float | None, ...] = ()
     active_checked_at: tuple[float | None, ...] = ()
     quote_deadline: float | None = None
+    # Display only. Closed tickets no longer reserve funds or count as live orders.
+    closed: tuple[tuple[Ticket, Report], ...] = ()
+    reconciling: tuple[str, ...] = ()
+    cancel_unsent: tuple[str, ...] = ()
 
 
 _CANCELED = (
@@ -1119,9 +1142,11 @@ class Session:
         self.stop, self.notify = stop, notify
         self.on_update = on_update
         self._market = self._checked_at = self._book = self._closed_turnover = None
-        self._open_reports = {}
+        self._latest_reports = {}
         self._active_since = {}
         self._active_checked_at = {}
+        self._closed = {}
+        self._skipped_cancels = []
         self._phase, self._reason, self._next_check = "Checking", "Checking balances and prices.", None
         self.filled = _zero()
         self.active = {}
@@ -1150,9 +1175,23 @@ class Session:
         active = tuple(self.active.values())
         if reserved is not None:
             active += (reserved,)
-        reports = tuple(self._open_reports.get(t.client_id) for t in active)
         totals = self.filled.copy()
         turnover = self._closed_turnover
+        closed = []
+        for ticket, report in self._closed.values():
+            # History can revise a fill or contradict closure. Correct only the
+            # snapshot. Do not put the order back into the cancellation loop.
+            latest = self._latest_reports.get(ticket.client_id, report)
+            if latest.terminal:
+                closed.append((ticket, latest))
+                change = latest.filled - report.filled
+            else:
+                active += (ticket,)
+                change = -report.filled  # Count the entire reservation below.
+            totals[ticket.side] += change
+            if turnover is not None:
+                turnover += ticket.price * change
+        reports = tuple(self._latest_reports.get(t.client_id) for t in active)
         for ticket, report in zip(active, reports, strict=True):
             if report is not None:
                 totals[ticket.side] += report.filled
@@ -1178,6 +1217,9 @@ class Session:
             tuple(self._active_since.get(t.client_id) for t in active),
             tuple(self._active_checked_at.get(t.client_id) for t in active),
             min(self.quote_until, self._session_deadline()) if self.quote_until is not None else None,
+            closed=tuple(closed),
+            reconciling=tuple(t.side for t, _ in self.reports) if self._phase == "Reconciling" else (),
+            cancel_unsent=tuple(self._skipped_cancels),
         )
         try:
             self.on_update(update)
@@ -1264,7 +1306,8 @@ class Session:
         reconcile(self.profile, ticket, report)
         if report.terminal:
             del self.active[ticket.client_id]
-            self._open_reports.pop(ticket.client_id, None)
+            self._closed[ticket.side] = (ticket, report)
+            self._latest_reports.pop(ticket.client_id, None)
             self._active_since.pop(ticket.client_id, None)
             self._active_checked_at.pop(ticket.client_id, None)
             if self._closed_turnover is not None:
@@ -1273,7 +1316,7 @@ class Session:
                 self.reports.append((ticket, report))
             self.filled[ticket.side] += report.filled
         elif self.on_update is not None:
-            self._open_reports[ticket.client_id] = report
+            self._latest_reports[ticket.client_id] = report
             self._active_checked_at[ticket.client_id] = time.monotonic()
         if self._phase == "Cancelling" and self.active:
             self._publish()
@@ -1292,18 +1335,30 @@ class Session:
             f"Filled {report.filled:f} FIRO"
         )
 
+    def _revision(self, ticket, saved):
+        self._latest_reports[ticket.client_id] = saved
+        if saved.terminal:
+            self._publish()
+        else:
+            self._publish(phase="Check status", reason=OPEN_WARNING)
+
     def _settle_reports(self, *, possibly_live=False):
-        reports, self.reports = self.reports, []
-        if reports and not (possibly_live or self.active):
+        if self.reports and not (possibly_live or self.active):
             self._publish(
                 phase="Reconciling", reason="Order closure verified. Reconciling fills and fees."
             )
-        fills = _settle(self.profile, self.entry, reports, possibly_live=possibly_live)
+        reports, self.reports = self.reports, []
+        fills = _settle(
+            self.profile,
+            self.entry,
+            reports,
+            possibly_live=possibly_live,
+            skipped=self._skipped_cancels,
+            on_revision=self._revision,
+        )
         self.plan.check_fees(fill for _, fill in fills)
         if reports:
-            self._publish(
-                settled=tuple(fills), phase="Reconciling", reason="Fills and fees reconciled."
-            )
+            self._publish(settled=tuple(fills), phase="Reconciled", reason="Fills and fees reconciled.")
         return reports
 
     def _cleanup(self):
@@ -1311,20 +1366,32 @@ class Session:
         closed_early = False
         if self.active:
             self._publish(
-                phase="Cancelling", reason="Cancellation requested. Waiting for verified closure."
+                phase="Cancelling",
+                reason="Checking and cancelling orders. Waiting for verified closure.",
             )
         for ticket in tuple(self.active.values()):
+            client = None
             try:
                 client = self._client(Event())
                 report = client.cancel(ticket)
                 closed_early |= (
-                    report.terminal
-                    and report.filled < ticket.qty
-                    and getattr(client, "cancel_attempted", None) is False
+                    report.terminal and report.filled < ticket.qty and _cancel_unsent(client)
                 )
                 self._record(ticket, report)
             except Exception:  # noqa: BLE001 - still cancel the other side
                 failed = True
+                saved = _saved_report(self.profile, ticket)
+                if saved and not saved.terminal and saved != self._latest_reports.get(ticket.client_id):
+                    self._latest_reports[ticket.client_id] = saved
+                    self._active_checked_at.pop(ticket.client_id, None)
+                if _cancel_unsent(client):
+                    self._skipped_cancels.append(ticket.side)
+                    self._publish(
+                        phase="Cancelling",
+                        reason=f"No cancellation request was sent for the {ticket.side}. Check the exchange.",
+                    )
+                else:
+                    self._publish()
         return self._settle_reports(possibly_live=failed or bool(self.active)), closed_early
 
     def _defer_mark(self, bid, totals=None):
@@ -1519,6 +1586,7 @@ class Session:
             if self.is_set():
                 return
             reserve(self.profile, ticket, self.entry.key, allow, server_ms=market.server_ms)
+            self._closed.pop(ticket.side, None)
             self._active_since[ticket.client_id] = time.monotonic()
             self._publish(
                 reserved=ticket,

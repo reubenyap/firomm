@@ -114,6 +114,7 @@ class Tile(QFrame):
     def display(self, title, value, note="", *, order_id=None):
         self.title.setText(title)
         self.value.setText(value)
+        self.base_note = note
         self.note.setText(note)
         self.note.setVisible(bool(note))
         self.order_id = order_id
@@ -343,76 +344,60 @@ class TradeDashboard(QWidget):
         daily.show()
 
     @accounting_precision
-    def _orders(self, plan, tickets, reports=None, totals=None, *, update=None, now=None):
+    def _orders(self, plan, tickets, update=None):
+        if update is None:
+            orders = {t.side: (t, None) for t in tickets}
+        else:
+            orders = {t.side: (t, r) for t, r in update.closed}
+            for ticket, report in zip(tickets, update.active_reports, strict=True):
+                orders[ticket.side] = ticket, report
+
         for side, tile in self.sides.items():
             if side not in plan.sides:
                 tile.hide()
                 continue
             tile.show()
-            index, ticket = next(
-                ((i, t) for i, t in enumerate(tickets) if t.side == side), (None, None)
-            )
-            status = "Waiting"
-            value = "No order"
-            note = ""
+            ticket, report = orders.get(side, (None, None))
+            status, value, note = "Waiting", "No order", ""
             if ticket:
                 value = f"{number(ticket.qty)} FIRO at {number(ticket.price)} USDT"
-                if reports is None:
+                if update is None:
                     status = "Proposed"
                     note = f"{number(ticket.qty * ticket.price)} USDT before fees"
-                else:
-                    report = reports.get(ticket)
-                    status = (
-                        "Awaiting exchange"
-                        if report is None
-                        else "Closure verified"
-                        if report.terminal
-                        else "Partially filled"
-                        if report.filled
-                        else "Open"
-                    )
-                    if update and update.phase == "Cancelling" and not (report and report.terminal):
-                        status = "Cancellation requested"
+                elif report is None:
+                    status, note = "Awaiting exchange", "Submission may be live"
+                elif report.status in ("Check status", "Disputed fill"):
+                    status = "Check status"
                     note = (
-                        f"Filled {number(report.filled)} of {number(ticket.qty)} FIRO"
-                        if report
-                        else "Submission may be live"
+                        f"Reported fill {number(report.filled)} of {number(ticket.qty)} FIRO"
+                        "   ·   Remainder unverified"
                     )
-                    if report:
-                        remaining = ticket.qty - report.filled
-                        note += (
-                            f"   ·   {number(remaining)} FIRO unfilled, order closed"
-                            if report.terminal
-                            else f"   ·   {number(remaining)} FIRO remaining"
+                else:
+                    remaining = number(ticket.qty - report.filled)
+                    note = f"Filled {number(report.filled)} of {number(ticket.qty)} FIRO"
+                    if report.terminal:
+                        status = (
+                            "Reconciling fills" if side in update.reconciling else "Closure verified"
                         )
-                        if status == "Cancellation requested":
-                            note += f"   ·   Last verified: {report.status}"
-            elif update and update.phase == "Reconciling":
-                status = "Reconciling fills"
-                note = "Checking recorded fills and fees before another cycle."
-            if totals is not None:
+                        note += f"   ·   {remaining} FIRO unfilled, order closed"
+                    else:
+                        status = "Partially filled" if report.filled else "Open"
+                        note += f"   ·   {remaining} FIRO remaining"
+                if update and not (report and report.terminal):
+                    if side in update.cancel_unsent:
+                        status = "Cancel not sent"
+                    elif update.phase == "Cancelling" and status != "Check status":
+                        status = "Cancelling"
+                    if status in ("Cancel not sent", "Cancelling") and report:
+                        note += f"   ·   Last verified: {report.status}"
+            if update:
+                total = update.bought if side == "buy" else update.sold
                 progress = (
-                    f"Session {number(totals[side])} FIRO · no session cap"
+                    f"Session {number(total)} FIRO · no session cap"
                     if plan.unlimited
-                    else f"Session {number(totals[side])} / {number(plan.total)} FIRO"
+                    else f"Session {number(total)} / {number(plan.total)} FIRO"
                 )
                 note = "   ·   ".join(filter(None, (note, progress)))
-            if ticket and update:
-                details = []
-                since = update.active_since[index] if index < len(update.active_since) else None
-                checked = (
-                    update.active_checked_at[index] if index < len(update.active_checked_at) else None
-                )
-                if since is not None and 0 <= since <= now:
-                    details.append(f"Attempt started {int(now - since)}s ago")
-                if reports.get(ticket) is not None:
-                    details.append(
-                        f"Status checked {int(now - checked)}s ago"
-                        if checked is not None and 0 <= checked <= now
-                        else "Status check time unavailable"
-                    )
-                details.append(self._quote_distance(plan, ticket, update.book, now))
-                note += "\n" + "   ·   ".join(details)
             tile.display(f"{side.upper()}   /   {status}", value, note)
 
     @accounting_precision
@@ -439,14 +424,21 @@ class TradeDashboard(QWidget):
         if self._live is None:
             return
         plan, update = self._live
-        self._orders(
-            plan,
-            update.active,
-            dict(zip(update.active, update.active_reports, strict=True)),
-            {"buy": update.bought, "sell": update.sold},
-            update=update,
-            now=now,
-        )
+        for index, ticket in enumerate(update.active):
+            details = []
+            since = update.active_since[index] if index < len(update.active_since) else None
+            checked = update.active_checked_at[index] if index < len(update.active_checked_at) else None
+            if since is not None and 0 <= since <= now:
+                details.append(f"Attempt started {int(now - since)}s ago")
+            if update.active_reports[index] is not None:
+                details.append(
+                    f"Status checked {int(now - checked)}s ago"
+                    if checked is not None and 0 <= checked <= now
+                    else "Status check time unavailable"
+                )
+            details.append(self._quote_distance(plan, ticket, update.book, now))
+            tile = self.sides[ticket.side]
+            tile.note.setText(tile.base_note + "\n" + "   ·   ".join(details))
         timing = []
         if update.next_check is not None:
             timing.append(
@@ -565,7 +557,7 @@ class TradeDashboard(QWidget):
             self.checked_at = update.checked_at
         self.heading.setText(plan.mode + "   /   Session monitor")
         self._live = plan, update
-        self._quote_checks(time.monotonic())
+        self._orders(plan, update.active, update)
         self._account(update.market, update.turnover, plan)
         book = update.book
         if book:
