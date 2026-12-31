@@ -114,6 +114,24 @@ class NonKycTradeTests(unittest.TestCase):
     def writes(self):
         return [call for call in self.conn.request.call_args_list if call.args[0] != "GET"]
 
+    def timed_replies(self, *rows, delays):
+        """Advance both clocks on each response, with selected round trips in ms."""
+        self.replies()
+        self.enterContext(patch("time.monotonic", lambda: self.clock.return_value / 1000))
+        replies = iter(rows)
+
+        def read(_):
+            row = next(replies)
+            self.clock.return_value += delays.get(self.conn.request.call_count, 50)
+            now = EPOCH + self.clock.return_value - 20_000
+            if row is TIME:
+                row = {"serverTime": now}
+            elif isinstance(row, dict) and "marketid" in row:
+                row = dict(row, timestamp=now + row["timestamp"] - EPOCH)
+            return json.dumps(row).encode()
+
+        self.response.read.side_effect = read
+
     def test_rapid_setup_waits_for_a_complete_preflight_before_reading(self):
         from firomm.trade_dialog import _Control, _run
 
@@ -379,6 +397,8 @@ class NonKycTradeTests(unittest.TestCase):
                 ]
                 self.assertEqual(ids, [bid["id"], ask["id"]] if attempted else [ask["id"]])
                 self.assertEqual(updates[-1].cancel_unsent, () if attempted else ("buy",))
+                self.assertFalse(updates[-1].verified_orders)
+                self.assertEqual(updates[-1].active_reports[0].status, "Check status")
                 self.assertFalse(any("Cancellation requested" in u.reason for u in updates))
                 warning = "No cancellation request was sent for the buy"
                 self.assertEqual(warning in error, not attempted)
@@ -402,6 +422,7 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertEqual(last.active_reports[0].filled, 1)
                 self.assertFalse(last.active_reports[0].terminal)
                 self.assertEqual(last.active_checked_at, (None,))
+                self.assertFalse(last.verified_orders)
                 self.assertEqual(last.turnover, D(bid["price"]) * 3)
                 self.assertEqual([t.side for t, _ in last.closed], ["sell"])
                 self.assertEqual(len(self.writes()), 4)
@@ -474,6 +495,252 @@ class NonKycTradeTests(unittest.TestCase):
                     ["/api/v2/createorder"] * 2 + ["/api/v2/cancelorder"] * 2,
                 )
                 self.assertFalse(outstanding(session.profile))
+
+    def test_slow_clock_between_legs_and_on_retention_retries_only_public_time(self):
+        submission, refresh, bid, ask = self.captured_pair()
+        self.timed_replies(
+            *submission[:8],
+            TIME,
+            *submission[8:],
+            TIME,
+            bid,
+            TIME,
+            ask,
+            TIME,
+            *refresh,
+            TIME,
+            bid,
+            ACK,
+            dict(bid, status="Cancelled", isActive=False, remainQuantity="0"),
+            TIME,
+            ask,
+            ACK,
+            dict(ask, status="Cancelled", isActive=False, remainQuantity="0"),
+            delays={9: 1635, 22: 1410},
+        )
+        messages = []
+
+        def notify(message):
+            messages.append(message)
+            if message.startswith("Keeping both NonKYC quotes"):
+                self.stop.set()
+
+        def wait(seconds):
+            self.assertEqual(len(api._recent), 17)
+            self.clock.return_value += round(seconds * 1000)
+            return False
+
+        session = trading.Session(
+            Path(self.enterContext(TemporaryDirectory())),
+            self.entry,
+            replace(RANGE, clip=D(3), fixed_size=True),
+            self.stop,
+            notify,
+        )
+        with (
+            patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id] * 4),
+            patch.object(self.stop, "wait", side_effect=wait),
+        ):
+            self.assertIn("Session ended", session.run())
+        calls = self.conn.request.call_args_list
+        self.assertEqual(len(calls), 37)
+        for start, elapsed in ((8, 1635), (21, 1410)):
+            self.assertEqual([c.args for c in calls[start : start + 2]], [("GET", "/api/v2/time")] * 2)
+            self.assertTrue(any(f"{elapsed} ms" in m and "Retrying" in m for m in messages))
+        self.check_signatures()
+        self.assertEqual(
+            [c.args[1] for c in self.writes()],
+            ["/api/v2/createorder"] * 2 + ["/api/v2/cancelorder"] * 2,
+        )
+        self.assertFalse(outstanding(session.profile))
+
+    def test_second_slow_clock_stops_and_cancels_the_bid_without_an_ask(self):
+        submission, _, bid, _ = self.captured_pair()
+        self.timed_replies(
+            *submission[:8],
+            TIME,
+            TIME,
+            TIME,
+            bid,
+            ACK,
+            dict(bid, status="Cancelled", isActive=False, remainQuantity="0"),
+            delays={9: 1635, 10: 1410},
+        )
+        session = trading.Session(
+            Path(self.enterContext(TemporaryDirectory())),
+            self.entry,
+            replace(RANGE, clip=D(3), fixed_size=True),
+            self.stop,
+            lambda _: None,
+        )
+        with (
+            patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id]),
+            self.assertRaisesRegex(api.NonKycError, "clock check too slow.*1410 ms.*stopped.*Wait"),
+        ):
+            session.run()
+        self.assertEqual(
+            [c.args[1] for c in self.writes()], ["/api/v2/createorder", "/api/v2/cancelorder"]
+        )
+        self.assertFalse(outstanding(session.profile))
+
+    def check_settled_clock(self, before, check, *, active_pair):
+        # After history there is room for the normal check but not its clock retry.
+        self.timed_replies(*before, TIME, *check, delays={len(before) + 1: 1410})
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        session = trading.Session(
+            profile, self.entry, replace(RANGE, clip=D(3), fixed_size=True), self.stop, lambda _: None
+        )
+        waits = []
+
+        def wait(seconds):
+            count = self.conn.request.call_count
+            if count > len(before):
+                self.stop.set()
+                return True
+            if count == len(before):
+                self.assertFalse(session.active or outstanding(profile))
+                self.assertEqual(api.read_delay(len(check)), 0)
+                self.assertEqual(api.read_delay(len(check) + 1), seconds)
+            waits.append(count)
+            self.clock.return_value += round(seconds * 1000)
+            return False
+
+        with (
+            patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id] * 2),
+            patch.object(self.stop, "wait", side_effect=wait),
+        ):
+            session.run()
+        self.assertEqual(waits, [16, len(before)] if active_pair else [len(before)])
+        self.assertEqual(self.conn.request.call_count, len(before) + len(check) + 1)
+        self.assertFalse(outstanding(profile))
+
+    def test_immediate_bid_fill_leaves_room_for_a_slow_recheck(self):
+        submission, _, bid, _ = self.captured_pair()
+        full = dict(bid, status="Filled", isActive=False, executedQuantity="3", remainQuantity="0")
+        fill = dict(
+            TRADE,
+            price=bid["price"],
+            quantity="3",
+            fee="0.00339678",
+            totalWithFee="1.70178678",
+            createdAt=EPOCH + 400,
+        )
+        balances = [dict(BALANCES[0], available="33"), dict(BALANCES[1], available="48.29821322")]
+        self.check_settled_clock(
+            (*submission[:7], dict(full, market=submission[1]["id"]), TIME, dict(full, trades=[fill])),
+            (TIME, submission[1], [], [], balances, FEES, submission[6]),
+            active_pair=False,
+        )
+        self.assertEqual(len(self.writes()), 1)
+
+    def sell_cleanup(self, bid, ask):
+        partial = dict(ask, status="Partly Filled", executedQuantity="1", remainQuantity="2")
+        closed = dict(partial, status="Cancelled", isActive=False)
+        fill = dict(
+            TRADE,
+            side="sell",
+            price=ask["price"],
+            fee="0.00115516",
+            totalWithFee="0.57642484",
+            createdAt=EPOCH + 12_850,
+        )
+        return partial, (
+            *(TIME, bid, ACK, dict(bid, status="Cancelled", isActive=False)),
+            *(TIME, partial, dict(ACK, id=ask["id"]), closed),
+            *(TIME, dict(closed, trades=[fill])),
+        )
+
+    def test_pair_cleanup_and_sell_fill_leave_room_for_a_slow_price_check(self):
+        submission, _, bid, ask = self.captured_pair()
+        partial, cleanup = self.sell_cleanup(bid, ask)
+        self.check_settled_clock(
+            (*submission, TIME, bid, TIME, partial, *cleanup),
+            (TIME, submission[1], submission[6]),
+            active_pair=True,
+        )
+        self.assertEqual(len(self.writes()), 4)
+
+    def run_partial_pair(self, *, stop_after_pair=False, disputed=False):
+        updates = []
+
+        def observe(update):
+            updates.append((self.conn.request.call_count, update))
+            if update.settled or (
+                stop_after_pair and len(update.active) == 2 and all(update.active_reports)
+            ):
+                self.stop.set()
+
+        def wait(seconds):
+            self.clock.return_value += round(seconds * 1000)
+            return False
+
+        session = trading.Session(
+            Path(self.enterContext(TemporaryDirectory())),
+            self.entry,
+            replace(RANGE, clip=D(3), fixed_size=True),
+            self.stop,
+            lambda _: None,
+            on_update=observe,
+        )
+        with (
+            patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id] * 2),
+            patch.object(self.stop, "wait", side_effect=wait),
+        ):
+            if disputed:
+                with self.assertRaisesRegex(api.NonKycError, "Resolve all other"):
+                    session.run()
+            else:
+                session.run()
+        self.assertFalse(outstanding(session.profile))
+        self.assertEqual(len(self.writes()), 4)
+        self.assertEqual([f.qty for _, u in updates for _, f in u.settled], [1])
+        return updates
+
+    def check_sweep_partial(self, quantity):
+        submission, refresh, bid, ask = self.captured_pair()
+        _, cleanup = self.sell_cleanup(bid, ask)
+        buy, sell = refresh[2]
+        # Status checks see zero. Only the subsequent open-orders sweep sees the sale.
+        orders = [buy, dict(sell, status="Partly Filled", executedQuantity=str(quantity))]
+        before = (*submission, TIME, bid, TIME, ask, *refresh[:2], orders)
+        self.timed_replies(*before, *cleanup, delays={len(before) + 2: 4000})
+        updates = self.run_partial_pair(disputed=not quantity)
+        requests, first = next((n, u) for n, u in updates if u.phase == "Cancelling")
+        self.assertEqual(requests, len(before))
+        self.assertEqual((first.bought, first.sold), (0, quantity))
+        self.assertEqual(first.active_reports[1].filled, quantity)
+        self.assertIsNone(first.active_checked_at[1])
+        self.assertEqual(first.verified_orders, (first.active[0],))
+        self.assertFalse(first.settled)
+        self.assertEqual(updates[-1][1].sold, 1)
+        return first.active_reports[1]
+
+    def test_open_order_partial_updates_the_monitor_before_slow_cancellation(self):
+        self.assertEqual(self.check_sweep_partial(1).status, "Check status")
+
+    def test_disputed_open_order_partial_removes_the_price_marker_before_cancellation(self):
+        self.assertEqual(self.check_sweep_partial(0).status, "Disputed fill")
+
+    def test_cancel_lookup_partial_updates_the_monitor_before_the_cancel_post(self):
+        submission, _, bid, ask = self.captured_pair()
+        partial = dict(bid, status="Partly Filled", executedQuantity="1", remainQuantity="2")
+        closed = dict(partial, status="Cancelled", isActive=False)
+        self.timed_replies(
+            *submission,
+            *(TIME, partial, ACK, closed),
+            *(TIME, ask, dict(ACK, id=ask["id"]), dict(ask, status="Cancelled", isActive=False)),
+            *(TIME, dict(closed, trades=[TRADE])),
+            delays={19: 4800, 20: 4800, 21: 300, 22: 300},
+        )
+        updates = self.run_partial_pair(stop_after_pair=True)
+        requests, first = next((n, u) for n, u in updates if u.bought)
+        self.assertEqual(requests, len(submission) + 2)
+        self.assertEqual(first.phase, "Cancelling")
+        self.assertEqual(first.active_reports[0].filled, 1)
+        self.assertIsNone(first.active_checked_at[0])
+        self.assertEqual(first.verified_orders, (first.active[1],))
+        self.assertFalse(first.settled)
+        self.assertEqual(updates[-1][1].bought, 1)
 
     def test_preflight_and_signed_strict_limit_are_single_use(self):
         self.replies(TIME, INFO, [], [], BALANCES, FEES, BOOK, NEW)
@@ -574,8 +841,60 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(self.conn.request.call_count, 1)
         self.replies(TIME)
         self.conn.request.side_effect = lambda *a, **kw: setattr(self.clock, "return_value", 21_001)
-        with self.assertRaises(api.NonKycError):
+        with self.assertRaisesRegex(api.NonKycError, "clock check too slow .*1001 ms"):
             client.server_ms()
+        self.assertEqual(self.conn.request.call_count, 1)
+
+    def test_slow_clock_retry_keeps_original_deadline_and_uses_only_fresh_offset(self):
+        self.timed_replies(TIME, TIME, INFO, BOOK, delays={1: 1410, 2: 1000})
+        book = self.client.prices()
+        self.assertEqual(self.conn.request.call_count, 4)
+        self.assertEqual(book.valid_until, self.clock.return_value + 1000)
+        self.assertEqual(self.client._deadline, 45_000)
+        self.assertFalse(self.writes())
+
+    def test_clock_retry_respects_stop_and_request_reserves(self):
+        self.timed_replies(TIME, delays={1: 1410})
+        self.stop.notify = lambda _: self.stop.set()
+        with self.assertRaises(trade.OperationCanceled):
+            self.client.preflight()
+        self.assertEqual(self.conn.request.call_count, 1)
+        self.stop.clear()
+        self.timed_replies(TIME, delays={1: 1410})
+        for _ in range(6):
+            api._budget()
+        with self.assertRaisesRegex(api.NonKycError, "request capacity"):
+            trade.public_depth(self.stop)
+        self.assertEqual(self.conn.request.call_count, 1)
+        self.assertEqual(api.read_delay(8), 0)
+        for _ in range(10):
+            api._budget()
+        for _ in range(8):
+            api._budget(cancellation=True)
+
+    def test_bad_clock_never_retries_or_reauthorizes_a_previous_market(self):
+        for stamp in (True, "invalid", 0, 32503680000000):
+            with self.subTest(stamp=stamp):
+                self.ready()
+                self.client.preflight()
+                self.timed_replies({"serverTime": stamp}, delays={1: 1410})
+                with self.assertRaises(api.NonKycError):
+                    self.client.preflight()
+                with self.assertRaisesRegex(api.NonKycError, "fresh NonKYC preflight"):
+                    self.client.submit(BUY)
+                self.assertEqual(self.conn.request.call_count, 1)
+
+    def test_clock_retry_cannot_cross_midnight_or_revive_stale_prices(self):
+        self.timed_replies(TIME, {"serverTime": EPOCH + DAY_MS}, delays={1: 1635})
+        with self.assertRaisesRegex(api.NonKycError, "UTC day"):
+            self.client.preflight()
+        self.assertEqual(self.conn.request.call_count, 2)
+        stale = dict(BOOK, timestamp=EPOCH - 2001)
+        self.timed_replies(TIME, TIME, INFO, [], [], BALANCES, FEES, stale, delays={1: 1635})
+        with self.assertRaisesRegex(api.NonKycError, "order book expired"):
+            self.client.preflight()
+        self.assertEqual(self.conn.request.call_count, 8)
+        self.assertFalse(self.writes())
 
     def test_clock_round_trip_and_tls_must_leave_time_in_the_utc_day(self):
         stamp = (EPOCH // DAY_MS + 1) * DAY_MS - 500
@@ -1074,6 +1393,43 @@ class NonKycTradeTests(unittest.TestCase):
             self.client.fills(BUY, report)
         self.replies(dict(TIME, serverTime=tomorrow), order)
         self.assertEqual(self.client.fills(BUY, report)[0].time_ms, tomorrow)
+
+    def test_clock_latency_does_not_extend_fill_time_tolerance(self):
+        for latency in (50, 4000):
+            with self.subTest(latency=latency):
+                profile = self.reserve_bid()
+                reconcile(profile, BUY, Report(ORDER["id"], D(1), True, "Cancelled"))
+                # The time endpoint samples at response. History arrives 50 ms
+                # later with an execution 4,950 ms beyond the exchange clock.
+                now = EPOCH + self.clock.return_value - 20_000
+                stamp = now + latency + 50 + 4950
+                history = dict(
+                    ORDER, status="Cancelled", isActive=False, trades=[dict(TRADE, createdAt=stamp)]
+                )
+                self.timed_replies(TIME, history, TIME, history, delays={1: latency})
+                with self.assertRaisesRegex(TradingError, "Unresolved NonKYC fills"):
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertEqual(outstanding(profile), (BUY,))
+                self.assertFalse(dashboard_records(profile, "NonKYC")[0].fills)
+
+                self.clock.return_value += 4950
+                trading.resolve(profile, self.entry, "NonKYC", cancel=False)
+                self.assertFalse(outstanding(profile) or self.writes())
+                (fill,) = dashboard_records(profile, "NonKYC")[0].fills
+                self.assertEqual((fill.time_ms, fill.qty), (stamp, D(1)))
+
+    def test_slow_clock_still_allows_cancellation_and_valid_settlement(self):
+        profile = self.reserve_bid()
+        closed = dict(ORDER, status="Cancelled", isActive=False)
+        self.timed_replies(
+            TIME, ORDER, ACK, closed, TIME, dict(closed, trades=[TRADE]), delays={1: 4000, 5: 4000}
+        )
+        trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        (request,) = self.writes()
+        self.assertEqual(request.args, ("POST", "/api/v2/cancelorder"))
+        self.assertFalse(outstanding(profile))
+        (fill,) = dashboard_records(profile, "NonKYC")[0].fills
+        self.assertEqual(fill.qty, D(1))
 
     def test_order_history_proves_gross_fee_and_maker_status(self):
         report = Report(ORDER["id"], D(3), True, "Filled")

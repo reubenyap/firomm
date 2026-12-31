@@ -58,6 +58,18 @@ def _covered(total, free, change):
     return isinstance(total, D) and total.is_finite() and total >= free and total + change >= 0
 
 
+def fees_priced(fees):
+    return all(asset in ("FIRO", "USDT") for asset, _ in fees)
+
+
+@accounting_precision
+def holding_delta(firo_change, usdt_change, fees, bid):
+    """The opening portfolio cancels out when both portfolios use the same bid."""
+    if not amount(bid) or not fees_priced(fees):
+        return None
+    return usdt_change + firo_change * bid
+
+
 class SessionPerformance:
     """Aggregate newly settled orders without replaying the session on every price update."""
 
@@ -100,7 +112,7 @@ class SessionPerformance:
         buy, sell = self._sides["buy"], self._sides["sell"]
         firo = buy.qty - sell.qty - self._fees.get("FIRO", ZERO)
         usdt = sell.quote - buy.quote - self._fees.get("USDT", ZERO)
-        priced = self._fees.keys() <= {"FIRO", "USDT"}
+        fees = tuple(sorted(self._fees.items()))
         matched = min(buy.qty, sell.qty)
         gross = net = None
         if matched:
@@ -108,21 +120,20 @@ class SessionPerformance:
             # before dividing so repeating averages cannot create a phantom gain.
             divisor = max(buy.qty, sell.qty)
             gross = (sell.quote * buy.qty - buy.quote * sell.qty) / divisor
-            if priced:
+            if fees_priced(fees):
                 proceeds = sell.quote - sell.fee_usdt
                 cost = buy.quote + buy.fee_usdt
                 net = (proceeds * buy.qty - cost * sell.qty) / divisor
 
         equity_change = vs_hold = None
         if (
-            priced
-            and start is not None
-            and amount(bid)
+            start is not None
             and _covered(start.total_firo, start.firo, firo)
             and _covered(start.total_usdt, start.usdt, usdt)
         ):
-            vs_hold = usdt + firo * bid
-            equity_change = vs_hold + start.total_firo * (bid - start.bid)
+            vs_hold = holding_delta(firo, usdt, fees, bid)
+            if vs_hold is not None:
+                equity_change = vs_hold + start.total_firo * (bid - start.bid)
 
         return Performance(
             bought=buy.qty,
@@ -132,7 +143,7 @@ class SessionPerformance:
             volume=buy.quote + sell.quote,
             makers=self._makers,
             takers=self._takers,
-            fees=tuple(sorted(self._fees.items())),
+            fees=fees,
             firo_change=firo,
             usdt_change=usdt,
             matched=matched,

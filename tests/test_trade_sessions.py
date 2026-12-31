@@ -16,6 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from firomm.execution import (
+    Fill,
     OrderFilter,
     Ticket,
     TradingError,
@@ -25,6 +26,7 @@ from firomm.execution import (
     reconcile,
     reserve,
 )
+from firomm.model import EPOCH
 from firomm.trade_form import field_names
 from firomm.trade_history import TradeHistory, export_rows, save_session
 from tests import delete_widgets
@@ -117,6 +119,64 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(len(list(order_records(self.profile, OrderFilter(session=new)))), 1)
         self.assertEqual(len(list(order_records(self.profile, OrderFilter()))), 2)
 
+    def test_holding_result_reopens_at_its_own_bid_across_filters_and_mixed_fees(self):
+        for side, price, qty, fee, asset in (
+            ("buy", ".50", 4, ".004", "FIRO"),
+            ("sell", ".58", 2, ".001", "USDT"),
+        ):
+            ticket = Ticket("NonKYC", side, D(price), D(4), new_id())
+            reserve(self.profile, ticket, "key")
+            fill = Fill(side, EPOCH, D(price), D(qty), D(price) * qty, D(fee), asset, True)
+            reconcile(self.profile, ticket, report(ticket, qty, terminal=True), fills=(fill,))
+        records = dashboard_records(self.profile, "NonKYC")
+        key = save_session(self.profile, 100, RANGE, records, closing_bid=D(".55"))
+        save_session(self.profile, 101, RANGE, (self.trade("NonKYC"),), closing_bid=D(".54"))
+        before = self.path.read_bytes()
+        d = self.dialog()
+        d.exchange.setCurrentText("NonKYC")
+        d.session.setCurrentIndex(1)
+        self.assertIn("P&L vs holding -0.02 USDT", d.session_summary.text())
+        d.session.setCurrentIndex(d.session.findData(key))
+        d.side.setCurrentText("Sell")
+        self.assertEqual(d.orders.rowCount(), 1)
+        # Cash -0.841 plus 1.996 extra FIRO at 0.55.
+        self.assertIn("P&L vs holding +0.2568 USDT at last bid 0.55 USDT", d.session_summary.text())
+        d.close()
+        reopened = self.dialog()
+        reopened.exchange.setCurrentText("NonKYC")
+        reopened.session.setCurrentIndex(reopened.session.findData(key))
+        self.assertEqual(reopened.session_summary.text(), d.session_summary.text())
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_legacy_history_stays_readable_without_backfilling_a_price(self):
+        old = save_session(self.profile, 100, MANUAL, (self.trade(),))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE sessions DROP COLUMN closing_bid")
+        before = self.path.read_bytes()
+        d = self.dialog()
+        d.session.setCurrentIndex(1)
+        self.assertIn("P&L vs holding unavailable", d.session_summary.text())
+        self.assertIn("Volume 1.1 USDT", d.session_summary.text())
+        self.assertEqual(self.path.read_bytes(), before)
+        new = save_session(self.profile, 101, MANUAL, (self.trade(),), closing_bid=D(".55"))
+        upgraded = self.dialog()
+        upgraded.session.setCurrentIndex(upgraded.session.findData(new))
+        self.assertIn("P&L vs holding 0 USDT", upgraded.session_summary.text())
+        upgraded.session.setCurrentIndex(upgraded.session.findData(old))
+        self.assertIn("P&L vs holding unavailable", upgraded.session_summary.text())
+
+    def test_invalid_saved_bid_never_hides_fills_or_substitutes_a_price(self):
+        key = save_session(self.profile, 100, MANUAL, (self.trade(),), closing_bid=D(".55"))
+        for bad in ("", "bad", "0", "-1", "1e100", "NaN", "1e-13", "5__4.01", "1._e+2"):
+            with self.subTest(bad=bad), closing(sqlite3.connect(self.path)) as db:
+                with db:
+                    db.execute("UPDATE sessions SET closing_bid=? WHERE id=?", (bad, key))
+                d = self.dialog()
+                d.session.setCurrentIndex(1)
+                self.assertIn("P&L vs holding unavailable", d.session_summary.text())
+                self.assertEqual(d.trades.rowCount(), 1)
+                d.close()
+
     def test_settings_require_explicit_reuse_on_the_original_exchange(self):
         plan = replace(RANGE, venue="MEXC", target_firo=D(100), private_updates=True, one_sided=True)
         save_session(self.profile, 100, plan, (self.trade(), self.trade(side="sell")))
@@ -140,6 +200,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(d.orders.rowCount(), 1)
         self.assertIn("Bought 2 FIRO", d.session_summary.text())
         self.assertIn("Sold 2 FIRO", d.session_summary.text())
+        self.assertIn("Fills 2", d.session_summary.text())
         self.assertIn("Matched net 0 USDT", d.session_summary.text())
         d.use_settings.click()
         self.assertTrue(d.result())

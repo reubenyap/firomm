@@ -34,6 +34,7 @@ from firomm.execution import (
     order_records,
     pending,
     reconcile,
+    record_identity,
     recovery_rows,
     reserve,
     verify_closed,
@@ -101,6 +102,34 @@ class HistoryTests(unittest.TestCase):
         self.assertFalse(d.orders.rowCount() or d.trades.rowCount())
         self.assertFalse(d.orders_csv.isEnabled() or d.copy_ticket.isEnabled())
         self.assertFalse(self.path.exists())
+
+    def test_acknowledged_id_alone_is_not_a_verified_zero_fill(self):
+        reserve(self.profile, self.ask, self.key)
+        record_identity(self.profile, self.ask, "ask1")
+        self.assertIn("fill unknown", history(self.profile))
+        self.assertNotIn("filled 0 FIRO", history(self.profile))
+        dialog = self.dialog(self.ask.venue)
+        self.assertEqual(dialog.orders.item(0, 5).text(), "Unknown")
+        self.assertIn("Possibly live", dialog.details.text())
+        self.assertFalse(self.export("pending.csv")[0]["reported_firo"])
+        dash = TradeDashboard()
+        dash.recovery(recovery_rows(self.profile, self.ask.venue), session=False)
+        self.assertIn("Fill unknown", dash.sides["sell"].note.text())
+        reconcile(self.profile, self.ask, Report("ask1", D(0), False, "Active"))
+        self.assertIn("filled 0 FIRO", history(self.profile))
+        self.assertEqual(self.export("active.csv")[0]["reported_firo"], "0")
+        self.assertEqual(recovery_rows(self.profile, self.ask.venue)[0].filled, 0)
+
+    def test_disputed_quote_does_not_imply_zero_or_erase_a_reported_partial(self):
+        reserve(self.profile, self.ask, self.key)
+        record_identity(self.profile, self.ask, "ask1", disputed_quote=D("2.06"))
+        self.assertIsNone(recovery_rows(self.profile, self.ask.venue)[0].filled)
+        self.assertIn("fill unknown", history(self.profile))
+        self.assertFalse(self.export("disputed.csv")[0]["reported_firo"])
+        reconcile(self.profile, self.ask, Report("ask1", D(1), False, "Partly Filled"))
+        self.assertEqual(recovery_rows(self.profile, self.ask.venue)[0].filled, 1)
+        self.assertIn("filled 1 FIRO", history(self.profile))
+        self.assertEqual(self.export("partial.csv")[0]["reported_firo"], "1")
 
     def test_order_filters_page_and_snapshot_do_not_modify_the_journal(self):
         with patch("firomm.execution.time.time", return_value=100):

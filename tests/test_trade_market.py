@@ -16,7 +16,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from firomm import trade_market
-from firomm.execution import Fill, Ticket, new_id
+from firomm.execution import Fill, Report, Ticket, new_id
 from firomm.live_limits import Exposure
 from firomm.model import Book
 from firomm.reads import ReadError
@@ -91,10 +91,55 @@ class MarketPanelTests(unittest.TestCase):
         dash.tick(60)
         self.assertIn("Account checked 50s ago", dash.age.text())
         self.assertIn("Book 2s ago", dash.age.text())
-        self.assertIn("Bid 0.58", dash.summary.text())
+        self.assertIn("Bid 0.58", dash.quote_map.accessibleName())
         self.assertEqual(list(checked.plot.samples), [(b.at / 1000, b.mid) for b in books])
         self.assertEqual(checked.plot.levels, (books[-1].bids, books[-1].asks))
         self.reader.assert_not_called()
+
+    def test_limit_markers_survive_depth_cutoff_and_trend_switch_until_closure(self):
+        checked = trade_market.CheckedMarket()
+        self.addCleanup(checked.close)
+        book = replace(self.book, bids=tuple((D("0.50") - i * D(".01"), D(3)) for i in range(6)))
+        buy = Ticket("MEXC", "buy", D(".45"), D(500), new_id())
+        sell = Ticket("MEXC", "sell", D(".52"), D(500), new_id())
+        checked.show_orders(MANUAL, book, (buy, sell))
+        self.app.processEvents()
+        plot = checked.plot
+        self.assertEqual(plot.levels, (book.bids[:5], book.asks))
+        self.assertIn("external levels", checked.legend.text())
+        self.assertIn("Your buy 0.45 USDT", plot.accessibleName())
+        self.assertIn("Your sell 0.52 USDT", plot.accessibleName())
+        for index in (0, 1, 2, 3):
+            checked.view.setCurrentIndex(index)
+            with patch.object(plot, "_draw", wraps=plot._draw) as draw:
+                plot.grab()
+            labels = [call.args[4] for call in draw.call_args_list]
+            self.assertTrue(any(text.startswith("Your buy") for text in labels))
+            self.assertTrue(any(text.startswith("Your sell") for text in labels))
+            self.assertIn("6", labels)  # External size only, even at the same price.
+        checked.show_orders(MANUAL, book, ())
+        self.assertFalse(plot.markers)
+        self.assertNotIn("Your buy", plot.accessibleName())
+        self.assertEqual(list(plot.samples), [(book.at / 1000, book.mid)])
+        self.reader.assert_not_called()
+
+    def test_trend_uses_one_price_scale_for_both_limits_inside_the_history(self):
+        checked = trade_market.CheckedMarket()
+        self.addCleanup(checked.close)
+        buy = Ticket("MEXC", "buy", D(".50"), D(5), new_id())
+        sell = Ticket("MEXC", "sell", D(".52"), D(5), new_id())
+        checked.show_orders(MANUAL, price_book(".48", ".50"), ())
+        checked.show_orders(MANUAL, price_book(".52", ".54", at=22000), (buy, sell))
+        checked.view.setCurrentIndex(1)
+        self.app.processEvents()
+        plot = checked.plot
+        with patch.object(plot, "_draw", wraps=plot._draw) as draw:
+            plot.grab()
+        labels = {call.args[4]: call.args[2] for call in draw.call_args_list}
+        # Both limits are a quarter of the range from their respective ends.
+        self.assertAlmostEqual(
+            labels["Your buy  0.5"] - 3 + labels["Your sell  0.52"] + 20, plot._chart_height + 1
+        )
 
     def test_performance_uses_first_reservation_and_excludes_open_partial_fills(self):
         dash = TradeDashboard()
@@ -115,19 +160,26 @@ class MarketPanelTests(unittest.TestCase):
             active_reports=(None,),
         )
         dash.running(plan, reserved)
+        self.assertEqual([t.value.text() for t in dash.results], ["0", "—", "—"])
+        reserved = replace(reserved, active_reports=(Report("buy", D(0), False, "Open"),))
+        dash.running(plan, reserved)
         self.assertIn("to loss stop 10 USDT", dash.metrics[2].note.text())
         dash.running(plan, replace(reserved, bought=D(1)))
         self.assertIn("order closure", dash.breakdown.text())
-        self.assertTrue(dash.results[0].isHidden())
+        self.assertFalse(dash.results[0].isHidden())
+        self.assertEqual([t.value.text() for t in dash.results], ["0", "—", "—"])
+        self.assertIn("Settlement pending", dash.performance_heading.text())
         fill = Fill("a", 1, D(".55"), D(1), D(".55"), D(".001"), "USDT", True)
         settled = replace(reserved, active=(), active_reports=(), bought=D(1))
         dash.running(plan, replace(settled, settled=(("buy", fill),)))
         dash.running(plan, settled)
-        volume, matched, change = dash.results
-        self.assertEqual((volume.value.text(), matched.value.text()), ("0.55", "—"))
+        volume, holding, change = dash.results
+        self.assertEqual((volume.value.text(), holding.value.text()), ("0.55", "-0.001"))
         self.assertEqual(change.value.text(), "-0.001")
         dash.running(plan, replace(settled, bought=D(2)))
         self.assertEqual(change.value.text(), "—")
+        self.assertEqual(holding.value.text(), "—")
+        self.assertEqual(volume.value.text(), "0.55")
         self.assertIn("Estimates paused", dash.breakdown.text())
         self.reader.assert_not_called()
 

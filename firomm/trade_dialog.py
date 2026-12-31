@@ -154,7 +154,6 @@ class _Control:
         self._clock_lock = Lock()
         self.abort = Event()
         self.confirm = Event()
-        self.confirm_phrase = None
         self.checked_market = self.checked_at = None
         self.balances_confirmed = False
         self.depth_limited = False
@@ -609,8 +608,7 @@ class TradeDialog(QDialog):
         self.whole_session = SessionSummary()
         self.whole_session.hide()
         layout.addWidget(self.whole_session)
-        self.consent = label(style="subhead", wrap=True)
-        layout.addWidget(self.consent)
+        # Manual recovery still requires the exact ticket or fee currency.
         self.confirm = QLineEdit()
         self.confirm.setToolTip(
             "Review the details and type the exact phrase shown to authorize this action."
@@ -618,6 +616,8 @@ class TradeDialog(QDialog):
         layout.addWidget(self.confirm)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
+        self.consent = label(style="subhead", wrap=True)
+        buttons.addWidget(self.consent, 1)
 
         def button(title, slot):
             widget = QPushButton(title)
@@ -649,14 +649,19 @@ class TradeDialog(QDialog):
         )
         buttons.addStretch()
         self.return_button = button("Return to setup", self.return_to_setup)
+        self.confirm_transfer = button("Confirm transfer", self._record_balances)
+        self.confirm_fills = button("Confirm fills and fees", lambda: self._record_balances(fills=True))
         self.start = button("Start real trading", self.arm)
         self.start.setObjectName("danger")
-        self.confirm.textChanged.connect(self.update_confirmation)
         self.preview.setToolTip(
             "Read the market and your account, then check these settings against daily limits. This sends no order."
         )
         self.start.setToolTip(
-            "Confirm the action shown above. Starting a trading session can place real orders."
+            "Authorize real orders for the entire session shown above, subject to the reviewed limits."
+        )
+        self.confirm_transfer.setToolTip("Record the new balances after verifying a transfer.")
+        self.confirm_fills.setToolTip(
+            "Record the new balances against the manually closed tickets you checked on the exchange."
         )
         self.query.setToolTip("Check the tracked order and reconcile its fills with the exchange.")
         self.cancel.setToolTip("Request cancellation of tracked orders and check for fills.")
@@ -743,11 +748,12 @@ class TradeDialog(QDialog):
             cleanup = phase in ("Cancelling", "Reconciling", "Check status")
             if self.control.abort.is_set():
                 state = phase if cleanup else "Stopping"
-                detail = (
-                    reason
-                    if cleanup and reason
-                    else "Stop requested. Order closure and fills still need verification."
-                )
+                if not self.monitoring and not self.order:
+                    detail = "Stopping this check. No orders sent."
+                elif cleanup and reason:
+                    detail = reason
+                else:
+                    detail = "Stop requested. Order closure and fills still need verification."
             elif self.monitoring:
                 state = phase or "Checking"
                 detail = reason or "Checking prices, balances and order status."
@@ -761,11 +767,18 @@ class TradeDialog(QDialog):
                     )
                     detail = f"{detail} {timing}"
                 if not cleanup:
-                    target, action = self.stop, "Stop and cancel"
+                    target, action = self.dashboard, "View your orders"
             elif not self.start.isHidden():
-                state = "Review before trading" if self.plan else "Review balance difference"
-                detail = "No new orders authorized. Review the details and enter the displayed phrase."
-                target, action = self.confirm, "Review confirmation"
+                state = "Review before trading"
+                detail = "Check the proposed orders and limits. No orders have been sent."
+                target, action = self.response, "View order details"
+            elif not self.confirm_transfer.isHidden():
+                state = "Review balance difference"
+                detail = "Check the difference on the exchange before recording new balances."
+            elif self.control.confirm.is_set():
+                state = "Rechecking balances"
+                detail = "No orders will be sent. Preview again after the check to trade."
+                target, action = self.stop, self.stop.text()
             else:
                 state = {
                     "balances_read": "Checking balances",
@@ -847,14 +860,20 @@ class TradeDialog(QDialog):
             or self.invalidated
         ):
             return
-        if target is self.response:
+        if target is self.dashboard:
+            self.scroll.verticalScrollBar().setValue(0)
+        elif target is self.response:
             self.scroll.verticalScrollBar().setValue(self.response.y())
         elif isinstance(target, QPushButton):
             target.click()
         else:
             target.setFocus()
 
-    def clear_summary(self):
+    def _clear_review(self):
+        self.start.hide()
+        self.confirm_transfer.hide()
+        self.confirm_fills.hide()
+        self.consent.hide()
         self.whole_session.hide()
         self.clock.show()
         self.clock.clear()
@@ -1401,8 +1420,7 @@ class TradeDialog(QDialog):
             self._remember()
         self.monitoring = False
         self.plan = None
-        self.clear_summary()
-        self.consent.hide()
+        self._clear_review()
         self.stop_key.hide()
         self.return_button.hide()
         self.scroll.verticalScrollBar().setValue(0)
@@ -1419,10 +1437,8 @@ class TradeDialog(QDialog):
         self.permission.setChecked(self.venue in self.held.consent)
         self.confirm.setText("")
         self.confirm.hide()
-        self.confirm.setAccessibleName("Confirm real trading")
+        self.confirm.setAccessibleName("")
         self.confirm.setPlaceholderText("")
-        self.start.hide()
-        self.start.setText("Start real trading")
         self.stop.hide()
         self.exchange.setEnabled(False)
         self.keys.setEnabled(False)
@@ -1480,7 +1496,7 @@ class TradeDialog(QDialog):
                     if self.session_cursor is not None
                     else ()
                 )
-                self.dashboard.finished(
+                closing_bid = self.dashboard.finished(
                     tuple(record.order for record in records),
                     session=self.session_cursor is not None,
                     records=records,
@@ -1488,7 +1504,9 @@ class TradeDialog(QDialog):
                 )
                 if self.session_settings and self.session_cursor is not None:
                     try:
-                        save_session(self.profile, *self.session_settings, records)
+                        save_session(
+                            self.profile, *self.session_settings, records, closing_bid=closing_bid
+                        )
                     except TradingError:
                         message += (
                             "\nCould not group this session in History. Check the individual orders."
@@ -1580,7 +1598,8 @@ class TradeDialog(QDialog):
         self._recovery_status = message.strip() if self.order else ""
         self._message(message.strip(), title=title, depth_limited=ready and depth_limited)
         self.refresh_checks()
-        if message:
+        # Leave a completed receipt at the top, above activity and the order log.
+        if message and (self.order or self.session_cursor is None):
             QTimer.singleShot(0, self, self.reveal_status)
         if not self.confirm.isHidden():
             self.consent.setText(self.confirm.placeholderText())
@@ -1941,45 +1960,56 @@ class TradeDialog(QDialog):
             return
         self.timer.start()
 
-    def update_confirmation(self):
-        if self.control and self.control.confirm_phrase:
-            matches = self.confirm.text() == self.control.confirm_phrase
-            if self.control.external_ids:
-                matches |= self.confirm.text() == f"FILLS {self.venue}"
-            self.start.setEnabled(matches and not self.control.abort.is_set())
-
-    def arm(self):
-        if not self.control or self.start.isHidden() or self.control.is_set():
-            return
+    def _can_confirm(self, button):
+        control = self.control
+        if (
+            self.invalidated
+            or not control
+            or not button.isVisible()
+            or not button.isEnabled()
+            or control.is_set()
+            or control.confirm.is_set()
+            or control.deadline is None
+            or time.monotonic() >= control.deadline
+        ):
+            return False
         if (
             self.held.stale()
             or self.held.get(self.venue) is None
             or self.venue not in self.held.consent
+            or not self.permission.isChecked()
+            or self.exchange.currentText() != self.venue
         ):
             self.lock_keys()
+            return False
+        return True
+
+    def _record_balances(self, *, fills=False):
+        button = self.confirm_fills if fills else self.confirm_transfer
+        if self.plan is not None or not self._can_confirm(button):
             return
-        if self.control.external_ids and self.confirm.text() == f"FILLS {self.venue}":
-            self.control.confirm_fills = True
-        elif self.confirm.text() != self.control.confirm_phrase:
-            self.confirm.setFocus()
+        if fills and not self.control.external_ids:
             return
-        self.start.hide()
-        self.confirm.setText("")
-        self.confirm.hide()
-        self.consent.hide()
-        self.clear_summary()
-        if self.control.confirm_phrase.startswith("TRADE "):
-            self.session_settings = int(time.time()), self.plan
-            self._set_balances()
-            self.checked_market.clear()
-            self.monitoring = True
-            self.show_keys()
-            self.stop.setText("Stop and cancel")
-            self.dashboard.reset("Rechecking the market and balances")
-            self._message("Waiting for the exchange check. No orders sent yet.")
-            self.stage.setText("Starting")
-        else:
-            self.stage.setText("Reconciling")
+        self.control.confirm_fills = fills
+        self._clear_review()
+        self.stage.setText("Reconciling")
+        self.control.confirm.set()
+        self._message("Rechecking balances. No orders will be sent.")
+
+    def arm(self):
+        if not self.plan or self.plan.venue != self.venue or not self._can_confirm(self.start):
+            return
+        self._clear_review()
+        self.session_settings = int(time.time()), self.plan
+        self._set_balances()
+        self.checked_market.clear()
+        self.monitoring = True
+        self.show_keys()
+        self.stop.setText("Stop and cancel")
+        self.scroll.verticalScrollBar().setValue(0)
+        self.dashboard.reset("Rechecking the market and balances")
+        self._message("Waiting for the exchange check. No orders sent yet.")
+        self.stage.setText("Starting")
         self.control.confirm.set()
         self._refresh_status()
 
@@ -1993,9 +2023,24 @@ class TradeDialog(QDialog):
 
     def _finish_check(self, message):
         control = self.control
-        trading = control.confirm_phrase and control.confirm_phrase.startswith("TRADE ")
-        if not self.order and not self.held.unlocked and not (trading and control.confirm.is_set()):
-            self.reset("Trading keys locked. Pending check discarded.")
+        if not self.held.unlocked:
+            # A lock during confirmation defers cleanup until we know whether
+            # a session used the suggested values. Its first snapshot retires them.
+            self._clear_suggestions(_BALANCE_FIELDS)
+        if not self.order and not self.held.unlocked and not self.monitoring:
+            # A confirmed adjustment can finish after locking. Show its outcome
+            # without restoring account figures or forwarding private errors.
+            if control.balances_confirmed:
+                outcome = (
+                    "Balances confirmed for external fills."
+                    if control.confirm_fills
+                    else "Transfer recorded."
+                )
+            elif control.confirm.is_set():
+                outcome = "Balance change not confirmed. Unlock and preview again."
+            else:
+                outcome = "Pending check discarded."
+            self.reset(f"Trading keys locked. {outcome}")
             return
         if isinstance(message, tuple):
             self._apply_suggestions(*message)
@@ -2036,12 +2081,12 @@ class TradeDialog(QDialog):
                         self.stage.setText("Balances")
                         self.dashboard.reset("Reconcile balances   /   No orders will be sent")
                         self._message(message)
-                        self.control.confirm_phrase = f"BALANCES {self.venue}"
-                        label = (
-                            "Reconcile balances" if self.control.external_ids else "Confirm balances"
+                        self.consent.setText(
+                            f"Confirm only what you verified on {self.venue}. "
+                            "This records balances and sends no orders."
                         )
-                        self.confirm.setAccessibleName(label)
-                        self.start.setText(label)
+                        self.confirm_transfer.show()
+                        self.confirm_fills.setVisible(bool(self.control.external_ids))
                         self.stop.setText("Stop balance check")
                     else:
                         summary, self.plan, market, tickets, risk = message
@@ -2057,28 +2102,17 @@ class TradeDialog(QDialog):
                         book = market.display_book(self.plan.venue, time.monotonic())
                         self.checked_market.show_orders(self.plan, book, tickets, review=risk)
                         self._message(summary, title="Order review")
-                        self.control.confirm_phrase = f"TRADE {self.venue}"
+                        consent = f"Starting authorizes real orders on {self.plan.venue} for the whole session."
                         if self.plan.fixed_size:
-                            self.control.confirm_phrase += " FIXED"
+                            consent += " Fixed size ignores market depth."
                         if self.plan.unlimited:
-                            self.control.confirm_phrase += " UNLIMITED"
+                            consent += " Unlimited session volume."
+                        self.consent.setText(consent)
+                        self.start.show()
                         self.stop.setText("Discard preview")
-                    phrase = self.control.confirm_phrase
-                    if self.control.external_ids:
-                        phrase = f"FILLS {self.venue} or {phrase}"
-                    self.consent.setText(
-                        f"Type {phrase} to authorize the entire session."
-                        if stage == "preview"
-                        else f"Type {phrase} after verifying the difference."
-                    )
                     self.consent.show()
-                    self.confirm.setPlaceholderText(f"Type {phrase} to confirm within 60 seconds")
-                    # A confirmation's undo history belongs to this preview only.
-                    self.confirm.setText("")
-                    self.update_confirmation()
-                    self.confirm.show()
-                    self.start.show()
-                    self.confirm.setFocus()
+                    # Keyboard input after preview should scroll the review, never authorize it.
+                    self.scroll.setFocus()
                 elif stage == "snapshot" and self.monitoring:
                     # Only Session.run emits snapshots. A start click can still be cancelled.
                     # Save on reset or hide, keeping disk writes out of the monitoring loop.
@@ -2087,7 +2121,7 @@ class TradeDialog(QDialog):
                         self.stage.setText("Running")
                     self._status_update = message
                     self.dashboard.running(self.plan, message)
-                    self.checked_market.show_orders(self.plan, message.book, message.active)
+                    self.checked_market.show_orders(self.plan, message.book, message.verified_orders)
                 elif stage == "progress":
                     when, message = message
                     if not self.control.abort.is_set():
@@ -2106,7 +2140,9 @@ class TradeDialog(QDialog):
                 remaining = self.dashboard.tick(now)
                 if not self.control.abort.is_set():
                     self.clock.setText(remaining)
-            elif not self.control.abort.is_set() and not self.start.isHidden():
+            elif not self.control.abort.is_set() and (
+                not self.start.isHidden() or not self.confirm_transfer.isHidden()
+            ):
                 remaining = f"Confirm in {max(0, ceil(self.control.deadline - now))}s"
                 if self.whole_session.isHidden():
                     self.clock.setText(remaining)
@@ -2133,9 +2169,7 @@ class TradeDialog(QDialog):
             # Keep the keys while stopping, so Cancel pending and Check status need no retyping.
             self.control.abort.set()
             self.stage.setText("Stopping")
-            self.clear_summary()
-            self.consent.hide()
-            self.start.hide()
+            self._clear_review()
             self.confirm.hide()
             self.stop.setEnabled(False)
             self._message(

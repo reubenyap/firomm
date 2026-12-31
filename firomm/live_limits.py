@@ -155,8 +155,8 @@ class BalanceMismatch(TradingError):
         if closed_ids:
             reason = (
                 f"Check manually closed tickets {', '.join(closed_ids)} at {venue}. "
-                f"Use FILLS {venue} only if you verified their executions and fees explain the change. "
-                f"Use BALANCES {venue} only for a verified transfer."
+                "Only confirm fills if their executions and fees explain the change. "
+                "Confirm a transfer only if you verified it independently."
             )
         super().__init__(
             f"Expected {expected[0]:f} FIRO and {expected[1]:f} USDT. "

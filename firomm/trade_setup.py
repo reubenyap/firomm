@@ -121,6 +121,11 @@ def estimate(value):
     return "—" if value is None else number(round(value, 12) or 0)
 
 
+def signed_estimate(value):
+    text = estimate(value)
+    return "+" + text if text not in ("—", "0") and value > 0 else text
+
+
 class StrategyCombo(QComboBox):
     """Display goals in Simple while keeping stable strategy names for drafts and plans."""
 

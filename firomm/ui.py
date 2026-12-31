@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 
-from PySide6.QtCore import QDir, QEvent, Qt, QTimer
+from PySide6.QtCore import QDir, QEvent, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -839,10 +839,10 @@ class Window(QMainWindow):
         self.feed_source = QComboBox()
         self.feed_source.setAccessibleName("Live prices")
         self.feed_source.addItems([*LIVE_VENUES, "Compare"])
+        self.single_feed = self.feed_source.currentText()
         self.last_trading_venue = None
         self.trading_display = {}
-        self.feed_source.currentIndexChanged.connect(self.enable_trading)
-        self.feed_source.currentIndexChanged.connect(self.clear_trading_venue)
+        self.feed_source.currentTextChanged.connect(self.select_feed)
         self.feed_source.setToolTip(
             "Choose a venue for paper trading or Compare to monitor MEXC and NonKYC together."
         )
@@ -947,8 +947,10 @@ class Window(QMainWindow):
         self.notice.setText(message.strip())
         self.notice.setVisible(bool(message))
 
-    def clear_trading_venue(self):
-        self.last_trading_venue = None
+    def select_feed(self, venue):
+        if venue in LIVE_VENUES:
+            self.single_feed = self.last_trading_venue = venue
+        self.enable_trading()
 
     def restore_display(self):
         prefs = preferences(self.worker.profile)
@@ -1064,6 +1066,10 @@ class Window(QMainWindow):
             self.feed_source.setCurrentText(view.live_venue)
         elif view.config.live and not may_change:
             self.feed_source.setCurrentText(view.config.venue)
+        elif previous and previous.live_venue == "Compare":
+            # Restoring a paper feed must preserve a real-only selection such as Biconomy.
+            with QSignalBlocker(self.feed_source):
+                self.feed_source.setCurrentText(self.single_feed)
         self.feed_source.setEnabled(not connected and may_change)
         self.feed.setEnabled(connected or may_change or (view.config.live and view.status != "Error"))
         self.account.setEnabled(bool(book))
@@ -1163,7 +1169,8 @@ class Window(QMainWindow):
             self.setup.hide()
         # Restored sessions may never have shown the setup wizard.
         self.actions.setVisible(self.setup.isHidden() and view.status != "Error" and not comparing)
-        if self.setup.isVisible() and self.setup.pages.currentIndex() == 2:
+        # A matching preview can arrive while the Real page covers the paper desk.
+        if not self.setup.isHidden() and self.setup.pages.currentIndex() == 2:
             matched = (
                 view.request_id == self.setup.request_id and view.preview_config == self.setup.draft
             )

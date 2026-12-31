@@ -96,8 +96,11 @@ class _Stream:
             raise TimeoutError("Unconfirmed NonKYC market.")
 
     def _depth(self, data, at, sent, previous=None):
-        if data["symbol"] != _SYMBOL or not -250 <= at + self.offset - sent <= MAX_FEED_AGE:
+        age = at + self.offset - sent
+        if data["symbol"] != _SYMBOL or age < -250:
             raise ValueError("Delayed or unexpected NonKYC depth.")
+        if age > MAX_FEED_AGE:
+            raise NonKycError("NonKYC order book expired. Wait for fresh prices and preview again.")
         book = venues._book(
             "NonKYC", _levels(data["bids"]), _levels(data["asks"]), at, data["sequence"], previous
         )
