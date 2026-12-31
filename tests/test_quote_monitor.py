@@ -6,17 +6,20 @@ from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
-from firomm.execution import Report, Ticket
+from firomm.execution import Report, Ticket, outstanding
 from firomm.theme import stylesheet
 from firomm.trade_dashboard import TradeDashboard
-from firomm.trading import SessionUpdate, preview_details
+from firomm.trading import CLIENTS, Session, SessionUpdate, preview_details
+from firomm.vault import Entry
 from tests import delete_widgets
-from tests.test_trading import BOOK, RANGE, price_book
+from tests.test_trading import BOOK, RANGE, fills, price_book, report
 
 
 class QuoteMonitorTests(unittest.TestCase):
@@ -105,7 +108,7 @@ class QuoteMonitorTests(unittest.TestCase):
     def test_cancel_request_does_not_turn_unknown_submission_into_a_closed_order(self):
         update = replace(self.update, active_reports=(None, None), phase="Cancelling")
         for tile in self.display(update):
-            self.assertIn("Cancellation requested", tile.title.text())
+            self.assertIn("Cancelling", tile.title.text())
             self.assertNotIn("Closure verified", tile.title.text())
             self.assertIn("Submission may be live", tile.note.text())
             self.assertNotIn("FIRO remaining", tile.note.text())
@@ -114,26 +117,76 @@ class QuoteMonitorTests(unittest.TestCase):
         self.assertIn("Awaiting exchange", buy.title.text())
         self.assertNotIn("Open", buy.title.text())
 
-    def test_terminal_report_distinguishes_unfilled_closed_remainder(self):
-        update = replace(
-            self.update,
-            phase="Reconciling",
-            active_reports=(replace(self.update.active_reports[0], terminal=True), None),
-        )
-        buy, _ = self.display(update)
-        self.assertIn("Closure verified", buy.title.text())
-        self.assertIn("2.75 FIRO unfilled, order closed", buy.note.text())
-        self.assertNotIn("Partially filled", buy.title.text())
+    def test_real_session_keeps_each_closure_and_only_reconciles_the_filled_side(self):
+        stop = Event()
+        updates = []
 
-    def test_cancellation_keeps_last_verified_status_and_reconciliation_does_not_look_idle(self):
-        buy, _ = self.display(replace(self.update, phase="Cancelling"))
-        self.assertIn("Cancellation requested", buy.title.text())
+        def publish(update):
+            updates.append(update)
+            if len(update.active) == 2 and all(update.active_reports):
+                stop.set()
+
+        client = Mock()
+        client.preflight.return_value = BOOK
+        client.submit.side_effect = report
+        client.cancel.side_effect = lambda t: report(t, 1 if t.side == "buy" else 0, terminal=True)
+        client.fills.side_effect = fills
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        with patch.dict(CLIENTS, {"NonKYC": lambda *args: client}):
+            Session(
+                profile, Entry("key", "secret"), RANGE, stop, lambda _: None, on_update=publish
+            ).run()
+
+        phases = []
+        for update in updates:
+            self.dash.running(RANGE, update)
+            self.dash.tick(100)
+            if not update.closed:
+                continue
+            phases.append(update.phase)
+            buy, sell = self.dash.sides["buy"], self.dash.sides["sell"]
+            self.assertIn("3 FIRO unfilled, order closed", buy.note.text())
+            self.assertNotIn("Attempt started", buy.note.text())
+            self.assertEqual((update.bought, update.sold), (1, 0))
+            if update.phase == "Cancelling":
+                self.assertEqual([t.side for t in update.active], ["sell"])
+                self.assertIn("Closure verified", buy.title.text())
+                self.assertIn("Cancelling", sell.title.text())
+            else:
+                self.assertFalse(update.active)
+                self.assertIn("Closure verified", sell.title.text())
+                self.assertIn("4 FIRO unfilled, order closed", sell.note.text())
+                expected = "Reconciling fills" if update.phase == "Reconciling" else "Closure verified"
+                self.assertIn(expected, buy.title.text())
+
+        self.assertIn("Cancelling", phases)
+        self.assertIn("Reconciling", phases)
+        self.assertEqual(phases[-1], "Reconciled")
+        self.assertFalse(outstanding(profile))
+
+    def test_cancellation_keeps_last_verified_status_and_marks_only_known_unsent_side(self):
+        buy, sell = self.display(replace(self.update, phase="Cancelling", cancel_unsent=("buy",)))
+        self.assertIn("Cancel not sent", buy.title.text())
         self.assertIn("Last verified: Partially filled", buy.note.text())
-        update = replace(self.update, active=(), active_reports=(), phase="Reconciling")
-        buy, sell = self.display(update)
-        for tile in (buy, sell):
-            self.assertIn("Reconciling fills", tile.title.text())
-            self.assertIn("Checking recorded fills and fees", tile.note.text())
+        self.assertIn("Cancelling", sell.title.text())
+        self.assertIn("Last verified: Open", sell.note.text())
+
+    def test_disputed_full_fill_does_not_clear_other_sides_unsent_warning(self):
+        disputed = replace(self.update.active_reports[0], status="Check status", filled=self.buy.qty)
+        buy, sell = self.display(
+            replace(
+                self.update,
+                phase="Check status",
+                active_reports=(disputed, self.update.active_reports[1]),
+                bought=self.buy.qty,
+                cancel_unsent=("sell",),
+            )
+        )
+        self.assertIn("Check status", buy.title.text())
+        self.assertIn("Reported fill 4 of 4 FIRO", buy.note.text())
+        self.assertIn("Remainder unverified", buy.note.text())
+        self.assertNotIn("0 FIRO remaining", buy.note.text())
+        self.assertIn("Cancel not sent", sell.title.text())
 
     def test_missing_and_future_times_do_not_invent_recent_status_or_negative_countdowns(self):
         update = replace(
@@ -164,10 +217,12 @@ class QuoteMonitorTests(unittest.TestCase):
         self.assertIn("Partially filled", buy.title.text())
 
     def test_tick_does_not_replay_settled_fills_and_reset_retires_quote_monitor(self):
+        render = self.enterContext(patch.object(self.dash, "_orders", wraps=self.dash._orders))
         self.display()
         before = self.dash.stats.snapshot(start=self.dash.start, bid=self.dash.bid)
         self.dash.tick(33)
         self.dash.tick(34)
+        render.assert_called_once()
         self.assertEqual(self.dash.stats.snapshot(start=self.dash.start, bid=self.dash.bid), before)
         self.dash.reset("Stopped")
         self.dash.tick(70)

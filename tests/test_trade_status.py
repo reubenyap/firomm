@@ -6,13 +6,13 @@ from decimal import Decimal as D
 from threading import Event
 from unittest.mock import patch
 
-from firomm import trade_dialog
-from firomm.execution import Report, Ticket, new_id, reconcile, reserve
+from firomm import nonkyc_trade, trade_dialog
+from firomm.execution import Report, Ticket, new_id, outstanding, reconcile, reserve
 from firomm.model import EPOCH
 from firomm.reads import ReadError
 from firomm.trading import SessionUpdate
 from tests import test_trade_dialog as fixtures
-from tests.test_trading import BOOK, RANGE, price_book
+from tests.test_trading import BOOK, RANGE, price_book, report
 
 
 class TradingStatusTests(unittest.TestCase):
@@ -130,7 +130,7 @@ class TradingStatusTests(unittest.TestCase):
         self.assertIn("Stopping", d.operation_status.heading.text())
         self.assertNotIn("Inventory limit", d.operation_status.detail.text())
         self.assertTrue(d.operation_status.action.isHidden())
-        for phase in ("Cancelling", "Reconciling"):
+        for phase in ("Cancelling", "Reconciling", "Check status"):
             d._status_update = replace(d._status_update, phase=phase, reason=phase + " tracked orders")
             d._refresh_status()
             self.assertIn(phase, d.operation_status.heading.text())
@@ -189,16 +189,97 @@ class TradingStatusTests(unittest.TestCase):
         self.assertEqual(d.clock.text(), "")
         self.assert_no_requests()
 
-    def test_interrupted_session_keeps_the_warning_above_the_receipt(self):
+    def interrupted_query(self, *, fail_cancel=False):
         d = self.dialog()
-        d.control = trade_dialog._Control(Event())
-        d.control.session_cursor = 0
-        d.control.session_error = True
-        d.reset("Desktop interrupted. Check open orders on the exchange. Session ended.")
+        control = trade_dialog._Control(Event())
+        control.confirm.set()
+        control.wait = lambda _: False
+        client = self.harness.clients[d.venue].return_value
+        client.preflight.return_value = BOOK
+        client.submit.side_effect = report
+
+        def cancel(ticket):
+            client.cancel_attempted = not (fail_cancel and ticket.side == "buy")
+            if not client.cancel_attempted:
+                raise TimeoutError
+            return report(ticket, terminal=True)
+
+        def interrupted(ticket):
+            control.beat -= 4
+            if control.is_set():
+                raise nonkyc_trade.OperationCanceled("NonKYC request stopped.")
+            return report(ticket)
+
+        client.cancel.side_effect = cancel
+        client.query.side_effect = interrupted
+        trade_dialog._run(
+            self.harness.profile, self.harness.entries[d.venue], d.venue, RANGE, "preview", control
+        )
+        self.assertTrue(control.interrupted)
+        self.assertEqual(client.cancel.call_count, 2)
+        stage, result = list(control.events.queue)[-1]
+        self.assertEqual(stage, "done")
+        self.assertIn("Desktop interrupted", result)
+        self.assertIn("Check open orders", result)
+        d.control = control
+        d.reset(result)
+        return d
+
+    def test_interrupted_session_keeps_the_warning_above_the_receipt(self):
+        d = self.interrupted_query()
+        self.assertFalse(outstanding(self.harness.profile))
         self.assertIn("Session needs review", d.operation_status.heading.text())
         self.assertIn("Desktop interrupted", d.operation_status.detail.text())
         self.assertIn("Check open orders", d.operation_status.detail.text())
-        self.assert_no_requests()
+        self.assertIn("NonKYC request stopped.", d.operation_status.detail.text())
+
+    def test_interrupted_session_keeps_failed_cancellation_in_recovery(self):
+        d = self.interrupted_query(fail_cancel=True)
+        self.assertEqual([o.side for o in outstanding(self.harness.profile)], ["buy"])
+        self.assertIn("Recovery required", d.operation_status.heading.text())
+        self.assertIn("Unresolved buy", d.operation_status.detail.text())
+        self.assertIn("No cancellation request was sent for the buy", d.operation_status.detail.text())
+        self.assertIn("Desktop interrupted", d.operation_status.detail.text())
+        self.assertEqual(d.status.text().count("may still be live"), 1)
+        self.assertTrue(d.cancel.isVisible())
+
+    def failed_fixed_session(self):
+        d = self.dialog()
+        self.harness.configure(d, "Two-sided range")
+        d.setup.simple.click()
+        d.setup.fixed_size.click()
+        client = self.harness.clients[d.venue].return_value
+        client.preflight.side_effect = [client.preflight.return_value, ReadError("Preflight error")]
+        self.harness.unlock(d, d.preview)
+        self.harness.wait(d.start.isVisible)
+        d.confirm.setText("TRADE NonKYC FIXED")
+        d.start.click()
+        self.harness.wait(lambda: d.control is None)
+        self.assertIn("Preflight error", d.operation_status.detail.text())
+        client.submit.assert_not_called()
+        return d
+
+    def test_lock_clears_fixed_size_but_preserves_failed_session_receipt(self):
+        for reason in ("idle", "manual", "minimize"):
+            with self.subTest(reason=reason):
+                d = self.failed_fixed_session()
+                if reason == "idle":
+                    d.held._seen -= trade_dialog.KEY_IDLE
+                    d.key_tick()
+                elif reason == "manual":
+                    d.lock_now.click()
+                else:
+                    d.showMinimized()
+                    self.harness.wait(d.isMinimized)
+                    d.showNormal()
+                self.harness.app.processEvents()
+                self.assertFalse(d.held.unlocked or d.setup.fixed_size.isChecked())
+                self.assertIn("Session needs review", d.operation_status.heading.text())
+                self.assertIn("Preflight error", d.operation_status.detail.text())
+                self.assertIn("Preflight error", d.status.text())
+                d.return_button.click()
+                self.assertNotIn("Preflight error", d.operation_status.detail.text())
+                d.close()
 
     def test_retained_order_size_warning_stays_visible_after_suggestions(self):
         d = self.dialog()
@@ -213,3 +294,52 @@ class TradingStatusTests(unittest.TestCase):
         self.assertIn("minimum", d.operation_status.detail.text())
         self.assertEqual(d.fields["clip"].text(), "0.5")
         self.assert_no_requests()
+
+    def test_thin_depth_does_not_override_a_mistyped_order_size(self):
+        d, _ = self.harness.nonkyc_range(bid_qty=2)
+        d.fields["clip"].setText("-1")
+        self.harness.unlock(d, d.balances)
+        self.harness.wait(lambda: d.control is None)
+        self.assertTrue(d.review_fixed.isVisible())
+        self.assertEqual(d.problems["Strategy"].field, "clip")
+        self.assertEqual(d.operation_status.action.text(), "Review strategy")
+        self.assertEqual(d.fields["clip"].text(), "-1")
+
+    def test_thin_depth_checks_remaining_strategy_fields_before_offering_fixed_size(self):
+        for field, invalid in (("lower", "x"), ("participation", "11")):
+            with self.subTest(field=field):
+                d, _ = self.harness.nonkyc_range(bid_qty=20)
+                d.fields[field].setText(invalid)
+                self.harness.unlock(d, d.balances)
+                self.harness.wait(lambda dialog=d: dialog.control is None)
+                self.assertFalse(d.fields["clip"].text())
+                self.assertEqual(d.fields[field].text(), invalid)
+                self.assertEqual(d.operation_status.action.text(), "Review strategy")
+                d.operation_status.action.click()
+                self.assertIs(d.setup.invalid, d.fields[field])
+                self.assertTrue(d.fields[field].hasFocus())
+                self.assertFalse(d.setup.fixed_size.isChecked())
+                d.fields[field].clear()
+                if field == "participation":
+                    d.fields[field].setText("10")
+                    d.balances.click()
+                    self.harness.wait(lambda dialog=d: dialog.control is None)
+                    self.assertEqual(d.fields["clip"].text(), "2")
+                    self.assertFalse(d.setup.fixed_size.isChecked())
+                    self.assertEqual(d.operation_status.action.text(), "Preview real orders")
+                d.close()
+
+    def test_fixed_size_is_not_a_remedy_for_missing_fields_or_insufficient_funds(self):
+        d, client = self.harness.nonkyc_range(firo=1)
+        self.assertEqual(d.operation_status.action.text(), "Review strategy")
+        self.harness.unlock(d, d.balances)
+        self.harness.wait(lambda: d.control is None)
+        self.assertIn("free funds", d.status.text())
+        self.assertTrue(d.review_fixed.isHidden())
+        self.assertEqual(d.operation_status.action.text(), "Review strategy")
+        market = client.preflight.return_value
+        client.preflight.return_value = replace(market, firo=D(100), total_firo=D(100))
+        d.balances.click()
+        self.harness.wait(lambda: d.control is None)
+        self.assertEqual(d.operation_status.action.text(), "Preview real orders")
+        self.assertTrue(d.review_fixed.isHidden())

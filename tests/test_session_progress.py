@@ -344,7 +344,7 @@ class SessionProgressTests(unittest.TestCase):
         self.run_plan(MANUAL)
         completed = [u for u in self.updates if u.settled]
         self.assertEqual(len(completed), 1)
-        self.assertEqual(completed[0].phase, "Reconciling")
+        self.assertEqual(completed[0].phase, "Reconciled")
         self.assertEqual(completed[0].reason, "Fills and fees reconciled.")
         self.assertFalse(outstanding(self.profile))
 

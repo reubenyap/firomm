@@ -82,6 +82,7 @@ from .trading import (
 from .vault import Vault, VaultError, trading_slot
 
 KEY_IDLE = 300
+_DEPTH_HINT = "Too little depth. Review the order sizes on the dashboard."
 _BALANCE_FIELDS = {"total", "clip", "target_firo", "skew_bp", *_LIMITS}
 _INPUT = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel)
 
@@ -328,9 +329,6 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     on_update=control.update,
                 ).run()
                 control.session_error = False
-                if control.interrupted:
-                    result = "Desktop interrupted. Check open orders on the exchange. " + result
-                    control.session_error = True
                 return
     except (TradingError, ReadError) as exc:
         control.problem = True
@@ -340,6 +338,14 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
         control.problem = True
         result = "Real trading stopped unexpectedly. Check open orders directly on the exchange."
     finally:
+        # A request interrupted by sleep can raise even after successful cancellation.
+        if control.session_cursor is not None and control.interrupted:
+            # Preserve OPEN_WARNING at the start so recovery can name the affected side.
+            warning = "Desktop interrupted. Check open orders on the exchange."
+            result = (
+                f"{result}\n{warning}" if result.startswith(OPEN_WARNING) else f"{warning}\n{result}"
+            )
+            control.session_error = True
         control.events.put(("done", result))
 
 
@@ -722,17 +728,24 @@ class TradeDialog(QDialog):
         """Describe existing state; only the original controls can perform an action."""
         target = None
         action = ""
+        problems = getattr(self, "problems", {})
+        only_missing_clip = (
+            problems.keys() == {"Strategy"}
+            and problems["Strategy"].field == "clip"
+            and not self.fields["clip"].text().strip()
+        )
         if self.invalidated:
             state, detail = "Trading unavailable", "The profile worker stopped. Check the desk."
         elif self.control:
             update = self._status_update if self.monitoring else None
             phase = getattr(update, "phase", "")
             reason = getattr(update, "reason", "")
+            cleanup = phase in ("Cancelling", "Reconciling", "Check status")
             if self.control.abort.is_set():
-                state = phase if phase in ("Cancelling", "Reconciling") else "Stopping"
+                state = phase if cleanup else "Stopping"
                 detail = (
                     reason
-                    if phase in ("Cancelling", "Reconciling") and reason
+                    if cleanup and reason
                     else "Stop requested. Order closure and fills still need verification."
                 )
             elif self.monitoring:
@@ -747,7 +760,7 @@ class TradeDialog(QDialog):
                         else "Next planned check is due."
                     )
                     detail = f"{detail} {timing}"
-                if phase not in ("Cancelling", "Reconciling"):
+                if not cleanup:
                     target, action = self.stop, "Stop and cancel"
             elif not self.start.isHidden():
                 state = "Review before trading" if self.plan else "Review balance difference"
@@ -787,17 +800,21 @@ class TradeDialog(QDialog):
             state = "Set up trading keys"
             detail = "Public prices need no key. Save a trading key before previewing real orders."
             target, action = self.keys, "Set up API keys"
-        elif problems := getattr(self, "problems", {}):
+        elif (
+            self._status_problem
+            and not self.review_fixed.isHidden()
+            and (not problems or only_missing_clip)
+        ):
+            # Thin depth deliberately leaves the suggested maximum blank.
+            state, detail = self.response_title.text(), self._status_problem
+            target, action = self.review_fixed, "Review fixed size"
+        elif problems:
             step = "Strategy" if "Strategy" in problems else "Limits"
             state, detail = f"{step} needs attention", str(problems[step])
             target, action = self.check_buttons[step], f"Review {step.lower()}"
         elif self._status_problem:
             state, detail = "Review required", self._status_problem
-            target, action = (
-                (self.review_fixed, "Review fixed size")
-                if not self.review_fixed.isHidden()
-                else (self.response, "View details")
-            )
+            target, action = self.response, "View details"
         elif not self.held.unlocked:
             state = "Unlock to preview"
             detail = "Local fields are complete. Unlock and confirm this exchange's permissions."
@@ -977,10 +994,12 @@ class TradeDialog(QDialog):
         self._clear_result()
 
     def _clear_result(self):
-        if not self.control:
-            self._status_problem = ""
+        # A lock clears draft settings even when a receipt or recovery is on screen.
+        if self.control or self.setup.isHidden():
+            return
+        self._status_problem = ""
         self._refresh_draft()
-        if self._showing_result and not self.control:
+        if self._showing_result:
             self._showing_result = False
             self._message("")
 
@@ -993,6 +1012,11 @@ class TradeDialog(QDialog):
         mode = self.mode.currentData()
         values = self.setup.values()
         self.market.set_draft(mode, values)
+        depth_gap = self._status_problem and not self.review_fixed.isHidden() and not values["clip"]
+        if depth_gap:
+            # The missing cap would mask errors in later fields. Validate the rest
+            # against the cap (one unit if unlimited) only in this local copy.
+            values = dict(values, clip="1" if zero_total(values["total"]) else values["total"])
         try:
             self.setup.check_budget()
             strategy_values(mode, values)
@@ -1007,6 +1031,8 @@ class TradeDialog(QDialog):
                 plan_values(self.venue, mode, values, one_sided=self.setup.one_sided.isChecked())
             except FieldError as exc:
                 problems["Strategy"] = exc
+        if depth_gap and not problems:
+            problems["Strategy"] = FieldError("clip", _DEPTH_HINT)
         self.problems = problems
         for index, name in enumerate(("Strategy", "Limits"), 1):
             issue = problems.get(name)
@@ -1268,12 +1294,10 @@ class TradeDialog(QDialog):
         if refresh:
             self.setup.show_step(False)
         if warning and "total" in fields and "clip" not in fields and not self.setup.limits_page:
-            hint = (
-                "Too little depth. Review the order sizes on the dashboard."
-                if depth_limited
-                else warning
+            issue = self.problems.get("Strategy") if depth_limited else None
+            self.setup.show_error(
+                issue or FieldError("clip", _DEPTH_HINT if depth_limited else warning), focus=False
             )
-            self.setup.show_error(FieldError("clip", hint), focus=False)
 
     def _select(self):
         self._clear_result()

@@ -291,7 +291,7 @@ class NonKycTradeTests(unittest.TestCase):
         )
         self.assertFalse(outstanding(profile))
 
-    def test_captured_fixed_pair_retains_and_cancels_with_finite_or_unlimited_volume(self):
+    def captured_pair(self):
         snapshot = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"]
         book = dict(snapshot["book"], timestamp=EPOCH)
         info = snapshot["market"]
@@ -303,37 +303,141 @@ class NonKycTradeTests(unittest.TestCase):
         ask_open = dict(
             bid_open, id=ask["id"], userProvidedId=SELL.client_id, side="SELL", price=ask["price"]
         )
+        submission = (
+            TIME,
+            info,
+            [],
+            [],
+            BALANCES,
+            FEES,
+            book,
+            bid,
+            TIME,
+            info,
+            [bid_open],
+            [],
+            BALANCES,
+            FEES,
+            book,
+            ask,
+        )
+        refresh = (TIME, info, [bid_open, ask_open], [], BALANCES, FEES, book)
+        return submission, refresh, bid_status, ask_status
+
+    def stop_captured_pair(self, *cleanup, history_replies=(), closed=False):
+        submission, _, _, ask = self.captured_pair()
+        self.stop.clear()
+        updates = []
+
+        def stop_after_pair(update):
+            updates.append(update)
+            if not self.stop.is_set() and len(update.active) == 2 and all(update.active_reports):
+                api._recent.clear()  # Start a fresh request window for cleanup.
+                self.stop.set()
+
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        session = trading.Session(
+            profile,
+            self.entry,
+            replace(RANGE, clip=D(3), fixed_size=True),
+            self.stop,
+            lambda _: None,
+            on_update=stop_after_pair,
+        )
+        self.replies(
+            *submission,
+            *cleanup,
+            TIME,
+            ask,
+            dict(ACK, id=ask["id"]),
+            dict(ask, status="Cancelled", isActive=False, remainQuantity="0"),
+            *history_replies,
+        )
+        with (
+            patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id] * 4),
+            self.assertRaisesRegex(
+                TradingError, "Unresolved NonKYC fills" if closed else "may still be live"
+            ) as error,
+        ):
+            session.run()
+        self.assertEqual([t.side for t in outstanding(profile)], ["buy"])
+        self.assertEqual([t.side for t in updates[-1].active], [] if closed else ["buy"])
+        return updates, str(error.exception)
+
+    def test_captured_pair_cleanup_distinguishes_unsent_from_unconfirmed_cancel(self):
+        _, _, bid, ask = self.captured_pair()
+        for attempted in (False, True):
+            with self.subTest(attempted=attempted):
+                cleanup = (
+                    (TIME, bid, TimeoutError(), TimeoutError()) if attempted else (TIME, TimeoutError())
+                )
+                updates, error = self.stop_captured_pair(*cleanup)
+                ids = [
+                    json.loads(c.kwargs["body"])["id"]
+                    for c in self.writes()
+                    if c.args[1].endswith("/cancelorder")
+                ]
+                self.assertEqual(ids, [bid["id"], ask["id"]] if attempted else [ask["id"]])
+                self.assertEqual(updates[-1].cancel_unsent, () if attempted else ("buy",))
+                self.assertFalse(any("Cancellation requested" in u.reason for u in updates))
+                warning = "No cancellation request was sent for the buy"
+                self.assertEqual(warning in error, not attempted)
+                self.assertEqual(warning in updates[-1].reason, not attempted)
+
+    def test_captured_partial_survives_cancel_timeout_or_contradictory_history(self):
+        _, _, bid, _ = self.captured_pair()
+        partial = dict(bid, status="Partly Filled", executedQuantity="1", remainQuantity="2")
+        closed = dict(partial, status="Cancelled", isActive=False)
+        for reopened in (False, True):
+            with self.subTest(reopened=reopened):
+                updates, _ = self.stop_captured_pair(
+                    TIME,
+                    partial,
+                    ACK,
+                    closed if reopened else TimeoutError(),
+                    history_replies=(TIME, dict(partial, trades=[TRADE])) if reopened else (),
+                )
+                last = updates[-1]
+                self.assertEqual(last.bought, 1)
+                self.assertEqual(last.active_reports[0].filled, 1)
+                self.assertFalse(last.active_reports[0].terminal)
+                self.assertEqual(last.active_checked_at, (None,))
+                self.assertEqual(last.turnover, D(bid["price"]) * 3)
+                self.assertEqual([t.side for t, _ in last.closed], ["sell"])
+                self.assertEqual(len(self.writes()), 4)
+                if reopened:
+                    self.assertIn("may still be live", last.reason)
+                    self.assertTrue(any(u.phase == "Reconciling" for u in updates))
+                else:
+                    self.assertTrue(any(u.bought == 1 and len(u.active) == 2 for u in updates))
+
+    def test_history_revises_closed_fill_without_restoring_a_live_reservation(self):
+        _, _, bid, _ = self.captured_pair()
+        partial = dict(bid, status="Partly Filled", executedQuantity="1", remainQuantity="2")
+        closed = dict(partial, status="Cancelled", isActive=False)
+        revised = dict(closed, executedQuantity="2", remainQuantity="1", trades=[TRADE])
+        updates, _ = self.stop_captured_pair(
+            TIME, partial, ACK, closed, history_replies=(TIME, revised), closed=True
+        )
+        last = updates[-1]
+        self.assertEqual(last.bought, 2)
+        self.assertEqual(last.turnover, D(bid["price"]) * 2)
+        self.assertEqual({t.side: r.filled for t, r in last.closed}, {"buy": 2, "sell": 0})
+        self.assertFalse(any(u.settled for u in updates))
+        self.assertEqual(len(self.writes()), 4)
+
+    def test_captured_fixed_pair_retains_and_cancels_with_finite_or_unlimited_volume(self):
+        submission, refresh, bid_status, ask_status = self.captured_pair()
         for total in (D(6), D(0)):
             with self.subTest(total=total), TemporaryDirectory() as directory:
                 self.stop.clear()
                 self.replies(
-                    TIME,
-                    info,
-                    [],
-                    [],
-                    BALANCES,
-                    FEES,
-                    book,
-                    bid,
-                    TIME,
-                    info,
-                    [bid_open],
-                    [],
-                    BALANCES,
-                    FEES,
-                    book,
-                    ask,
+                    *submission,
                     TIME,
                     bid_status,
                     TIME,
                     ask_status,
-                    TIME,
-                    info,
-                    [bid_open, ask_open],
-                    [],
-                    BALANCES,
-                    FEES,
-                    book,
+                    *refresh,
                     TIME,
                     bid_status,
                     ACK,
