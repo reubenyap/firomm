@@ -12,7 +12,7 @@ from .dashboard import export, preview, snapshot
 from .engine import Engine
 from .model import LIVE_VENUES, MAX_FEED_AGE, Book, Command, Config, LiveTrade, Rules, Trade, View
 from .risk import check_book
-from .store import Store
+from .store import Store, writer_lock
 from .venues import local_path, use_live_rules, write_event
 
 
@@ -168,6 +168,9 @@ class Worker(Thread):
         self._setup_beats = None
         self.views = Queue(maxsize=1)
         self.failed = Event()
+        # Set while the paper desk has failed but this thread still holds the writer
+        # lock. Only then may the window offer recovery of real orders.
+        self.profile_held = Event()
         self._closing = Event()
         self.preview_digest = None
         self.request_id = 0
@@ -422,19 +425,30 @@ class Worker(Thread):
 
     def run(self):
         try:
-            with closing(Store(self.profile)) as store:
-                self.store = store
-                state = store.read()
-                self.engine = Engine.recover(store, state) if state else Engine(Config(), session=0)
+            with closing(writer_lock(self.profile)) as lock:
                 try:
-                    self._run_session()
+                    self._run_desk(lock)
                 except Exception as exc:  # noqa: BLE001 - stop trading before releasing the profile
-                    self._fail(exc)
-                    # Qt may still be handling an order or editing its key. Keep
-                    # the writer lock until the window has finished closing.
-                    self._closing.wait()
-        except Exception as exc:  # noqa: BLE001 - profile startup or close failure
+                    # The paper desk is unusable, but the order journal and the key vault
+                    # do not depend on it. Say that the profile is still ours before the
+                    # Error view is published.
+                    self.profile_held.set()
+                    try:
+                        self._fail(exc)
+                        # Qt may still be handling an order or editing its key. Keep
+                        # the writer lock until the window has finished closing.
+                        self._closing.wait()
+                    finally:
+                        self.profile_held.clear()
+        except Exception as exc:  # noqa: BLE001 - profile busy or unwritable, or close failure
             self._fail(exc)
+
+    def _run_desk(self, lock):
+        with closing(Store(self.profile, lock)) as store:
+            self.store = store
+            state = store.read()
+            self.engine = Engine.recover(store, state) if state else Engine(Config(), session=0)
+            self._run_session()
 
     def _run_session(self):
         try:

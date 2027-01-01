@@ -212,7 +212,9 @@ class TradingKeyTests(unittest.TestCase):
         self.assertEqual(self.vault.path.read_bytes(), original)
         dialog.key.setText(sample())
         dialog.save.click()
-        self.assertIn("original trading key", dialog.status.text())
+        # Another key is no longer refused because of the order. It still needs the
+        # permission tick and a key check before anything is saved.
+        self.assertIn("permission", dialog.status.text())
         self.assertEqual(self.vault.path.read_bytes(), original)
         reconcile(self.profile, order, Report("1", Decimal(0), True, "Canceled"))
         with patch("firomm.key_dialog.pending", side_effect=TradingError("Order history unavailable.")):
@@ -225,19 +227,29 @@ class TradingKeyTests(unittest.TestCase):
         self.assertIsNone(self.vault.get(trading_slot("NonKYC")))
         self.assertIsNotNone(self.vault.get("NonKYC"))
 
-    def test_restoring_a_missing_entry_only_allows_original_pending_key(self):
+    def test_restoring_a_missing_entry_accepts_another_key_with_a_notice(self):
         order = Ticket("MEXC", "sell", Decimal(1), Decimal(3), new_id())
         key = sample()
         reserve(self.profile, order, key)
         dialog = self.editor("MEXC trading")
-        dialog.key.setText(sample())
+        other = sample()
+        dialog.key.setText(other)
         dialog.secret.setText(sample())
         dialog.save.click()
-        self.assertFalse(self.vault.path.exists())
-        self.check.assert_not_called()
+        self.wait(lambda: not dialog.vault.unlocked)
+        # A key that did not place the unresolved order is saved, and the editor says so.
+        self.check.assert_called_once()
+        self.assertIn("An order is unresolved under another key.", dialog.status.text())
+        self.vault.unlock(self.phrase)
+        self.assertTrue(self.vault.get("MEXC trading").key == other)
+        self.vault.lock()
+        dialog.phrase.setText(self.phrase)
+        dialog.unlock.click()
         dialog.key.setText(key)
+        dialog.authorize.setChecked(True)
         dialog.save.click()
         self.wait(lambda: not dialog.vault.unlocked)
+        self.assertNotIn("another key", dialog.status.text())
         self.vault.unlock(self.phrase)
         self.assertTrue(self.vault.get("MEXC trading").key == key)
         self.vault.lock()
@@ -247,7 +259,7 @@ class TradingKeyTests(unittest.TestCase):
         dialog.secret.setText(secret)
         dialog.save.click()
         self.assertIn("Confirm replacement", dialog.status.text())
-        self.check.assert_called_once()
+        self.assertEqual(self.check.call_count, 2)
         dialog.authorize.setChecked(True)
         dialog.save.click()
         self.wait(lambda: not dialog.vault.unlocked)

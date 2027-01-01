@@ -148,9 +148,13 @@ def _get(name, *, entry=None, timestamp=None, account_time=None):
         query += "&signature=" + signature
         headers["X-MEXC-APIKEY"] = entry.key
     path = f"/api/v3/{name}" + ("?" + query if query else "")
-    return read_json(
-        _open, path, headers, error=MexcError, defer_reads=defer_reads, account_time=account_time
-    )
+    try:
+        return read_json(
+            _open, path, headers, error=MexcError, defer_reads=defer_reads, account_time=account_time
+        )
+    except MexcError as exc:
+        exc.signed = entry is not None
+        raise
 
 
 def public_get(name):

@@ -474,7 +474,8 @@ class MaintenanceTests(unittest.TestCase):
                     with self.assertRaisesRegex(TradingError, "may still be live"):
                         session.run()
                 self.client.submit.assert_called_once()
-                self.client.cancel.assert_called_once()
+                # An unconfirmed cancellation is asked again eight times, never a create.
+                self.assertEqual(self.client.cancel.call_count, 1 if confirmed else 9)
                 self.assertEqual(pending(self.profile) is None, confirmed)
 
     def test_early_request_interruption_is_not_normal_expiry(self):
@@ -530,7 +531,8 @@ class MaintenanceTests(unittest.TestCase):
             self.session().run()
         self.assertEqual(self.now, 12)
         self.assertEqual(self.client.submit.call_count, 2)
-        self.assertEqual(self.client.cancel.call_count, 2)
+        # Both sides once, then eight more attempts for the unconfirmed ask alone.
+        self.assertEqual(self.client.cancel.call_count, 10)
         self.assertEqual(pending(self.profile).side, "sell")
 
     def test_immediate_bid_fill_requires_a_new_plan_before_selling(self):
@@ -656,7 +658,8 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaises(TradingError):
             self.session().run()
         self.client.submit.assert_called_once()
-        self.client.cancel.assert_called_once()
+        # The bid still reports open, so its cancellation is repeated for the whole window.
+        self.assertEqual(self.client.cancel.call_count, 9)
         self.assertEqual(pending(self.profile).side, "buy")
 
     def test_balance_drift_stops_both_legs(self):
@@ -808,7 +811,11 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "may still be live"):
             self.session(plan).run()
         self.private.return_value.close.assert_called_once()
+        # Cleanup repeats both cancellations for the whole window. Neither create is repeated.
+        self.assertEqual(self.client.cancel.call_count, 18)
+        self.assertEqual(self.client.submit.call_count, 2)
         with self.assertRaisesRegex(TradingError, "Resolve"):
             self.session(plan).run()
         self.private.assert_called_once()
+        self.assertEqual(self.client.submit.call_count, 2)
         self.assertEqual(len(outstanding(self.profile)), 2)

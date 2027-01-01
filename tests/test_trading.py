@@ -3,6 +3,7 @@
 import json
 import unittest
 from dataclasses import replace
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, ROUND_UP
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -636,6 +637,241 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
             MANUAL.check_fees((replace(fill, fee=D(".00200001")),))
 
+    def test_nonkyc_fee_ceiling_allows_less_than_one_unit_of_rounding(self):
+        plan = replace(MANUAL, venue="NonKYC")  # A fee ceiling of 0.2%.
+        rate, unit = D("0.002"), D("0.00000001")
+        stop = "charged.*fee ceiling"
+        # 0.54321 x 1.2345 = 0.670592745 has nine decimals. 0.2% of it is 0.00134118549.
+        price, qty = D("0.54321"), D("1.2345")
+        product = price * qty
+        exact = product * rate
+        fill = Fill("1", EPOCH, price, qty, product, exact, "USDT", False)
+        plan.check_fees((fill,))
+        for rounding in (ROUND_DOWN, ROUND_HALF_UP, ROUND_HALF_EVEN, ROUND_UP):
+            with self.subTest(rounding=rounding):
+                plan.check_fees((replace(fill, fee=exact.quantize(unit, rounding=rounding)),))
+        # The ceiling applies to the trade value rounded up to eight decimals, 0.67059275.
+        # Up to one whole unit above that is rounding.
+        ceiling = product.quantize(unit, rounding=ROUND_CEILING) * rate
+        self.assertEqual(ceiling, D("0.0013411855"))
+        for fee in (ceiling + D("0.0000000099999"), ceiling + unit):
+            with self.subTest(fee=fee):
+                plan.check_fees((replace(fill, fee=fee),))
+        # More than one unit is a higher fee, and so is a higher rate.
+        for fee in (ceiling + unit + D("1E-30"), ceiling + 2 * unit, product * D("0.0025")):
+            with self.subTest(fee=fee), self.assertRaisesRegex(TradingError, stop):
+                plan.check_fees((replace(fill, fee=fee),))
+        # Binary arithmetic can turn a fee that needs no rounding into one unit more:
+        # 154 FIRO at 0.53278 cost 82.04812, and 0.2% of that is 0.16409624 exactly.
+        whole = Fill("2", EPOCH, D("0.53278"), D(154), D("82.04812"), D("0.16409625"), "USDT", False)
+        self.assertEqual(whole.fee - whole.quote * rate, unit)
+        plan.check_fees((whole,))
+        with self.assertRaisesRegex(TradingError, stop):
+            plan.check_fees((replace(whole, fee=D("0.16409626")),))
+        # MEXC and Biconomy are held to the exact ceiling, in either fee asset.
+        up = exact.quantize(unit, rounding=ROUND_UP)
+        for venue in ("MEXC", "Biconomy"):
+            strict = replace(plan, venue=venue)
+            strict.check_fees((fill,))
+            with self.subTest(venue=venue), self.assertRaisesRegex(TradingError, stop):
+                strict.check_fees((replace(fill, fee=up),))
+        # NonKYC reports its fees in USDT. A FIRO fee gets no allowance there either.
+        in_firo = replace(fill, fee=qty * rate, fee_asset="FIRO")
+        plan.check_fees((in_firo,))
+        with self.assertRaisesRegex(TradingError, stop):
+            plan.check_fees((replace(in_firo, fee=qty * rate + D("0.000000001")),))
+
+    def test_nonkyc_fee_ceiling_counts_the_larger_of_the_product_and_the_recorded_gross(self):
+        plan = replace(MANUAL, venue="NonKYC")
+        rate, unit, slack = D("0.002"), D("0.00000001"), D("0.000000019")
+        stop = "charged.*fee ceiling"
+        # NonKYC may charge its rate on the exact product or on the gross it reports, and
+        # the recorded gross may differ from the product by less than two units.
+        # 0.00114 x 438.5965 = 0.50000001, so 0.2% of the product is 0.00100000002 and
+        # rounds up to 0.00100001. The recorded gross is lower here.
+        price, qty = D("0.00114"), D("438.5965")
+        self.assertEqual(price * qty, D("0.50000001"))
+        charged_on_product = (price * qty * rate).quantize(unit, rounding=ROUND_UP)
+        low = Fill("1", EPOCH, price, qty, price * qty - slack, charged_on_product, "USDT", False)
+        self.assertGreaterEqual(low.fee - low.quote * rate, unit)
+        plan.check_fees((low,))
+        # 0.0007 x 714.2857 = 0.49999999. The recorded gross is higher here, 0.2% of it is
+        # 0.001000000018, and that rounds up to 0.00100001.
+        price, qty = D("0.0007"), D("714.2857")
+        self.assertEqual(price * qty, D("0.49999999"))
+        gross = price * qty + slack
+        charged_on_gross = (gross * rate).quantize(unit, rounding=ROUND_UP)
+        high = Fill("2", EPOCH, price, qty, gross, charged_on_gross, "USDT", False)
+        self.assertGreaterEqual(high.fee - price * qty * rate, unit)
+        plan.check_fees((high,))
+        # One more unit is too much against either figure.
+        for fill in (low, high):
+            with self.subTest(fill=fill.trade_id), self.assertRaisesRegex(TradingError, stop):
+                plan.check_fees((replace(fill, fee=fill.fee + unit),))
+        # With the smaller of the two figures alone, each of these fees would be more than
+        # one unit above the ceiling.
+        self.assertGreater(low.fee - low.quote * rate, unit)
+        self.assertGreater(high.fee - high.price * high.qty * rate, unit)
+        # NonKYC may also round the product up to eight decimals before it charges its rate,
+        # while the gross it reports stays lower. Here the ceiling is 0.15%:
+        # 0.47084 x 3776.5623 = 1778.156593332, charged on 1778.15659334.
+        plan = replace(plan, fee_pct=D("0.15"))
+        price, qty, rate = D("0.47084"), D("3776.5623"), D("0.0015")
+        self.assertEqual(price * qty, D("1778.156593332"))
+        fee = (D("1778.15659334") * rate).quantize(unit, rounding=ROUND_UP)
+        rounded = Fill("3", EPOCH, price, qty, D("1778.15659333"), fee, "USDT", False)
+        self.assertEqual(fee, D("2.66723490"))
+        self.assertGreater(fee - price * qty * rate, unit)
+        plan.check_fees((rounded,))
+        with self.assertRaisesRegex(TradingError, stop):
+            plan.check_fees((replace(rounded, fee=fee + unit),))
+
+    def test_nonkyc_fee_ceiling_passes_every_rounding_of_fee_value_and_total(self):
+        plan = replace(MANUAL, venue="NonKYC")
+        rate, unit = D("0.002"), D("0.00000001")
+        modes = (ROUND_DOWN, ROUND_HALF_UP, ROUND_HALF_EVEN, ROUND_UP)
+        checked = 0
+        for tick in range(54000, 54040):
+            for step in range(12340, 12380, 3):
+                price, qty = D(tick) / 100000, D(step) / 10000
+                product = price * qty
+                for value_mode in (None, *modes):
+                    # The exchange charges its rate on the exact product, or on the product
+                    # it first rounded to eight decimals.
+                    value = product if value_mode is None else product.quantize(unit, value_mode)
+                    for fee_mode in modes:
+                        fee = (value * rate).quantize(unit, rounding=fee_mode)
+                        for total_mode in modes:
+                            for buy in (True, False):
+                                # What it reports as paid or received, and the gross that
+                                # leaves once the fee is taken out again.
+                                total = (value + fee if buy else value - fee).quantize(
+                                    unit, rounding=total_mode
+                                )
+                                gross = total - fee if buy else total + fee
+                                fill = Fill("1", EPOCH, price, qty, gross, fee, "USDT", False)
+                                plan.check_fees((fill,))
+                                checked += 1
+        self.assertEqual(checked, 40 * 14 * 5 * 4 * 4 * 2)
+
+    def test_nonkyc_fee_ceiling_holds_each_fill_of_a_batch_on_its_own(self):
+        plan = replace(MANUAL, venue="NonKYC")
+        rate, unit = D("0.002"), D("0.00000001")
+        price, qty = D("0.54321"), D("1.2345")
+        product = price * qty
+        ceiling = product.quantize(unit, rounding=ROUND_CEILING) * rate
+        # The allowance is per fill. Three fills that are each 0.6 units above the ceiling
+        # pass together, although they add up to 1.8 units.
+        within = Fill("1", EPOCH, price, qty, product, ceiling + D("0.000000006"), "USDT", False)
+        plan.check_fees((within, replace(within, trade_id="2"), replace(within, trade_id="3")))
+        # One fill two units above stops the session wherever it stands among the others.
+        over = replace(within, trade_id="4", fee=ceiling + 2 * unit)
+        for batch in ((over, within), (within, over), (within, over, within)):
+            with (
+                self.subTest(position=batch.index(over), fills=len(batch)),
+                self.assertRaisesRegex(TradingError, "charged.*fee ceiling"),
+            ):
+                plan.check_fees(batch)
+
+    def test_the_fee_ceiling_holds_from_one_quantity_step_to_millions_of_usdt(self):
+        plan = replace(MANUAL, venue="NonKYC")  # A fee ceiling of 0.2%.
+        rate, unit = D("0.002"), D("0.00000001")
+        stop = "charged.*fee ceiling"
+        sizes = (
+            (D("0.50001"), D("0.0001")),  # One quantity step, 0.000050001 USDT.
+            (D("0.54321"), D("1.2345")),  # 0.670592745 USDT.
+            (D("0.54321"), D("45678.9123")),  # About 24,813 USDT.
+            (D("1.23457"), D("2345678.9123")),  # About 2.9 million USDT.
+        )
+        for price, qty in sizes:
+            product = price * qty
+            value = product.quantize(unit, rounding=ROUND_CEILING)
+            # The fee rounded up to eight decimals, then the largest eight-decimal fee that
+            # still passes, and one unit more.
+            rounded = (value * rate).quantize(unit, rounding=ROUND_CEILING)
+            largest = (value * rate + unit).quantize(unit, rounding=ROUND_DOWN)
+            fill = Fill("1", EPOCH, price, qty, product, rounded, "USDT", False)
+            with self.subTest(product=product):
+                plan.check_fees((fill, replace(fill, fee=largest)))
+                with self.assertRaisesRegex(TradingError, stop):
+                    plan.check_fees((replace(fill, fee=largest + unit),))
+                # MEXC and Biconomy hold a fill of any size to the exact ceiling.
+                for venue in ("MEXC", "Biconomy"):
+                    strict = replace(plan, venue=venue)
+                    strict.check_fees((replace(fill, fee=product * rate),))
+                    with self.assertRaisesRegex(TradingError, stop):
+                        strict.check_fees((replace(fill, fee=product * rate + D("0.000000000001")),))
+        # A rate one basis point higher is noticed however NonKYC rounds it.
+        for price, qty in sizes[1:]:
+            product = price * qty
+            for rounding in (ROUND_DOWN, ROUND_HALF_EVEN, ROUND_UP):
+                fee = (product * D("0.0021")).quantize(unit, rounding=rounding)
+                higher = Fill("1", EPOCH, price, qty, product, fee, "USDT", False)
+                with (
+                    self.subTest(product=product, rounding=rounding),
+                    self.assertRaisesRegex(TradingError, stop),
+                ):
+                    plan.check_fees((higher,))
+
+    def charged_session(self, venue, fee):
+        """A session whose one partial fill of 1 FIRO at 0.56 USDT is charged this fee."""
+        client = self.clients[venue].return_value
+        client.query.side_effect = lambda ticket: report(ticket, 1)
+        client.cancel.side_effect = lambda ticket: report(ticket, 1, terminal=True)
+
+        def charged(ticket, response):
+            (fill,) = fills(ticket, response)
+            return (replace(fill, fee=fee),)
+
+        client.fills.side_effect = charged
+        self.session(replace(MANUAL, venue=venue)).run()
+        return client
+
+    def test_a_nonkyc_session_goes_on_after_a_fee_that_is_only_rounded(self):
+        # A ceiling of 0.2% allows a fee of 0.00112 USDT. This one is higher by exactly one
+        # unit of NonKYC's eighth decimal.
+        rounded = D("0.00112001")
+        # MEXC holds the fee to the exact ceiling and ends the session at the first poll.
+        with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+            self.charged_session("MEXC", rounded)
+        self.assertEqual(self.now, trading.INTERVAL)
+        self.assertFalse(outstanding(self.profile))
+        # NonKYC takes it for rounding. The session runs on until the order expires.
+        self.now = 0
+        client = self.charged_session("NonKYC", rounded)
+        self.assertEqual(self.now, 60)
+        client.cancel.assert_called_once_with(client.submit.call_args.args[0])
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("fees 0.00112001 USDT", history(self.profile))
+
+    def test_a_nonkyc_session_stops_after_a_fee_two_units_above_the_ceiling(self):
+        with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+            self.charged_session("NonKYC", D("0.00112002"))
+        self.assertEqual(self.now, trading.INTERVAL)
+        self.assertFalse(outstanding(self.profile))
+        self.assertIn("fees 0.00112002 USDT", history(self.profile))
+
+    def test_a_fee_above_the_ceiling_on_the_second_order_settled_together_stops_the_session(self):
+        client = self.clients[RANGE.venue].return_value
+        # One FIRO of each quote trades before the first status check. Both orders are
+        # cancelled and settled together.
+        client.query.side_effect = lambda ticket: report(ticket, 1)
+        client.cancel.side_effect = lambda ticket: report(ticket, 1, terminal=True)
+
+        def charged(ticket, response):
+            (fill,) = fills(ticket, response)
+            # Only the sale is charged above the ceiling of 0.2%, by two whole units.
+            fee = fill.quote * D("0.002") + (D("0.00000002") if ticket.side == "sell" else 0)
+            return (replace(fill, fee=fee),)
+
+        client.fills.side_effect = charged
+        with self.assertRaisesRegex(TradingError, "charged.*fee ceiling"):
+            self.session(RANGE).run()
+        self.assertEqual(client.submit.call_count, 2)
+        self.assertEqual(client.cancel.call_count, 2)
+        self.assertFalse(outstanding(self.profile))
+        self.assertEqual(history(self.profile).count("1 fill, average"), 2)
+
     def test_manual_limit_is_reserved_before_submission_and_runs_once(self):
         def submit(ticket):
             self.assertEqual(outstanding(self.profile, self.entry.key), (ticket,))
@@ -720,20 +956,26 @@ class SessionTests(unittest.TestCase):
             self.session(MANUAL).run()
         self.assertEqual(outstanding(self.profile), (client.submit.call_args.args[0],))
 
-    def test_stop_and_lost_ack_still_clean_up_without_retrying(self):
+    def test_stop_and_lost_ack_retry_the_cancellation_but_never_the_create(self):
         def stopped(ticket):
             self.stop.set()
             raise TimeoutError
 
+        def cancel(ticket):
+            # The first cancellation attempt is lost as well. Cleanup asks again.
+            if client.cancel.call_count == 1:
+                raise TimeoutError
+            return report(ticket, 1, terminal=True)
+
         factory = self.clients["MEXC"]
         client = factory.return_value
         client.submit.side_effect = stopped
-        client.cancel.side_effect = lambda t: report(t, 1, terminal=True)
+        client.cancel.side_effect = cancel
         session = self.session(MANUAL)
         with self.assertRaises(TimeoutError):
             session.run()
         client.submit.assert_called_once()
-        client.cancel.assert_called_once_with(client.submit.call_args.args[0])
+        self.assertEqual(client.cancel.call_args_list, [call(client.submit.call_args.args[0])] * 2)
         self.assertFalse(factory.call_args.args[1].is_set())
         self.assertEqual(session.filled["buy"], 1)
         self.assertFalse(outstanding(self.profile))
@@ -1004,7 +1246,10 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "Unresolved"):
             self.session(RANGE).run()
         self.assertEqual(client.submit.call_count, 2)
-        self.assertEqual(client.cancel.call_args_list, client.submit.call_args_list)
+        cancels = client.cancel.call_args_list
+        self.assertEqual(cancels[:2], client.submit.call_args_list)
+        # Only the unconfirmed bid is asked again, for the whole retry window.
+        self.assertEqual(cancels[2:], cancels[:1] * 8)
         bid = client.submit.call_args_list[0].args[0]
         self.assertEqual(outstanding(self.profile), (bid,))
         with self.assertRaises(TradingError):

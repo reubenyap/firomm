@@ -162,6 +162,7 @@ for network, dial, host, other_dial, other_host in (
 
         def check_module(name, path):
             if name in {
+                "awake.py": {"ctypes"},
                 "store.py": {"stat"},
                 "venues.py": {"ctypes"},
                 "theme.py": {"string", "PySide6.QtSvg"},
@@ -249,6 +250,10 @@ for network, dial, host, other_dial, other_host in (
                         check_module(item.name, path)
                 if isinstance(node, ast.ImportFrom) and node.level == 0:
                     check_module(node.module, path)
+                    if node.module == "ctypes":
+                        # A name taken from ctypes can be one of its submodules, such as util.
+                        names = [item.name for item in node.names]
+                        self.assertEqual((path.name, names), ("venues.py", ["windll"]))
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     if (path.name, node.value) in {
                         ("mexc_feed.py", "wss://wbs-api.mexc.com/ws"),

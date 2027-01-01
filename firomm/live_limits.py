@@ -5,6 +5,7 @@ from decimal import Decimal as D
 
 from .execution import (
     DAY_MS,
+    OPERATOR_SETTLED,
     Ledger,
     TradingError,
     _activity_fills,
@@ -154,7 +155,7 @@ class BalanceMismatch(TradingError):
         reason = "Only confirm if you independently verified the difference as a transfer."
         if closed_ids:
             reason = (
-                f"Check manually closed tickets {', '.join(closed_ids)} at {venue}. "
+                f"Check manually closed or settled tickets {', '.join(closed_ids)} at {venue}. "
                 "Only confirm fills if their executions and fees explain the change. "
                 "Confirm a transfer only if you verified it independently."
             )
@@ -186,13 +187,14 @@ def _manual_closures(db, ledger, since, day):
     # Earlier journals cannot link a manual closure to the exchange's UTC day.
     if not _has_column(db, "orders", "closed_day") or not _has_table(db, ledger.days):
         return ()
+    # A hand-settled order lacks trades as well, so its fills can explain the difference too.
     return tuple(
         row["client_id"]
         for row in db.execute(
             f"""SELECT o.client_id FROM orders o JOIN {ledger.days} d ON d.day=o.closed_day
-                WHERE o.venue=? AND o.terminal=1 AND o.status='Operator verified closed'
+                WHERE o.venue=? AND o.terminal=1 AND o.status IN ('Operator verified closed',?)
                 AND d.stopped=2 AND o.closed_day>=? AND o.closed_day<? ORDER BY o.rowid""",
-            (ledger.venue, since, day),
+            (ledger.venue, OPERATOR_SETTLED, since, day),
         )
     )
 
@@ -226,7 +228,7 @@ def _rollover(db, ledger, day, totals):
 
 @accounting_precision
 def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_ids=()):
-    """Record verified totals and any manually closed tickets the operator matched to fills."""
+    """Record verified totals and the manually closed or settled tickets matched to fills."""
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
     totals = _totals(market, ledger)
@@ -248,7 +250,7 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_id
             _rollover(db, ledger, day, totals)
         except BalanceMismatch as mismatch:
             if external_ids and external_ids != mismatch.closed_ids:
-                raise TradingError("Manually closed tickets changed. Preview again.")
+                raise TradingError("Manually closed or settled tickets changed. Preview again.")
             db.execute(f"""CREATE TABLE IF NOT EXISTS {ledger.balances} (
                 day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL,
                 after_fill INTEGER NOT NULL, external_ids TEXT
@@ -381,7 +383,9 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
     reset the opening balance or change the operator's limits.
     """
     if row["stopped"] == 2:
-        raise TradingError(f"Manual closure. Verify {ledger.venue} activity before the next UTC day.")
+        raise TradingError(
+            f"Manual closure or settlement. Verify {ledger.venue} activity before the next UTC day."
+        )
     if row["stopped"] != 0:
         raise TradingError(_STOP.format(venue=ledger.venue))
     day = row["day"]

@@ -6,7 +6,7 @@ from math import ceil
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import trade_drafts
+from . import awake, trade_drafts
 from .execution import (
     TradingError,
     can_verify,
@@ -40,6 +40,7 @@ from .execution import (
     pending_fee,
     recovery_rows,
     verify_closed,
+    verify_settled,
 )
 from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field, _IdleTimer
 from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved
@@ -64,7 +65,9 @@ from .trade_setup import _QUOTE_OPTIONS, TradeSetup, label, number
 from .trade_setup import button as action_button
 from .trade_status import TradingStatus
 from .trading import (
+    CANCEL_PAUSED,
     CLIENTS,
+    FILLS_UNVERIFIED,
     INTERVAL,
     MODES,
     OPEN_WARNING,
@@ -82,9 +85,37 @@ from .trading import (
 from .vault import Vault, VaultError, trading_slot
 
 KEY_IDLE = 300
+# The confirm buttons appear where another control was a moment ago. Hold them this
+# long, so a click already on its way to that control cannot authorize anything.
+CONFIRM_DELAY_MS = 1000
+_AWAKE_NOTE = (
+    " FiroMM asks this computer to stay awake while the session runs."
+    " Closing the lid, sleep or power loss still leaves orders live on the exchange."
+)
+_RECOVERY_ONLY = (
+    "Paper desk unavailable. Only recovery works now. "
+    "To trade again, repair the paper profile and restart FiroMM."
+)
 _DEPTH_HINT = "Too little depth. Review the order sizes on the dashboard."
 _BALANCE_FIELDS = {"total", "clip", "target_firo", "skew_bp", *_LIMITS}
 _INPUT = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel)
+
+
+class _FirstFrame(QObject):
+    """Call back once, after the event-loop pass that first paints one of these buttons."""
+
+    def __init__(self, parent, buttons, callback):
+        super().__init__(parent)
+        self._callback = callback
+        for button in buttons:
+            button.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Paint and self._callback:
+            callback, self._callback = self._callback, None
+            QTimer.singleShot(0, self.parent(), callback)
+            self.deleteLater()
+        return False
 
 
 class _Keys:
@@ -219,16 +250,14 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                 confirm_fee(profile, entry.key, *verification)
                 result = "Recorded the verified Biconomy fee currency."
             return
-        if action == "verify":
+        if action in ("verify", "settle"):
             sampled_at = time.monotonic()
             server_ms = CLIENTS[venue](None, control).server_ms()
             if not control.is_set():
-                verify_closed(
-                    profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at
-                )
-                result = (
-                    f"Recorded external verification. {venue} orders are blocked until midnight UTC."
-                )
+                record = verify_settled if action == "settle" else verify_closed
+                record(profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at)
+                recorded = "the fills you verified" if action == "settle" else "external verification"
+                result = f"Recorded {recorded}. {venue} orders are blocked until midnight UTC."
             return
         if action in ("query", "cancel"):
             resolve(profile, entry, venue, cancel=action == "cancel")
@@ -317,16 +346,22 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     return
                 control.session_cursor = order_cursor(profile)
                 control.session_error = True
-                result = Session(
-                    profile,
-                    entry,
-                    plan,
-                    control,
-                    control.notify,
-                    preview_ms=market.server_ms,
-                    preview_depth=client.last_depth if venue in ("MEXC", "NonKYC") else None,
-                    on_update=control.update,
-                ).run()
+                # Idle sleep would leave the orders live with no checks running. Hold only
+                # for a confirmed session, until its own cancellation pass has ended.
+                release = awake.hold()
+                try:
+                    result = Session(
+                        profile,
+                        entry,
+                        plan,
+                        control,
+                        control.notify,
+                        preview_ms=market.server_ms,
+                        preview_depth=client.last_depth if venue in ("MEXC", "NonKYC") else None,
+                        on_update=control.update,
+                    ).run()
+                finally:
+                    release()
                 control.session_error = False
                 return
     except (TradingError, ReadError) as exc:
@@ -340,7 +375,8 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
         # A request interrupted by sleep can raise even after successful cancellation.
         if control.session_cursor is not None and control.interrupted:
             # Preserve OPEN_WARNING at the start so recovery can name the affected side.
-            warning = "Desktop interrupted. Check open orders on the exchange."
+            cause = "Paper desk stopped" if control.worker_failed.is_set() else "Desktop interrupted"
+            warning = f"{cause}. Check open orders on the exchange."
             result = (
                 f"{result}\n{warning}" if result.startswith(OPEN_WARNING) else f"{warning}\n{result}"
             )
@@ -352,11 +388,14 @@ class TradeDialog(QDialog):
     recovery_finished = Signal()
     setup_locked = Signal()
 
-    def __init__(self, parent, profile, venue, worker_failed):
+    def __init__(self, parent, profile, venue, worker_failed, *, recovery_only=False):
         super().__init__(parent)
         self.worker_failed = worker_failed
         self.profile, self.venue = profile, venue
         self.invalidated = False
+        # The paper desk failed while this process still holds the profile. Tracked
+        # orders can be checked and cancelled. A new session cannot start.
+        self.recovery_only = recovery_only
         self.setup_visited = False
         self._showing_result = False
         self._status_problem = ""
@@ -617,6 +656,8 @@ class TradeDialog(QDialog):
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.consent = label(style="subhead", wrap=True)
+        # A typed phrase holds a 26-character ticket ID. Let the operator copy it from here.
+        self.consent.setTextInteractionFlags(Qt.TextSelectableByMouse)
         buttons.addWidget(self.consent, 1)
 
         def button(title, slot):
@@ -661,7 +702,8 @@ class TradeDialog(QDialog):
         )
         self.confirm_transfer.setToolTip("Record the new balances after verifying a transfer.")
         self.confirm_fills.setToolTip(
-            "Record the new balances against the manually closed tickets you checked on the exchange."
+            "Record the new balances against the manually closed or settled tickets you checked "
+            "on the exchange."
         )
         self.query.setToolTip("Check the tracked order and reconcile its fills with the exchange.")
         self.cancel.setToolTip("Request cancellation of tracked orders and check for fills.")
@@ -788,6 +830,7 @@ class TradeDialog(QDialog):
                     "cancel": "Cancelling",
                     "fee": "Recording fee verification",
                     "verify": "Recording external verification",
+                    "settle": "Recording verified fills",
                 }.get(self._status_operation, "Checking")
                 detail = self.status.text() or "Waiting for the exchange check."
                 if not self.stop.isHidden():
@@ -805,7 +848,11 @@ class TradeDialog(QDialog):
             detail = self._recovery_status or "Verify outstanding orders on the exchange."
         elif self.session_cursor is not None:
             state = "Session needs review" if self._status_problem else "Session stopped"
-            detail = self._status_problem or "Review the receipt before preparing another session."
+            detail = self._status_problem or (
+                _RECOVERY_ONLY
+                if self.recovery_only
+                else "Review the receipt before preparing another session."
+            )
             target, action = self.return_button, "Return to setup"
         elif self.setup.isHidden():
             state, detail = "Check orders", self.status.text() or "Check the exchange directly."
@@ -1366,7 +1413,7 @@ class TradeDialog(QDialog):
         self.refresh_checks()
 
     def return_to_setup(self):
-        if self.control or self.order or self.invalidated:
+        if self.control or self.order or self.invalidated or self.recovery_only:
             return
         self.change_venue(self.venue)
 
@@ -1406,8 +1453,16 @@ class TradeDialog(QDialog):
             message if self.control and (self.control.problem or self.control.session_error) else ""
         )
         self._status_update = None
+        # Only a Check status run from this page, which found every order closed and could
+        # not verify the trades of one, opens the typed settlement below.
+        unverified = self._status_operation == "query" and message.startswith(
+            FILLS_UNVERIFIED.format(venue=self.venue)
+        )
+        # A settlement that recorded nothing leaves that order as it was, so its offer stays.
+        offered = self.order if self._status_operation == "settle" and self.settle_detail else None
         self._status_operation = ""
         recovery = self.order is not None
+        ended = self.control is not None
         depth_limited = (
             self.control is not None
             and self.control.depth_limited
@@ -1452,8 +1507,23 @@ class TradeDialog(QDialog):
         self.readiness.hide()
         self.market.hide()
         self.fee_detail = ""
+        # Set again below only when this reset ends such a Check status, or a settlement of
+        # the same order that recorded nothing. Any other reset, so also every change of
+        # order or exchange, withdraws the offer.
+        self.settle_detail = ""
         try:
             self.order = pending(self.profile)
+            if (
+                self.recovery_only
+                and ended
+                and not recovery
+                and not self.order
+                and self.session_cursor is None
+            ):
+                # The paper desk failed during a check. No session ran and no tracked
+                # order is left to resolve. Leave Real trading, as before.
+                self.reject()
+                return
             self.show_keys()
             if self.order and self.order.venue != self.venue:
                 raise TradingError(f"Reopen Real trading to resolve the {self.order.venue} order.")
@@ -1490,6 +1560,20 @@ class TradeDialog(QDialog):
                 self.stage.setText("Recovery")
                 if not recovery:
                     self.alert_operator()
+                # The journal decides what may be settled: the exchange's own final report
+                # with a fill. A Biconomy fee that awaits its currency is another status.
+                if (
+                    (unverified or self.order == offered)
+                    and awaiting
+                    and any(
+                        row.client_id == self.order.client_id and row.status == "Awaiting fills"
+                        for row in rows
+                    )
+                ):
+                    self.settle_detail = (
+                        f"{self.venue} order {report.order_id}, local ticket "
+                        f"{self.order.client_id}, reported fill {number(report.filled)} FIRO"
+                    )
             elif recovery or self.session_cursor is not None:
                 records = (
                     dashboard_records(self.profile, self.venue, since=self.session_cursor)
@@ -1513,7 +1597,11 @@ class TradeDialog(QDialog):
                         )
                     self.session_settings = None
                 self.stage.setText("Stopped")
-                self.return_button.show()
+                if self.recovery_only:
+                    # There is no setup to return to until FiroMM has been restarted.
+                    message += "\n" + _RECOVERY_ONLY
+                else:
+                    self.return_button.show()
                 if session_error:
                     self.alert_operator()
                 elif not recovery and self.setup.notify_end.isChecked():
@@ -1556,7 +1644,7 @@ class TradeDialog(QDialog):
         self.update_steps()
         self.show_access()
         self.external.setText("Confirm fee currency" if self.fee_detail else "Verify manually")
-        self.external.setVisible(manual or bool(self.fee_detail))
+        self.external.setVisible(manual or bool(self.fee_detail or self.settle_detail))
         self.query.setVisible(lookup)
         self.cancel.setVisible(lookup and not awaiting)
         for widget in (self.permission, self.phrase, self.unlock_button):
@@ -1571,11 +1659,28 @@ class TradeDialog(QDialog):
                 self.confirm.setPlaceholderText("After verification, type FEE FIRO or FEE USDT")
                 self.confirm.show()
             elif awaiting:
+                # The journal holds the exchange's final report. A check that could not even
+                # start, such as a key that has not found the order, changes nothing about that.
                 message = (
-                    f"Use Check status to reconcile the closed {self.venue} order's fills.\n" + message
+                    f"Use Check status to reconcile the closed {self.venue} order's fills.\n"
+                    + message.removeprefix(OPEN_WARNING).strip()
                 )
+                if self.settle_detail:
+                    # Kept short: the status strip shows 260 characters of this message.
+                    message += (
+                        "\nIf Check status keeps failing, check the order's fills and fees on "
+                        f"{self.venue}, then type the phrase below and choose Verify manually."
+                    )
+                    self.confirm.setAccessibleName("Confirm verified fills")
+                    self.confirm.setPlaceholderText(
+                        f"Fills verified on the exchange: SETTLED {self.order.client_id}"
+                    )
+                    self.confirm.show()
             else:
                 action = "Use Cancel pending or check the exchange directly."
+                if CANCEL_PAUSED in message:
+                    # The exchange is refusing requests. Cancel pending cannot work yet.
+                    action = "Check the exchange directly."
                 if lost_ack:
                     action = (
                         f"Biconomy cannot look up local ticket {self.order.client_id}. "
@@ -1850,6 +1955,23 @@ class TradeDialog(QDialog):
                 f"{self.fee_detail} {value}. I verified this total on Biconomy and confirmed that "
                 f"all fees for this order were paid in {value}."
             )
+        elif self.settle_detail:
+            if value != "SETTLED " + self.order.client_id:
+                self._message(
+                    f"First check on {self.venue} that this order is closed, and check its fills "
+                    "and fees there. Then type SETTLED and the local ticket ID shown below, "
+                    "separated by a space."
+                )
+                return
+            action = "settle"
+            warning = (
+                f"{self.settle_detail}. Nothing about this order is sent to {self.venue}. "
+                f"I checked directly on {self.venue} that this order is closed, and I checked "
+                "its fills and fees there. FiroMM will keep the reported quantity without trade "
+                f"details, read {self.venue}'s public clock and block further {self.venue} orders "
+                "until midnight UTC. On a later UTC day any balance difference has to be "
+                "confirmed before trading."
+            )
         else:
             if value != "CLOSED " + self.order.client_id:
                 self._message(
@@ -1871,7 +1993,7 @@ class TradeDialog(QDialog):
             self.begin(action, verification=(self.order, value))
 
     def begin(self, action, *, verification=None):
-        recovery = action in ("query", "cancel", "verify", "fee")
+        recovery = action in ("query", "cancel", "verify", "fee", "settle")
         if (
             self.invalidated
             or self.control
@@ -1882,6 +2004,11 @@ class TradeDialog(QDialog):
             return
         testing = action in ("test", "test_order")
         if testing and self.venue != "MEXC":
+            return
+        if self.recovery_only and not recovery:
+            # No account read and no preview: neither may lead to a new session.
+            self.phrase.clear()
+            self._key_message(_RECOVERY_ONLY, problem=True)
             return
         self._clear_result()
         try:
@@ -1917,7 +2044,10 @@ class TradeDialog(QDialog):
         )
         self._showing_result = testing or lookup or action == "preview"
         self._set_balances()
-        self.control = _Control(self.worker_failed)
+        # In recovery-only mode this process still holds the profile, so the paper
+        # failure that led here must not abort the check or cancellation of an order.
+        exempt = self.recovery_only and recovery
+        self.control = _Control(Event() if exempt else self.worker_failed)
         self._status_operation = action
         self._status_update = None
         self.market.disconnect_feed()
@@ -1960,10 +2090,44 @@ class TradeDialog(QDialog):
             return
         self.timer.start()
 
+    def _delay_confirm(self):
+        """Show the confirm buttons disabled for a moment. _can_confirm refuses a disabled button."""
+        control = self.control
+        buttons = (self.start, self.confirm_transfer, self.confirm_fills)
+        for button in buttons:
+            button.setEnabled(not CONFIRM_DELAY_MS)
+        if not CONFIRM_DELAY_MS:
+            return  # Zero is for tests that click as soon as the review appears.
+
+        def enable():
+            # Only the review that started this wait may enable its buttons. A discarded,
+            # locked, expired or replaced check leaves them disabled for the next review.
+            if (
+                control is self.control
+                and not control.is_set()
+                and not control.confirm.is_set()
+                and time.monotonic() < control.deadline
+            ):
+                for button in buttons:
+                    button.setEnabled(True)
+
+        def wait(steps=10):
+            # Ten short waits, each started by the one before. Time in which the event loop
+            # stood still then does not count, and a click made meanwhile meets a disabled button.
+            if steps:
+                QTimer.singleShot(CONFIRM_DELAY_MS // 10, self, lambda: wait(steps - 1))
+            else:
+                enable()
+
+        # Count from the first frame that shows a confirm button, not from now. A busy
+        # desktop would otherwise use up the wait before the button is drawn.
+        _FirstFrame(self, buttons, wait)
+
     def _can_confirm(self, button):
         control = self.control
         if (
             self.invalidated
+            or self.recovery_only
             or not control
             or not button.isVisible()
             or not button.isEnabled()
@@ -2072,6 +2236,7 @@ class TradeDialog(QDialog):
                 if stage == "done":
                     self._finish_check(message)
                 elif stage in ("preview", "balances") and not self.control.is_set():
+                    self._delay_confirm()
                     self.setup.hide()
                     self.access.hide()
                     self.log.hide()
@@ -2107,7 +2272,7 @@ class TradeDialog(QDialog):
                             consent += " Fixed size ignores market depth."
                         if self.plan.unlimited:
                             consent += " Unlimited session volume."
-                        self.consent.setText(consent)
+                        self.consent.setText(consent + _AWAKE_NOTE)
                         self.start.show()
                         self.stop.setText("Discard preview")
                     self.consent.show()
@@ -2155,6 +2320,31 @@ class TradeDialog(QDialog):
         self.invalidated = True
         self.lock_keys()
         self.reject()
+
+    def limit_to_recovery(self):
+        """The paper desk failed, but this process still holds the profile.
+
+        Stop whatever is running, as a stop request would. Stay open while a tracked
+        order needs resolving or a session has its receipt to show. reset() decides
+        that once a running check or session has ended.
+        """
+        self.recovery_only = True
+        if self.control:
+            # Let the control note that this stop was not requested here, whichever
+            # thread sees the failure first. The session's final message says so.
+            self.control.is_set()
+            self.halt()
+        elif not self.order and self.session_cursor is None:
+            self.invalidate()
+        else:
+            # The receipt or the recovery stays. There is no setup to return to.
+            self.return_button.hide()
+            if self._status_problem and not self.order and _RECOVERY_ONLY not in self.status.text():
+                # The session ended with its own message before this page heard of the
+                # failure. Say why there is no way back to setup, as reset() does in the
+                # other order of events. A clean receipt gets the sentence from the status.
+                self.status.setText(f"{self.status.text()}\n{_RECOVERY_ONLY}")
+            self._refresh_status()
 
     def halt(self, *, pause_prices=True):
         self.phrase.clear()

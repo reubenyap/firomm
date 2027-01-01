@@ -3,12 +3,15 @@
 import time
 from contextlib import closing, suppress
 from dataclasses import dataclass, replace
+from decimal import ROUND_CEILING
 from decimal import Decimal as D
 from math import ceil
 from threading import Event
 
 from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
 from .execution import (
+    NONKYC_FEE_ROUNDING,
+    REFUSED_CREATE_STATUSES,
     UNVERIFIED_STATUSES,
     BookRejected,
     Fill,
@@ -19,13 +22,16 @@ from .execution import (
     Ticket,
     TradingError,
     amount,
+    foreign,
     last_report,
+    mark_refused,
     mark_rejected,
     mark_unsent,
     new_id,
     outstanding,
     pending,
     pending_fee,
+    rebind,
     reconcile,
     reserve,
     validate_ticket,
@@ -50,6 +56,9 @@ _QUOTE_EXPIRED = (
 )
 CYCLE = 3 * INTERVAL
 OPEN_WARNING = "Unresolved real order. An order may still be live. Use Cancel pending or check the exchange directly."
+# Ends the warning while an exchange refuses requests. The recovery page then stops
+# pointing at Cancel pending in its own first line.
+CANCEL_PAUSED = "Cancel pending cannot work until then; cancel on the exchange website if you can."
 
 
 def _range_prices(market, lower, upper, width, fee_pct, lean=ZERO, skew=ZERO):
@@ -236,7 +245,19 @@ class Plan:
         for fill in fills:
             if fill.fee_asset in ("FIRO", "USDT"):
                 basis = fill.qty if fill.fee_asset == "FIRO" else fill.quote
-                if fill.fee > basis * self.fee_pct / 100:
+                if self.venue == "NonKYC" and fill.fee_asset == "USDT":
+                    # NonKYC keeps eight decimals, so its fee can be rounded. It may charge
+                    # the rate on the exact product, on the product it rounded, or on the
+                    # gross it reports. Take the largest of those as the trade value. Up to
+                    # one unit of the eighth decimal above the ceiling is then rounding. A
+                    # whole unit can come from binary arithmetic that is then rounded up.
+                    basis = max(basis, fill.price * fill.qty).quantize(
+                        NONKYC_FEE_ROUNDING, rounding=ROUND_CEILING
+                    )
+                    over = fill.fee - basis * self.fee_pct / 100 > NONKYC_FEE_ROUNDING
+                else:
+                    over = fill.fee > basis * self.fee_pct / 100
+                if over:
                     raise TradingError("The exchange charged more than the confirmed fee ceiling.")
 
     def check(self, market):
@@ -952,8 +973,12 @@ def setup_preflight(venue, client, control):
     return market
 
 
-def check_key(venue, entry, cancelled, *, trading):
-    """Authenticate the selected key using only signed reads."""
+def check_key(venue, entry, cancelled, *, trading, find=()):
+    """Authenticate the selected key using only signed reads.
+
+    A key that is to replace the one unresolved orders are bound to must also find each of
+    those orders. The result gives, per client ID, the exchange ID it found or None.
+    """
     if trading:
         CLIENTS[venue](entry, cancelled).check_key()
     elif venue == "MEXC":
@@ -962,6 +987,19 @@ def check_key(venue, entry, cancelled, *, trading):
         check_nonkyc_read(entry, cancelled)
     else:
         raise TradingError("Choose a supported account reader.")
+    found = {}
+    for ticket in find:
+        client = _seeker(entry, ticket, cancelled)
+        try:
+            found[ticket.client_id] = client.query(ticket).order_id
+        except ReadError:
+            # Only the exchange's own answer says that this key has not found the order.
+            # A lookup without an answer, or with one that was cut short, as during a
+            # timeout or a pause, is a key check that failed.
+            if not _answered(client):
+                raise
+            found[ticket.client_id] = None
+    return found
 
 
 def balance_warning(market):
@@ -1013,6 +1051,22 @@ def _cancel_unsent(client):
     return client is None or getattr(client, "cancel_attempted", None) is False
 
 
+def _cancel_status(client):
+    """The HTTP status of an error with which the exchange answered the last cancellation."""
+    status = getattr(client, "cancel_refused", None)
+    return status if type(status) is int else None
+
+
+def _answered(client):
+    """The exchange itself answered this client's order lookup, and the lookup still failed.
+
+    It refused this exact lookup, or its whole reply arrived and the client could not take
+    it for the order. A lookup that got no answer, or one cut short, says nothing about the
+    key that made it.
+    """
+    return bool(getattr(client, "lookup_refused", None)) or getattr(client, "lookup_read", None) is True
+
+
 def _saved_report(profile, ticket):
     """A failed request can still record a partial fill or contradict a closure."""
     try:
@@ -1021,25 +1075,75 @@ def _saved_report(profile, ticket):
         return None
 
 
-def _settle(profile, entry, reports, *, possibly_live=False, skipped=(), on_revision=None):
+def _pause(seconds):
+    """Wait between cancellation attempts. A stop request must never shorten this wait."""
+    time.sleep(seconds)
+
+
+def _requested_pause(error):
+    """Whole seconds an exchange cooldown or the local request budget asked us to wait."""
+    seconds = error.retry_after if isinstance(error, ReadError) else 0
+    return seconds if type(seconds) is int and seconds > 0 else 0
+
+
+def _cooldown_note(venue, seconds):
+    """Tell the operator why Cancel pending cannot work yet, in the unresolved warning."""
+    if seconds >= 7200:
+        left = f"{ceil(seconds / 3600)} more hours"
+    else:
+        left = f"{ceil(seconds / 60)} more min" if seconds >= 60 else f"{seconds} more s"
+    return f" {venue} is refusing requests for about {left}. {CANCEL_PAUSED}"
+
+
+# Every tracked order is closed, and the trades of at least one could not be verified.
+# The Recovery page offers the typed settlement only after Check status begins with this.
+FILLS_UNVERIFIED = "Unresolved {venue} fills. Check trades and retry Check status."
+# Ends the unresolved warning when the exchange answered the lookup of a key the order is
+# not tied to without the order.
+# The advice comes first: the status strip cuts a long message at a sentence end.
+_UNFOUND = (
+    " Use a key of the same {venue} account, or the key this order is tied to."
+    " This key could not look the order up."
+)
+# A key the exchange refuses outright has probably expired or been revoked.
+_REFUSED_KEY = (
+    " If {venue} no longer accepts this key, save a new key of the same {venue} account"
+    " under Set up API keys."
+)
+# The MEXC and NonKYC clients answer a failed cancellation with one more lookup. If the
+# order is still open after it and nothing else failed, this is the reason the warning gives.
+_CANCEL_REFUSED = "{venue} cancellation refused (HTTP {status})."
+# The lookup just before that cancellation was answered for the same key, so the exchange
+# accepts the key and refuses it this one action.
+_NO_TRADING = " Check that this API key has trading permission on {venue}."
+
+
+def _key_refused(error):
+    """The exchange answered a signed request with 401 or 403, so it refuses the key itself."""
+    return isinstance(error, ReadError) and error.signed and error.status in (401, 403)
+
+
+def _settle(profile, entry, reports, *, possibly_live=False, skipped=(), note="", on_revision=None):
     """Attempt both cancellations first. A live order always outranks a ledger error."""
     warning = OPEN_WARNING
     if skipped:
         warning += f" No cancellation request was sent for the {' or '.join(skipped)}."
+    warning += note
     if not reports:
         if possibly_live:
             raise TradingError(warning)
         return ()
     settled = []
     venue = reports[0][0].venue
-    failed = False
+    failed = refused = False
     for ticket, report in reports:
         try:
             fills = _client(ticket.venue, entry, Event(), profile).fills(ticket, report)
             reconcile(profile, ticket, report, fills=fills)
             settled.extend((ticket.side, fill) for fill in fills)
-        except Exception:  # noqa: BLE001 - keep the reservation, try every order
+        except Exception as exc:  # noqa: BLE001 - keep the reservation, try every order
             failed = True
+            refused |= _key_refused(exc)
             saved = _saved_report(profile, ticket)
             if saved is None:
                 saved = replace(report, terminal=False, status="Check status")
@@ -1050,41 +1154,103 @@ def _settle(profile, entry, reports, *, possibly_live=False, skipped=(), on_revi
         extra = f" {venue} fills also need reconciliation." if failed else ""
         raise TradingError(warning + extra)
     if failed:
-        raise TradingError(f"Unresolved {venue} fills. Check trades and retry Check status.")
+        message = FILLS_UNVERIFIED.format(venue=venue)
+        if refused and venue in ("MEXC", "NonKYC"):
+            # A working key of the same account can read the trades. Say so before the
+            # operator settles the order by hand without them.
+            message += _REFUSED_KEY.format(venue=venue)
+        raise TradingError(message)
     if any(ticket.venue == "Biconomy" and pending_fee(profile, ticket) for ticket, _ in reports):
         raise TradingError("Verify the Biconomy fee currency before continuing.")
     return settled
 
 
+def _seeker(entry, ticket, stop=None):
+    """A client that looks an order up with a key the order is not tied to.
+
+    The venue client compares the client ID, side, price and quantity of the reply with the
+    ticket. It gets no journal here. Until the key is bound to the order, nothing it reads
+    may change the journal, not even for an order that only waits for its fills.
+    """
+    return _client(ticket.venue, entry, stop or Event(), None)
+
+
 def resolve(profile, entry, venue, *, cancel):
     """Attempt each side even if the other side cannot be identified."""
-    tickets = outstanding(profile, entry.key)
+    # Biconomy has no lookup by our ID, and its client insists on the key that placed the
+    # order. MEXC and NonKYC accept another key for an order once that key has found it.
+    replaceable = venue in ("MEXC", "NonKYC")
+    tickets = outstanding(profile) if replaceable else outstanding(profile, entry.key)
     if not tickets or any(t.venue != venue for t in tickets):
         raise TradingError("No matching unresolved orders in this profile.")
     if venue == "MEXC" and not cancel and not can_poll_orders(len(tickets)):
         raise TradingError("MEXC status check paused to leave capacity for cancellation. Retry later.")
+    unproven = foreign(profile, entry.key) if replaceable else ()
     possibly_live = False
     reports = []
     skipped = []
+    cause = refusal = None
+    unfound = raised = False
     for ticket in tickets:
-        client = None
+        client = seeker = None
         try:
+            if ticket.client_id in unproven:
+                # Another key placed this order. This one must find it before it may act.
+                seeker = _seeker(entry, ticket)
+                order_id = seeker.query(ticket).order_id
+                seeker = None
+                rebind(profile, ticket, entry.key, order_id)
             # Final order reports outlive the venue's order lookup window.
             report = last_report(profile, ticket)
             if report is None or not report.terminal:
                 client = _client(venue, entry, Event(), profile)
                 report = client.cancel(ticket) if cancel else client.query(ticket)
                 reconcile(profile, ticket, report)
+                if cancel and not report.terminal:
+                    if _cancel_unsent(client):
+                        # Still open, and the venue client could not send the cancellation.
+                        skipped.append(ticket.side)
+                    elif refusal is None:
+                        # Still open after a cancellation that the exchange refused. The
+                        # MEXC and NonKYC clients do not raise that. They look the order up
+                        # again. Biconomy's client raises when its history shows no closure.
+                        refusal = _cancel_status(client)
             possibly_live |= not report.terminal
             if not report.terminal and report.fee:
                 continue  # Leave cancellation capacity available for the live remainder.
             if report.filled and not (venue == "Biconomy" and pending_fee(profile, ticket)):
                 reports.append((ticket, report))
-        except Exception:  # noqa: BLE001 - preserve both reservations on uncertainty
-            possibly_live = True
-            if cancel and _cancel_unsent(client):
+        except Exception as exc:  # noqa: BLE001 - preserve both reservations on uncertainty
+            possibly_live = raised = True
+            # The key is named only if the exchange answered its lookup without the order.
+            unfound |= seeker is not None and _answered(seeker)
+            # Only these two types carry fixed text. Keep the first as the reason.
+            if cause is None and isinstance(exc, (TradingError, ReadError)):
+                cause = exc
+            # A closed order needs no cancellation, so none was withheld from it.
+            saved = _saved_report(profile, ticket) if client is None else None
+            if cancel and _cancel_unsent(client) and not (saved and saved.terminal):
                 skipped.append(ticket.side)
-    _settle(profile, entry, reports, possibly_live=possibly_live, skipped=skipped)
+    note = ""
+    pause = 0
+    denied = False
+    if refusal and not raised:
+        # Nothing else failed in this run, so the refused cancellation is why an order is
+        # still open. Any other failure outranks it: a pause above all, during which
+        # Cancel pending cannot work and the page has to say so.
+        cause = TradingError(_CANCEL_REFUSED.format(venue=venue, status=refusal))
+        denied = refusal in (401, 403)
+    if cause is not None:
+        pause = _requested_pause(cause)
+        note = _cooldown_note(venue, pause) if pause else f" Reason: {cause}"
+    # During a pause nothing works with any key, and its note already ends with what to do.
+    if unfound and not pause:
+        note += _UNFOUND.format(venue=venue)
+    elif replaceable and not pause and _key_refused(cause):
+        note += _REFUSED_KEY.format(venue=venue)
+    elif denied:
+        note += _NO_TRADING.format(venue=venue)
+    _settle(profile, entry, reports, possibly_live=possibly_live, skipped=skipped, note=note)
     remaining = pending(profile)
     if remaining:
         if pending_fee(profile, remaining):
@@ -1149,6 +1315,16 @@ _CANCELED = (
     nonkyc_trade.OperationCanceled,
     biconomy_trade.OperationCanceled,
 )
+# Cleanup repeats only the cancellation of an exactly matched order, never a create.
+# The window starts when the first pass ends. The last wait repeats until it no longer fits.
+_CANCEL_RETRY_WINDOW = 180
+_CANCEL_RETRY_WAITS = (2, 5, 10, 20, 30)
+# A refused create is believed once the lookup of that exact order has been refused on this
+# many attempts. With the waits above the last of them comes at least 7 s after the create,
+# so an order that the exchange stored but does not show at once is still found.
+_REFUSAL_LOOKUPS = 3
+_CANCELLING = "Checking and cancelling orders. Waiting for verified closure."
+_UNSENT = "No cancellation request was sent for the {side}. Check the exchange."
 
 
 class _BalanceChange(TradingError):
@@ -1172,6 +1348,12 @@ class Session:
         self._active_checked_at = {}
         self._closed = {}
         self._skipped_cancels = []
+        # A create the exchange answered with a client error: (ticket, HTTP status, exchange
+        # code). It is believed only once the lookup of that exact order has been refused on
+        # several attempts and the exchange has never shown the order.
+        self._refusal = None
+        self._refusal_lookups = 0  # None from the moment the exchange shows the order.
+        self._refusal_confirmed = False
         self._phase, self._reason, self._next_check = "Checking", "Checking balances and prices.", None
         self.filled = _zero()
         self.active = {}
@@ -1379,7 +1561,7 @@ class Session:
         else:
             self._publish(phase="Check status", reason=OPEN_WARNING)
 
-    def _settle_reports(self, *, possibly_live=False):
+    def _settle_reports(self, *, possibly_live=False, note=""):
         if self.reports and not (possibly_live or self.active):
             self._publish(
                 phase="Reconciling", reason="Order closure verified. Reconciling fills and fees."
@@ -1391,6 +1573,7 @@ class Session:
             reports,
             possibly_live=possibly_live,
             skipped=self._skipped_cancels,
+            note=note,
             on_revision=self._revision,
         )
         self.plan.check_fees(fill for _, fill in fills)
@@ -1412,39 +1595,201 @@ class Session:
         if publish and report != prior:
             self._publish()
 
-    def _cleanup(self):
-        failed = False
-        closed_early = False
+    def _progress(self, message):
+        """An activity line must never interrupt cancellation."""
+        with suppress(Exception):
+            self.notify(message)
+
+    def _cancel_pass(self, attempt, sent):
+        """Ask once for each working order, using a fresh client that ignores the session stop."""
+        closed_early = uncertain = False
+        pause, cause = 0, None
         if self.active:
-            self._publish(
-                phase="Cancelling",
-                reason="Checking and cancelling orders. Waiting for verified closure.",
-            )
+            self._publish(phase="Cancelling", reason=_CANCELLING)
         for ticket in tuple(self.active.values()):
             client = None
+            if ticket.side in self._skipped_cancels:
+                # This attempt decides again whether a request goes out for this side.
+                self._skipped_cancels.remove(ticket.side)
             try:
                 client = self._client(Event())
                 report = client.cancel(ticket)
+                if self._refusal and self._refusal[0] == ticket:
+                    # The exchange holds this order. No later lookup can deny it.
+                    self._refusal_lookups = None
+                if not _cancel_unsent(client):
+                    sent.add(ticket.client_id)
+                # A closure that our own earlier request can explain is not an early one.
                 closed_early |= (
-                    report.terminal and report.filled < ticket.qty and _cancel_unsent(client)
+                    report.terminal and report.filled < ticket.qty and ticket.client_id not in sent
                 )
                 self._record(ticket, report)
-            except Exception:  # noqa: BLE001 - still cancel the other side
-                failed = True
-                saved = _saved_report(self.profile, ticket) or self._latest_reports.get(
-                    ticket.client_id
-                )
-                if saved and not saved.terminal:
-                    self._pending_report(ticket, saved, publish=False)
-                if _cancel_unsent(client):
+                if report.terminal and attempt > 1:
+                    self._progress(f"Closure of the {ticket.side} order verified on attempt {attempt}.")
+                elif not report.terminal and ticket.client_id not in sent:
+                    # The order is still open and no cancellation has left this computer for
+                    # it. The venue client reported the order without raising.
                     self._skipped_cancels.append(ticket.side)
-                    self._publish(
-                        phase="Cancelling",
-                        reason=f"No cancellation request was sent for the {ticket.side}. Check the exchange.",
-                    )
+                    self._publish(phase="Cancelling", reason=_UNSENT.format(side=ticket.side))
+            except Exception as exc:  # noqa: BLE001 - still cancel the other side
+                if self._confirm_refusal(client, ticket):
+                    continue
+                if not _cancel_unsent(client):
+                    sent.add(ticket.client_id)
+                # No later pass looks at a ticket that has already left the working set.
+                uncertain |= ticket.client_id not in self.active
+                pause = max(pause, _requested_pause(exc))
+                # Only these two types carry fixed text. Keep the first of this pass.
+                if cause is None and isinstance(exc, (TradingError, ReadError)):
+                    cause = exc
+                latest = self._latest_reports.get(ticket.client_id)
+                saved = _saved_report(self.profile, ticket) or latest
+                # The first failure marks the report unverified. The same saved state seen
+                # again on a retry is no new observation and keeps the last verified time.
+                repeated = attempt > 1 and saved and replace(saved, status="Check status") == latest
+                if saved and not saved.terminal and not repeated:
+                    self._pending_report(ticket, saved, publish=False)
+                if ticket.client_id not in sent:
+                    self._skipped_cancels.append(ticket.side)
+                    self._publish(phase="Cancelling", reason=_UNSENT.format(side=ticket.side))
                 else:
                     self._publish()
-        return self._settle_reports(possibly_live=failed or bool(self.active)), closed_early
+        return closed_early, uncertain, pause, cause
+
+    def _confirm_refusal(self, client, ticket):
+        """Whether this attempt settled, or moved on, the question of a refused create.
+
+        The refusal is recorded once the exchange has refused the lookup of that exact order
+        on several attempts. A new order can be missing from a lookup for a moment.
+        """
+        if not self._refusal or self._refusal[0] != ticket or self._refusal_lookups is None:
+            return False
+        found = getattr(client, "lookup_refused", None)
+        if (
+            found is False
+            or getattr(client, "cancel_attempted", None) is True
+            or _saved_report(self.profile, ticket) is not None
+        ):
+            # The exchange showed this order, a cancellation for it went out, or the journal
+            # holds its exchange ID. It exists, whatever a later lookup says. From here on
+            # it is an ordinary working order.
+            self._refusal_lookups = None
+            return False
+        if type(found) is not int:
+            # A failed clock read, key check or connection says nothing about the order.
+            return False
+        status = self._refusal[1]
+        self._refusal_lookups += 1
+        if self._refusal_lookups < _REFUSAL_LOOKUPS:
+            return True  # Nothing failed. The next attempt asks again, after its wait.
+        try:
+            mark_refused(self.profile, ticket, status)
+        except TradingError:
+            return False  # The journal knows this order or cannot be written. Keep asking.
+        del self.active[ticket.client_id]
+        self._active_since.pop(ticket.client_id, None)
+        self._refusal_confirmed = True
+        self._publish()
+        self._progress(
+            f"{ticket.venue} answered the {ticket.side} order with HTTP {status} and its lookup "
+            f"with HTTP {found}. Recorded as rejected."
+        )
+        return True
+
+    def _refusal_text(self, *, unresolved=False):
+        """Fixed operator text for a create that the exchange answered with a client error."""
+        ticket, status, code = self._refusal
+        venue = ticket.venue
+        answer = f"HTTP {status}" + (f", exchange code {code}" if type(code) is int else "")
+        hint = (
+            "Check that this API key is allowed to trade FIRO/USDT."
+            if status in (401, 403)
+            else "Check the order settings, balances and exchange status, then preview again."
+        )
+        if unresolved:
+            # Whether the order exists is still open. Say only what the exchange answered.
+            return f" {venue} answered the {ticket.side} order with {answer}. {hint}"
+        if self._refusal_confirmed:
+            text = (
+                f"{venue} refused the {ticket.side} order ({answer}). That order was not placed. {hint}"
+            )
+        else:
+            # Cleanup found the order by its exact ID and verified its closure. It may have
+            # been cancelled by us, filled, or closed by somebody else.
+            text = (
+                f"{venue} answered the {ticket.side} order with {answer}, but the order was on "
+                f"the exchange. It is closed now. Check {venue} before trading again."
+            )
+        if self.filled["buy"] or self.filled["sell"]:
+            text += (
+                f" This session bought {self.filled['buy']:f} FIRO"
+                f" and sold {self.filled['sell']:f} FIRO."
+            )
+        return text
+
+    def _retryable(self):
+        """Whether asking again can still change the outcome for a working order."""
+        # Biconomy has no lookup by client ID. Waiting cannot find an order it never acknowledged.
+        return any(
+            ticket.venue != "Biconomy" or _saved_report(self.profile, ticket) is not None
+            for ticket in self.active.values()
+        )
+
+    def _cleanup(self):
+        """Verify that every working order is closed. Only the cancellation is ever repeated."""
+        sent = set()  # A cancellation request for these tickets may have reached the exchange.
+        closed_early, uncertain, pause, cause = self._cancel_pass(1, sent)
+        attempt, waited, note = 1, 0, ""
+        started = time.monotonic() if self.active else None
+        while self._retryable():
+            step = _CANCEL_RETRY_WAITS[min(attempt, len(_CANCEL_RETRY_WAITS)) - 1]
+            # A pause the venue asked for replaces the step. Sooner requests are refused.
+            wait = pause + 1 if pause else step
+            # Count each wait in full, so a stalled clock can never extend the window.
+            if wait > _CANCEL_RETRY_WINDOW - max(waited, time.monotonic() - started):
+                if pause:
+                    note = _cooldown_note(self.plan.venue, pause)
+                break
+            attempt += 1
+            if pause:
+                message = (
+                    f"{self.plan.venue} asked for a pause of about {pause} s. Asking again after that."
+                )
+            else:
+                # A refused create that the exchange has not shown has nothing to cancel yet.
+                refused = self._refusal and self._refusal_lookups is not None
+                absent = self._refusal[0] if refused else None
+                sides = [ticket.side for ticket in self.active.values() if ticket != absent]
+                message = (
+                    f"Could not confirm cancellation of the {' and '.join(sides)} "
+                    f"order{'s' if len(sides) > 1 else ''}. "
+                    f"Retrying in {wait} s (attempt {attempt})."
+                    if sides
+                    else f"{self.plan.venue} answered the {absent.side} order with HTTP "
+                    f"{self._refusal[1]}. Checking again in {wait} s whether it holds such an "
+                    f"order (attempt {attempt})."
+                )
+            self._publish(phase="Cancelling", reason=message, next_check=time.monotonic() + wait)
+            self._progress(message)
+            _pause(wait)
+            waited += wait
+            early, lost, pause, cause = self._cancel_pass(attempt, sent)
+            closed_early |= early
+            uncertain |= lost
+        for ticket in self.active.values():
+            if ticket.client_id not in sent and ticket.side not in self._skipped_cancels:
+                # Still working, and no cancellation has left this computer for it.
+                self._skipped_cancels.append(ticket.side)
+        if not note and cause is not None:
+            # As Cancel pending does: name the first failure of the last attempt.
+            note = f" Reason: {cause}"
+        if self._refusal:
+            # A warning about an unresolved order must still say why the session ended.
+            note += self._refusal_text(unresolved=True)
+        return (
+            self._settle_reports(possibly_live=uncertain or bool(self.active), note=note),
+            closed_early,
+        )
 
     def _defer_mark(self, bid, totals=None):
         self.exposure.defer_mark(self.profile, bid, totals)
@@ -1558,6 +1903,18 @@ class Session:
             self._book = market.display_book(self.plan.venue, start)
             self._publish()
         return market
+
+    def _refused(self, client, ticket):
+        """Remember a create the exchange answered with a client error. Nothing is closed here."""
+        status = getattr(client, "post_refused", None)
+        if (
+            ticket.venue not in ("MEXC", "NonKYC")
+            or type(status) is not int
+            or status not in REFUSED_CREATE_STATUSES
+        ):
+            return False
+        self._refusal = ticket, status, getattr(client, "post_refused_code", None)
+        return True
 
     def _cycle(self):
         client = self._client(self)
@@ -1675,6 +2032,10 @@ class Session:
                     del self.active[ticket.client_id]
                     mark_unsent(self.profile, ticket)
                     self._active_since.pop(ticket.client_id, None)
+                elif self._refused(client, ticket):
+                    # The status alone is not believed. The ticket stays in the working set,
+                    # cleanup looks up that exact order and _run_cycles reports what it found.
+                    return
                 raise
             self._observe(ticket, result)
             if self.active and result.filled and (self.plan.paired or result.fee):
@@ -1712,7 +2073,12 @@ class Session:
                 raise TradingError(f"{exc} {THROTTLED}") from None
             raise
         if self.stream.throttled:
-            raise TradingError(THROTTLED)
+            # _run() returned, so cleanup verified every tracked order closed. Report the
+            # pause without the warning about orders that may still be live.
+            raise TradingError(
+                "MEXC paused requests during this session. "
+                f"Every tracked order was verified closed. {result}"
+            )
         return result
 
     def _run(self):
@@ -1780,6 +2146,10 @@ class Session:
                     self.exposure = self.exposure.after_fills(self.profile)
                     self.exposure.check(self.deferred_bid, profile=self.profile)
                     self.deferred_bid = None
+            if self._refusal:
+                # Every tracked order is verified closed. Say what became of the refused one,
+                # even when another order of the cycle closed early.
+                raise TradingError(self._refusal_text())
             if closed_early:
                 raise TradingError(
                     "Order closed early without a verified full fill. "

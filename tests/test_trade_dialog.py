@@ -10,6 +10,7 @@ from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from threading import enumerate as threads
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
@@ -33,12 +34,13 @@ from firomm.execution import (
 )
 from firomm.live_limits import DAY_MS, Limits, assess, saved
 from firomm.model import EPOCH, TRADING_VENUES, Command, Config, Rules, View
+from firomm.reads import ReadError
 from firomm.store import Store
 from firomm.trade_dialog import TradeDialog
 from firomm.ui import STYLE, Window
 from firomm.vault import Entry, Vault, trading_slot
 from firomm.worker import Worker
-from tests import delete_widgets
+from tests import delete_widgets, refused
 from tests.test_vault import sample
 
 
@@ -71,6 +73,9 @@ class TradeDialogTests(unittest.TestCase):
         self.dns = self.enterContext(patch("socket.getaddrinfo", side_effect=PermissionError))
         self.addCleanup(self.check_guards)
         self.addCleanup(delete_widgets)
+        # Cleanup waits between cancellation attempts. A scripted exchange never sleeps, and
+        # a session thread must end before its fake clients are removed.
+        self.enterContext(patch.object(trading, "_pause"))
         self.clients = {venue: Mock() for venue in self.entries}
         for factory in self.clients.values():
             client = factory.return_value
@@ -91,8 +96,23 @@ class TradeDialogTests(unittest.TestCase):
             client.cancel.return_value = Report("123", D(0), True, "Canceled")
         self.enterContext(patch.dict(trade_dialog.CLIENTS, self.clients))
         self.enterContext(patch.object(trade_dialog, "INTERVAL", 0))
+        # tests/test_confirm_delay.py covers the wait before a confirm button accepts a click.
+        self.enterContext(patch.object(trade_dialog, "CONFIRM_DELAY_MS", 0))
+        # Registered last of the fixture's own cleanups, so it runs once every dialog has
+        # closed and before any of the fakes above is taken away.
+        self.addCleanup(self.join_sessions, set(threads()))
+
+    def join_sessions(self, before):
+        """A session thread that outlives its test would meet the real exchange clients."""
+        for thread in set(threads()) - before:
+            if thread.name == "real-spot":
+                thread.join(10)
+                self.assertFalse(thread.is_alive(), "A real trading thread outlived its test.")
 
     def check_guards(self):
+        attempts = refused.copy()
+        refused.clear()
+        self.assertEqual(attempts, [], "A real lookup or connection was attempted.")
         self.socket.assert_not_called()
         self.dns.assert_not_called()
         self.errors.assert_not_called()
@@ -454,9 +474,10 @@ class TradeDialogTests(unittest.TestCase):
         client.fills.return_value = (
             Fill("trade1", EPOCH, D("0.99"), D(1), D("0.99"), D("0.00099"), "USDT", True),
         )
+        # The ask's cancellation fails in cleanup and in each of its eight retries.
         client.cancel.side_effect = [
             Report("bid1", D(1), True, "PARTIALLY_CANCELED", D("0.99")),
-            TimeoutError(),
+            *[TimeoutError()] * 9,
             Report("ask1", D(0), True, "Canceled"),
         ]
         d.mode.select("Two-sided range")
@@ -623,7 +644,11 @@ class TradeDialogTests(unittest.TestCase):
             d.start.click()
             self.wait(lambda: d.control is None)
             alert.assert_called_once_with()
-        self.assertIn(trading.THROTTLED, d.status.text())
+        self.assertIn(
+            "MEXC paused requests during this session. Every tracked order was verified closed. "
+            "Session ended. Bought 10 FIRO, sold 0 FIRO.",
+            d.status.text(),
+        )
         self.assertIsNone(pending(self.profile))
         self.assertEqual(d.dashboard.results[0].value.text(), "10.1")
         self.assertEqual(d.dashboard.results[2].value.text(), "—")
@@ -2558,6 +2583,37 @@ class TradeDialogTests(unittest.TestCase):
         client.submit.assert_not_called()
         self.clients["MEXC"].assert_not_called()
 
+    def test_recovery_does_not_point_at_cancel_pending_while_the_exchange_refuses_requests(self):
+        order = Ticket("MEXC", "buy", D(1), D(10), new_id())
+        reserve(self.profile, order, self.entries["MEXC"].key)
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        client.cancel_attempted = False
+        client.cancel.side_effect = ReadError("MEXC rate limit.", status=429, retry_after=3600)
+        self.unlock(d, d.cancel)
+        self.wait(lambda: d.control is None)
+        self.assertEqual(
+            d.status.text(),
+            "Unresolved buy on MEXC may still be live. Check the exchange directly.\n"
+            "No cancellation request was sent for the buy. "
+            "MEXC is refusing requests for about 60 more min. "
+            "Cancel pending cannot work until then; cancel on the exchange website if you can.",
+        )
+        # An ordinary failure still names the button, with the reason on the second line.
+        client.cancel.side_effect = ReadError(
+            "MEXC read failed. Check the connection and response format."
+        )
+        d.cancel.click()
+        self.wait(lambda: d.control is None)
+        self.assertEqual(
+            d.status.text(),
+            "Unresolved buy on MEXC may still be live. "
+            "Use Cancel pending or check the exchange directly.\n"
+            "No cancellation request was sent for the buy. "
+            "Reason: MEXC read failed. Check the connection and response format.",
+        )
+        self.assertEqual(pending(self.profile), order)
+
     def test_external_verification_needs_exact_id_and_confirmation(self):
         order = Ticket("MEXC", "buy", D(1), D(10), new_id())
         reserve(self.profile, order, self.entries["MEXC"].key)
@@ -3904,4 +3960,43 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(again.fields["daily_usdt"].text())
         again.unlock_button.click()
         self.assertFalse(again.held.unlocked)
+        client.submit.assert_called_once()
+
+    def test_a_refused_first_leg_ends_in_review_and_leaves_the_day_open(self):
+        d = self.dialog()
+        self.preview(d, "Two-sided range")
+        client = self.clients["MEXC"].return_value
+        # MEXC answers the create with HTTP 400, and the lookup of that exact order as well.
+        client.post_attempted, client.post_refused, client.post_refused_code = True, 400, 30004
+        client.lookup_refused = 400
+        client.submit.side_effect = trading.ReadError("MEXC read refused (HTTP 400).", status=400)
+        client.cancel.side_effect = trading.ReadError("MEXC read refused (HTTP 400).", status=400)
+        with patch.object(d, "alert_operator") as alert:
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            alert.assert_called_once_with()
+        refusal = (
+            "MEXC refused the buy order (HTTP 400, exchange code 30004). That order was not placed. "
+            "Check the order settings, balances and exchange status, then preview again."
+        )
+        self.assertEqual(d.stage.text(), "Stopped")
+        self.assertIn("Session needs review", d.operation_status.heading.text())
+        self.assertEqual(d.operation_status.detail.text(), refusal)
+        self.assertEqual(d.status.text(), refusal)
+        self.assertTrue(d.return_button.isVisible())
+        # Nothing is left to recover: the ticket is closed and no recovery control is offered.
+        self.assertFalse(d.cancel.isVisible() or d.query.isVisible() or d.external.isVisible())
+        self.assertIsNone(pending(self.profile))
+        self.assertIn("Rejected HTTP 400", d.log.toPlainText())
+        # The bid went out once and was looked up three times. The ask was never sent.
+        client.submit.assert_called_once()
+        bid = client.submit.call_args.args[0]
+        self.assertEqual([c.args for c in client.cancel.call_args_list], [(bid,)] * 3)
+        self.assertEqual(client.submit.call_args.args[0].side, "buy")
+        # The same UTC day stays open. A second preview reaches the review.
+        d.return_button.click()
+        self.assertEqual(d.stage.text(), "Setup")
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        self.assertIn("Review before trading", d.operation_status.heading.text())
         client.submit.assert_called_once()

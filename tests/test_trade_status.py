@@ -11,15 +11,14 @@ from firomm.execution import Report, Ticket, new_id, outstanding, reconcile, res
 from firomm.model import EPOCH
 from firomm.reads import ReadError
 from firomm.trading import SessionUpdate
+from tests import borrow
 from tests import test_trade_dialog as fixtures
 from tests.test_trading import BOOK, RANGE, price_book, report
 
 
 class TradingStatusTests(unittest.TestCase):
     def setUp(self):
-        self.harness = fixtures.TradeDialogTests()
-        self.addCleanup(self.harness.doCleanups)
-        self.harness.setUp()
+        self.harness = borrow(self, fixtures.TradeDialogTests)
 
     def dialog(self, venue="NonKYC"):
         return self.harness.dialog(venue)
@@ -35,6 +34,40 @@ class TradingStatusTests(unittest.TestCase):
     def assert_no_requests(self):
         for client in self.harness.clients.values():
             client.assert_not_called()
+
+    def test_long_detail_is_cut_at_a_sentence_end_and_kept_whole_in_the_tooltip(self):
+        panel = self.dialog().operation_status
+        warning = (
+            "Unresolved buy on MEXC may still be live. Check the exchange directly. "
+            "No cancellation request was sent for the buy. "
+            "Reason: MEXC read failed. Check the connection and response format. "
+            "MEXC answered the buy order with HTTP 400, exchange code 30004. "
+            "Check the order settings, balances and exchange status, then preview again."
+        )
+        panel.display("Recovery required", warning)
+        shown = panel.detail.text()
+        self.assertLessEqual(len(shown), 261)
+        self.assertTrue(
+            shown.endswith("MEXC answered the buy order with HTTP 400, exchange code 30004. …"), shown
+        )
+        self.assertEqual(panel.detail.toolTip(), warning)
+        # The usual warning during an exchange pause still fits, with its last sentence.
+        paused = (
+            "Unresolved buy on MEXC may still be live. Check the exchange directly. "
+            "No cancellation request was sent for the buy or sell. "
+            "MEXC is refusing requests for about 60 more min. "
+            "Cancel pending cannot work until then; cancel on the exchange website if you can."
+        )
+        panel.display("Recovery required", paused)
+        self.assertEqual(panel.detail.text(), paused)
+        # A text with no sentence end in reach is cut hard, and so is one whose only
+        # sentence end comes too early to say anything.
+        panel.display("Recovery required", "x" * 300)
+        self.assertEqual(panel.detail.text(), "x" * 257 + "…")
+        panel.display("Recovery required", "Short. " + "x" * 300)
+        self.assertEqual(panel.detail.text(), ("Short. " + "x" * 300)[:257] + "…")
+        panel.display("Recovery required", "Short text.")
+        self.assertEqual(panel.detail.text(), "Short text.")
 
     def test_panel_stays_outside_both_scrolling_panes(self):
         d = self.dialog()
@@ -230,11 +263,13 @@ class TradingStatusTests(unittest.TestCase):
 
         client.cancel.side_effect = cancel
         client.query.side_effect = interrupted
-        trade_dialog._run(
-            self.harness.profile, self.harness.entries[d.venue], d.venue, RANGE, "preview", control
-        )
+        with patch("firomm.trading._pause"):
+            trade_dialog._run(
+                self.harness.profile, self.harness.entries[d.venue], d.venue, RANGE, "preview", control
+            )
         self.assertTrue(control.interrupted)
-        self.assertEqual(client.cancel.call_count, 2)
+        # Cleanup asks eight more times for the buy whose cancellation could not be sent.
+        self.assertEqual(client.cancel.call_count, 10 if fail_cancel else 2)
         stage, result = list(control.events.queue)[-1]
         self.assertEqual(stage, "done")
         self.assertIn("Desktop interrupted", result)

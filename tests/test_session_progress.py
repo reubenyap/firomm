@@ -225,7 +225,10 @@ class SessionProgressTests(unittest.TestCase):
         self.assertEqual(last.turnover, bid.price + ask.qty * ask.price)
         self.assertEqual(last.bought, 1)
         self.assertEqual(outstanding(self.profile), (ask,))
-        self.assertEqual(self.client.cancel.call_args_list, self.client.submit.call_args_list)
+        cancels = self.client.cancel.call_args_list
+        self.assertEqual(cancels[:2], self.client.submit.call_args_list)
+        # Only the unknown ask is asked again, for the whole retry window.
+        self.assertEqual(cancels[2:], cancels[1:2] * 8)
 
     def test_progress_failure_stops_new_orders_and_cannot_skip_cancellation(self):
         def broken(update):

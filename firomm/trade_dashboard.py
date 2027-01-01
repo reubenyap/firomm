@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import UNVERIFIED_STATUSES
+from .execution import OPERATOR_SETTLED, UNVERIFIED_STATUSES
 from .risk import accounting_precision
 from .theme import color, number_font, restyle
 from .trade_form import FieldError, parse_field
@@ -792,6 +792,9 @@ class TradeDashboard(QWidget):
                     full = sum(r.filled == r.qty for r in sent)
                     partial = sum(0 < r.filled < r.qty for r in sent)
                     detail += f"   ·   {full} fully filled   ·   {partial} partial   ·   {count - full - partial} unfilled"
+                # A hand-settled order is counted above, with the quantity the exchange reported.
+                if settled := sum(r.status == OPERATOR_SETTLED for r in orders):
+                    detail += f"   ·   {settled} manually settled"
                 if manual:
                     detail += f"   ·   {manual} manually closed"
                 if skipped := len(orders) - count - manual:

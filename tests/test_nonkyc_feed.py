@@ -470,3 +470,18 @@ class NonKycFeedTests(unittest.TestCase):
         self.market.run()
         self.rest.assert_not_called()
         self.socket.assert_not_called()
+
+
+class RefreshMarkTests(unittest.TestCase):
+    def test_a_failed_read_keeps_its_signed_mark_when_the_thread_rebuilds_the_error(self):
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                failure = feed.NonKycError("NonKYC read refused (HTTP 403).", status=403)
+                failure.signed = signed
+                job = Refresh(Mock(side_effect=failure), "time", 0, None, lambda: 0)
+                job.run()
+                self.assertIsNot(job.reply, failure)
+                self.assertEqual(
+                    (type(job.reply), str(job.reply)), (feed.NonKycError, "Market refresh failed.")
+                )
+                self.assertEqual((job.reply.status, job.reply.signed), (403, signed))

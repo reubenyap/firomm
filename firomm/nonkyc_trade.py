@@ -11,6 +11,7 @@ from . import nonkyc_http as api
 from . import venues
 from .execution import (
     DAY_MS,
+    NONKYC_ROUNDING,
     BookRejected,
     Fill,
     Market,
@@ -92,7 +93,11 @@ class Client:
         self.on_partial = None
         self.last_depth = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         self.cancel_attempted = False
+        self.cancel_refused = None
+        self.lookup_refused = None
+        self.lookup_read = False
 
     def _remaining(self):
         left = self._deadline - _ms()
@@ -157,11 +162,13 @@ class Client:
         self._remaining()
         if self._entry is None:
             raise NonKycError("Use a dedicated NonKYC trading key.")
-        data = None
+        data = lookup = None
         if action == "triggers":
             path = "/api/v2/account/orders?market=FIRO%2FUSDT&status=active&type=trigger&limit=1"
         elif action == "lookup":
             path = "/api/v2/getorder/" + ticket.client_id
+            # Only the reply to this exact lookup can show that NonKYC holds no such order.
+            lookup, self.lookup_refused, self.lookup_read = self, None, False
         elif action == "fills":
             path = "/api/v2/getorderwithtrades/" + ticket.client_id
         elif action == "create":
@@ -190,7 +197,7 @@ class Client:
             "account_time": self._remaining,
         }
         if data is None:
-            return read_json(api._open, path, headers, **options)
+            return read_json(api._open, path, headers, lookup=lookup, **options)
         headers["Content-Type"] = "application/json"
         return order_json(
             api._open,
@@ -344,6 +351,7 @@ class Client:
     def preflight(self, allow=None, bounds=None, *, resting=()):
         self._market = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         if allow is not None:
             self._check(allow)
             if allow.side != "buy":
@@ -589,9 +597,16 @@ class Client:
             or qty > ticket.qty
             or trade["alternateFeeAsset"] is not None
             or trade["alternateFee"] is not None
-            or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
         ):
             raise ValueError
+        net = _amount(trade["totalWithFee"])
+        if net != (gross + fee if buy else gross - fee):
+            # NonKYC keeps eight decimals, and a price times a quantity can have nine. Book
+            # what it paid or received before its fee, if only its rounding explains the gap.
+            booked = net - fee if buy else net + fee
+            if abs(booked - gross) >= NONKYC_ROUNDING:
+                raise ValueError
+            gross = booked
         return Fill(
             trade_id,
             _when(trade["createdAt"]),
@@ -628,9 +643,10 @@ class Client:
                     # A failed POST or final lookup must never erase a verified fill.
                     self._save_active(ticket, before)
                 except TradingError:
-                    # Matching identity permits cleanup even on a regressing fill.
-                    # Keep the hold until the exchange supplies a consistent report.
-                    if prior and before.filled < prior.filled:
+                    # The journal already holds this exact order ID. Cancel it even when
+                    # the new report cannot be saved, for example on a full disk or after
+                    # a regressing fill. Keep the hold until a consistent report is saved.
+                    if prior:
                         self._signed("cancel", order_id=before.order_id, cancellation=True)
                     raise
             try:

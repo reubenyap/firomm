@@ -1075,6 +1075,7 @@ class JournalTests(unittest.TestCase):
         self.client.fills.side_effect = TimeoutError
         with (
             patch.object(Session, "_wait", return_value=False),
+            patch.object(trading, "_pause"),
             self.assertRaisesRegex(TradingError, "may still be live.*fills"),
         ):
             self.session(plan).run()
@@ -1082,7 +1083,8 @@ class JournalTests(unittest.TestCase):
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         self.client.fills.side_effect = fills
         resolve(self.profile, self.entry, "MEXC", cancel=True)
-        self.assertEqual(self.client.cancel.call_count, 3)
+        # Both sides once, eight retries of the ask in cleanup, then the manual cancellation.
+        self.assertEqual(self.client.cancel.call_count, 11)
         self.assertEqual(self.client.cancel.call_args.args[0].side, "sell")
         self.client.query.assert_not_called()
         self.assertIsNone(pending(self.profile))

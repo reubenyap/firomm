@@ -30,7 +30,7 @@ class Performance:
 
 @accounting_precision
 def performance(records: Iterable[OrderRecord], *, start=None, bid=None) -> Performance | None:
-    """Require a complete session receipt. Manual and legacy closures can lack trades."""
+    """Require a complete session receipt. Manual, hand-settled and legacy closures can lack trades."""
     session = SessionPerformance()
     venue = None
     for record in records:

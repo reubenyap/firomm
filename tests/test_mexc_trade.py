@@ -89,6 +89,8 @@ class TradingTests(unittest.TestCase):
         response = self.http.getresponse.return_value.__enter__.return_value
         response.status, response.length = 200, 0
         response.read.side_effect = self.reply
+        # Cleanup waits between cancellation attempts. A scripted exchange never sleeps.
+        self.enterContext(patch("firomm.trading._pause"))
         self.orders = deque()
         self.data = deepcopy(venues.FIXTURES["MEXC"])
         self.row = self.data["exchangeInfo"]["symbols"][0]

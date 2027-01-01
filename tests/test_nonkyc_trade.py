@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
@@ -100,6 +101,8 @@ class NonKycTradeTests(unittest.TestCase):
         self.response = self.conn.getresponse.return_value.__enter__.return_value
         self.response.status = 200
         self.response.length = 0
+        # Cleanup waits between cancellation attempts. A scripted exchange never sleeps.
+        self.enterContext(patch.object(trading, "_pause"))
 
     def replies(self, *rows):
         api._recent.clear()
@@ -2143,3 +2146,59 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaises(api.NonKycError):
             self.client.cancel(replace(BUY, venue="MEXC"))
         self.assertFalse(self.writes())
+
+    def cancel_with_a_journal_that_cannot_be_written(self, damage):
+        profile = self.reserve_bid()
+        client = trade.Client(self.entry, self.stop, profile)
+        self.replies(TIME, ORDER, ACK)
+        with damage(profile), self.assertRaisesRegex(TradingError, "Cannot verify the real order"):
+            client.cancel(BUY)
+        # The lookup matched the journaled ID, so the cancellation went out once. The error
+        # still ends the attempt before any confirming lookup.
+        self.assertEqual(
+            [call.args[:2] for call in self.conn.request.call_args_list],
+            [
+                ("GET", "/api/v2/time"),
+                ("GET", "/api/v2/getorder/" + BUY.client_id),
+                ("POST", "/api/v2/cancelorder"),
+            ],
+        )
+        (request,) = self.writes()
+        self.assertEqual(json.loads(request.kwargs["body"]), {"id": ORDER["id"], "type": "standard"})
+        self.assertIs(client.cancel_attempted, True)
+        return profile
+
+    def test_cancel_reaches_an_acknowledged_order_when_a_journal_write_fails(self):
+        failure = TradingError("Cannot verify the real order journal. Check open orders.")
+        self.cancel_with_a_journal_that_cannot_be_written(
+            lambda profile: patch.object(trade, "reconcile", side_effect=failure)
+        )
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0, "The superuser can write a read-only file."
+    )
+    def test_cancel_reaches_an_acknowledged_order_when_the_journal_file_is_read_only(self):
+        def read_only(profile):
+            journal = profile / "real-orders.sqlite"
+            journal.chmod(0o400)
+            self.addCleanup(journal.chmod, 0o600)
+            return nullcontext()
+
+        profile = self.cancel_with_a_journal_that_cannot_be_written(read_only)
+        # Nothing was saved: the journal still shows the order as it was acknowledged.
+        self.assertEqual(last_report(profile, BUY), Report(ORDER["id"], D(0), False, "New"))
+
+    def test_cancel_without_an_acknowledged_id_sends_nothing_when_the_journal_write_fails(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        client = trade.Client(self.entry, self.stop, profile)
+        self.replies(TIME, ORDER, ACK)
+        failure = TradingError("Cannot verify the real order journal. Check open orders.")
+        with (
+            patch.object(trade, "reconcile", side_effect=failure),
+            self.assertRaisesRegex(TradingError, "Cannot verify the real order journal"),
+        ):
+            client.cancel(BUY)
+        # The journal never held this exchange ID, so it cannot vouch for a cancellation.
+        self.assertFalse(self.writes())
+        self.assertIs(client.cancel_attempted, False)

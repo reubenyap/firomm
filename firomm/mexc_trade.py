@@ -186,7 +186,11 @@ class Client:
         self._clock_at = None
         self._listen_key = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         self.cancel_attempted = False
+        self.cancel_refused = None
+        self.lookup_refused = None
+        self.lookup_read = False
 
     def _remaining(self):
         left = 25 - (time.monotonic() - self._start)
@@ -338,6 +342,7 @@ class Client:
 
     def _signed(self, method, ticket=None, order_id=None):
         route = "order"
+        lookup = None
         if method == "GET" and order_id is not None:
             route = "myTrades"
             query, headers = self._sign(
@@ -347,6 +352,8 @@ class Client:
             route = "selfSymbols"
             query, headers = self._sign({})
         elif method == "GET":
+            # Only the reply to this exact lookup can show that MEXC holds no such order.
+            lookup, self.lookup_refused, self.lookup_read = self, None, False
             query, headers = self._sign(
                 {"symbol": api._PAIR, "origClientOrderId": ticket.client_id}, weight=2
             )
@@ -365,6 +372,7 @@ class Client:
                 error=MexcError,
                 defer_reads=api.defer_reads,
                 account_time=self._remaining,
+                lookup=lookup,
             )
         return order_json(
             api._open,
@@ -389,14 +397,18 @@ class Client:
             if band["filterType"] != "PERCENT_PRICE_BY_SIDE":
                 raise ValueError
             api._budget(10)
-            ticker = read_json(
-                api._open,
-                "/api/v3/ticker/price?symbol=FIROUSDT",
-                {"Connection": "close"},
-                error=MexcError,
-                defer_reads=api.defer_reads,
-                account_time=self._remaining,
-            )
+            try:
+                ticker = read_json(
+                    api._open,
+                    "/api/v3/ticker/price?symbol=FIROUSDT",
+                    {"Connection": "close"},
+                    error=MexcError,
+                    defer_reads=api.defer_reads,
+                    account_time=self._remaining,
+                )
+            except MexcError as exc:
+                exc.signed = False  # A public read. Its failure says nothing about the key.
+                raise
             last = _amount(ticker["price"])
             up, down = _amount(band["bidMultiplierUp"]), _amount(band["askMultiplierDown"])
             if ticker["symbol"] != api._PAIR or not last or down > 1:
@@ -443,6 +455,7 @@ class Client:
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         with self._operation():
             self._check_sync()
             if allow is not None:

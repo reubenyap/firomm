@@ -30,7 +30,12 @@ class TradingStatus(QFrame):
         # Keep the panel compact. The existing response panel retains the
         # complete calculation or error, also available here as a tooltip.
         brief = " ".join(detail.splitlines()).strip()
-        self.detail.setText(brief if len(brief) <= 240 else brief[:237] + "…")
+        if len(brief) > 260:
+            # Stop at a sentence end where there is one, so that no number or hint is cut
+            # in half. The text in full follows in the response panel.
+            end = brief.rfind(". ", 120, 259)
+            brief = brief[: end + 1] + " …" if end > 0 else brief[:257] + "…"
+        self.detail.setText(brief)
         self.detail.setToolTip(detail)
         self.detail.setVisible(bool(brief))
         self.action.setText(action)

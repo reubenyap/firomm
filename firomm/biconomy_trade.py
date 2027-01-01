@@ -192,6 +192,7 @@ class Client:
         self._ready = None
         self.post_attempted = False
         self.cancel_attempted = False
+        self.cancel_refused = None
 
     def _deadline(self):
         left = 25 - (time.monotonic() - self._start)

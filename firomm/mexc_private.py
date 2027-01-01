@@ -121,10 +121,11 @@ class PrivateStream:
             self.online.clear()
             # On an emergency stop the session calls close() after order
             # cancellation. Keep its request budget available until then.
+            # Cancellation can be retried for minutes, so this wait has no limit.
             if (
                 key
                 and not self.throttled
-                and (not self._stop.is_set() or self._closing.wait(60))
+                and (not self._stop.is_set() or self._closing.wait())
                 and not self._finished.is_set()
             ):
                 self._cleanup = True
