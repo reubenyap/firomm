@@ -608,6 +608,26 @@ class RecoveryTests(unittest.TestCase):
             store.read()
         self.assertEqual(backup.read_bytes(), previous)
 
+    def test_lost_desk_data_never_starts_fresh_over_a_backup(self):
+        with closing(Store(self.path)) as store:
+            Engine(PROTECTED, store).start()
+        with closing(Store(self.path)) as store:
+            Engine.recover(store, store.read())
+        desk, backup = self.path / "desk.sqlite", self.path / "backup-v2.sqlite"
+        previous = backup.read_bytes()
+        for lose in (lambda: desk.write_bytes(b""), desk.unlink, lambda: None):
+            # Empty file, deleted file, then the blank schema those left behind.
+            lose()
+            with (
+                closing(Store(self.path)) as store,
+                self.assertRaisesRegex(RuntimeError, "backup-v2.sqlite remains"),
+            ):
+                store.read()
+            self.assertEqual(backup.read_bytes(), previous)
+        backup.rename(self.path / "kept.sqlite")
+        with closing(Store(self.path)) as store:
+            self.assertIsNone(store.read())
+
     def test_older_checkpoint_reconstructs_recent_taker_depth(self):
         with closing(Store(self.path)) as store:
             e = Engine(CROSS, store)

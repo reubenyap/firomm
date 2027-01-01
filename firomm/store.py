@@ -93,6 +93,7 @@ class Store:
             self.lock.close()
             raise RuntimeError("Profile busy or unwritable. Close the other desk first.") from exc
         try:
+            self.profile = profile
             self.pending_backup = None
             path = profile / "desk.sqlite"
             self.db = _connect(path)
@@ -150,6 +151,14 @@ class Store:
     def read(self):
         row = self.db.execute("SELECT data FROM checkpoint WHERE id=1").fetchone()
         if not row:
+            # Only a recovered desk gets a backup. A fresh desk here would
+            # later replace that backup with its own shorter history.
+            for version in (2, 1):
+                if (self.profile / f"backup-v{version}.sqlite").exists():
+                    raise RuntimeError(
+                        f"Desk data is missing but backup-v{version}.sqlite remains. Restore it "
+                        "into a new profile folder, or move it away to start a new desk."
+                    )
             return None
         state = loads(row[0])
         if "executions" not in state:
