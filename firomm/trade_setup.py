@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .execution import DAY_MS
 from .risk import accounting_precision, down, order_loss, up
 from .strategy import prices
 from .theme import number_font, restyle
@@ -224,6 +225,7 @@ class BudgetEditor(QWidget):
         self.total_firo = market.total_firo if market is not None else None
         self.touch = (market.bid, market.ask) if market is not None else None
         self.depth = (market.bid_qty, market.ask_qty) if market is not None else None
+        self.server_ms = market.server_ms if market is not None else None
         if market is not None:
             self.balance = market.usdt, market.firo, checked, time.time() - elapsed
             self.expiry.start(max(1, int((60 - elapsed) * 1000)))
@@ -440,6 +442,8 @@ class TradeSetup(QFrame):
         self.setObjectName("setup")
         self.limits_page = False
         self.invalid = None
+        # The UTC day of the journal's limits while the form still shows them untyped.
+        self.limits_day = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
@@ -911,6 +915,20 @@ class TradeSetup(QFrame):
             return None
         mode = self.mode.currentData()
         review = "Review Limits or use Suggest from balances to refresh generated values."
+        if self.limits_day is not None and self.budget.server_ms:
+            # The exchange clock of the last check decides which UTC day it is.
+            today = self.budget.server_ms // DAY_MS
+            if self.limits_day == today:
+                local = time.strftime("%H:%M", time.localtime((today + 1) * DAY_MS // 1000))
+                review = (
+                    "These limits were set with today's first order. "
+                    f"You can only tighten them until midnight UTC ({local} here)."
+                )
+            else:
+                review = (
+                    "These limits are left from an earlier day. "
+                    "Choose Suggest from balances to replace them."
+                )
         try:
             low = parse_field("min_firo", self.fields["min_firo"].text(), mode)
             high = parse_field("max_firo", self.fields["max_firo"].text(), mode)

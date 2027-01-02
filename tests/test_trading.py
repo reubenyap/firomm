@@ -392,6 +392,21 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual(simple.skew_bp, 0)
         trading.preview(simple, market)
 
+    def test_a_suggested_target_keeps_one_side_quoting_after_fills_the_other_way(self):
+        funds = {"firo": D(1000), "total_firo": D(1000), "usdt": D(500), "total_usdt": D(500)}
+        market = replace(BOOK, bid_qty=D(40), ask_qty=D(40), **funds)
+        plan = trading.suggest("NonKYC", RANGE.mode, market)
+        self.assertEqual((plan.clip, plan.target_firo, plan.one_sided), (2, 1000, True))
+        held, filled = market.total_firo, {"buy": D(0), "sell": D(0)}
+        for _ in range(2):
+            bid, _ = plan.quotes(replace(market, firo=held, total_firo=held), filled, 0)
+            # Only the bid fills, so holdings climb away from the target.
+            held, filled["buy"] = held + bid.qty, filled["buy"] + bid.qty
+        after = replace(market, firo=held, total_firo=held)
+        self.assertEqual([t.side for t in plan.quotes(after, filled, 0)], ["sell"])
+        # Without the switch neither order is placed, and nothing ends the wait.
+        self.assertEqual(replace(plan, one_sided=False).quotes(after, filled, 0), ())
+
     def test_small_one_way_budgets_give_manual_guidance_without_a_retry_loop(self):
         market = replace(self.range_book, usdt=D(10), firo=D(10))
         for mode in ("Limit buy", "Limit sell", "Buyback", "Liquidation"):

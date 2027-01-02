@@ -753,6 +753,8 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
         limits=limits,
         target_firo=target,
         skew_bp=skew,
+        # A target alone withholds both orders once fills bring one under the minimum.
+        one_sided=target is not None,
         fixed_size=fixed,
     )
 

@@ -102,16 +102,21 @@ def _limits(row):
     return Limits(*(D(row[k]) for k in ("floor", "cap", "daily", "loss")))
 
 
-def saved(profile, venue="MEXC"):
+def saved_day(profile, venue="MEXC"):
+    """The newest saved limits and the exchange day they belong to. They bind on that day only."""
     ledger = Ledger(venue)
     with _journal(profile) as db:
         if not _has_table(db, ledger.days):
-            return None
+            return None, None
         # A manual closure may have stopped a day before any limits were set.
         row = db.execute(
             f"SELECT * FROM {ledger.days} WHERE floor IS NOT NULL ORDER BY day DESC LIMIT 1"
         ).fetchone()
-        return _limits(row) if row else None
+        return (_limits(row), row["day"]) if row else (None, None)
+
+
+def saved(profile, venue="MEXC"):
+    return saved_day(profile, venue)[0]
 
 
 def legacy_nonkyc_fills(profile):

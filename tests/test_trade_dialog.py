@@ -596,6 +596,9 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(d.mode.currentData(), "Two-sided range")
         self.assertEqual(d.fields["total"].text(), "2.4")
         self.assertTrue(d.fields["daily_usdt"].text())
+        # Not the suggested target or its skew: the one-sided switch beside them is never stored.
+        self.assertFalse(d.fields["target_firo"].text() or d.fields["skew_bp"].text())
+        self.assertFalse(d.setup.one_sided.isChecked())
         self.assertEqual(client.submit.call_count, 2)
 
     def test_session_receipt_and_settings_reuse_do_not_authorize_more_orders(self):
@@ -1191,6 +1194,39 @@ class TradeDialogTests(unittest.TestCase):
         self.assertIsNone(d.read_plan().target_firo)
         self.assertNotIn("Inventory sizing", d.status.text())
         trading.preview(d.read_plan(), client.preflight.return_value, self.profile)
+
+    def test_suggest_ticks_one_sided_quoting_only_with_its_own_target(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        box, target = d.setup.one_sided, d.fields["target_firo"]
+
+        def suggest():
+            self.unlock(d, d.suggest)
+            self.wait(lambda: d.control is None)
+
+        for retire in (
+            d.setup.fixed_size.click,
+            lambda: d.apply_preset("clear"),
+            lambda: d.exchange.setCurrentText("MEXC"),
+            d.lock_now.click,
+        ):
+            suggest()
+            self.assertEqual(target.text(), "50")
+            self.assertTrue(box.isChecked() and d.read_plan().one_sided)
+            # Whatever retires the suggested target takes the tick along.
+            retire()
+            self.assertFalse(box.isChecked() or target.text())
+            d.setup.fixed_size.setChecked(False)
+            d.exchange.setCurrentText("NonKYC")
+        # A target the member typed is theirs, and so is the box beside it.
+        target.setText("49")
+        suggest()
+        self.assertFalse(box.isChecked())
+        box.setChecked(True)
+        d.lock_now.click()
+        self.assertTrue(box.isChecked())
+        self.assertEqual(target.text(), "49")
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
 
     def test_edited_spread_updates_the_budget_minimum_without_an_exchange_call(self):
         d, client = self.nonkyc_range()
@@ -1806,6 +1842,59 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(d.fields["daily_usdt"].text(), "80")
         d.exchange.setCurrentText("MEXC")
         self.assertFalse(any(f.text() for f in d.fields.values()) or d.status.text())
+
+    def test_limits_bind_on_their_own_utc_day_and_a_later_suggestion_replaces_untyped_ones(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        market = client.preflight.return_value
+
+        def check(button):
+            button.click()
+            self.wait(lambda: d.control is None)
+            return d.status.text()
+
+        d.fields["daily_usdt"].setText("6")
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        d.start.click()
+        self.wait(lambda: client.submit.called)
+        check(d.stop)
+        d.return_button.click()
+        # The first order saved the limits. The draft keeps only the one that was typed.
+        first = Limits(D(50), D("54.9"), D(6), D("1.5"))
+        self.assertEqual(saved(self.profile), first)
+        self.assertEqual(trade_drafts.load(self.profile)["MEXC"]["limits"], {"daily_usdt": "6"})
+        # After a deposit on the same UTC day they still bind.
+        client.preflight.return_value = deposit = replace(market, firo=D(70), total_firo=D(70))
+        self.assertRegex(
+            check(d.balances),
+            r"set with today's first order\. You can only tighten them until midnight UTC "
+            r"\(\d\d:\d\d here\)",
+        )
+        self.assertIn("outside the saved limits", check(d.suggest))
+        self.assertEqual(d.read_plan().limits, first)
+        # On the next day of the exchange clock, and after a withdrawal of 40 USDT, they are
+        # only what the form still shows.
+        client.preflight.return_value = replace(
+            deposit, usdt=D(60), total_usdt=D(60), server_ms=EPOCH + DAY_MS
+        )
+        self.assertIn(
+            "left from an earlier day. Choose Suggest from balances to replace them.",
+            check(d.balances),
+        )
+        self.assertEqual(d.read_plan().limits, first)
+        # The old row's day of the month, then each change. The month name follows the locale.
+        self.assertRegex(
+            check(d.suggest),
+            r"Limits for today replace those of 01 \S+: Minimum FIRO held 50 -> 70, "
+            r"Maximum FIRO held 54\.9 -> 74\.9 \(looser\), Daily loss stop \(USDT\) 1\.5 -> 1\.3\.",
+        )
+        self.assertEqual(d.read_plan().limits, Limits(D(70), D("74.9"), D(6), D("1.3")))
+        d.fields["total"].setText("6")
+        self.assertIn("refresh generated values", str(d.setup.limits_issue()))
+        client.submit.assert_called_once()
 
     def test_stopped_or_unavailable_lookup_cannot_populate_or_arm(self):
         d = self.dialog("Biconomy")

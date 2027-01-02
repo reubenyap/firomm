@@ -36,6 +36,7 @@ from firomm.live_limits import (
     check_saved_stop,
     confirm_balances,
     saved,
+    saved_day,
 )
 from firomm.model import EPOCH, TRADING_VENUES, Book
 from firomm.trading import Session, preview, resolve
@@ -338,6 +339,11 @@ class JournalTests(unittest.TestCase):
             self.assess(replace(BOOK, server_ms=EPOCH - DAY_MS))
         self.assess(replace(BOOK, server_ms=EPOCH + DAY_MS))
         self.assertEqual(saved(self.profile), LIMITS)
+
+    def test_saved_limits_come_with_the_exchange_day_they_belong_to(self):
+        self.assertEqual(saved_day(self.profile), (None, None))
+        self.assess(replace(BOOK, server_ms=EPOCH + DAY_MS + 5))
+        self.assertEqual(saved_day(self.profile), (LIMITS, EPOCH // DAY_MS + 1))
 
     def test_loss_latches_without_commit_only_against_confirmed_threshold(self):
         self.assess()

@@ -34,6 +34,7 @@ from .execution import (
     can_verify,
     confirm_fee,
     dashboard_records,
+    exchange_day,
     history,
     last_report,
     order_cursor,
@@ -45,7 +46,7 @@ from .execution import (
     verify_settled,
 )
 from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field, _IdleTimer
-from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved
+from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved_day
 from .model import TRADING_VENUES
 from .reads import ReadError
 from .theme import DeskHeader, restyle
@@ -244,6 +245,10 @@ class _Suggestions:
     fields: dict
     warning: str
     refresh: bool
+    # Setup checkboxes the draft turns on, by name. The form applies them and never stores them.
+    switches: tuple = ()
+    # The newest saved limits and their UTC day, once that day has passed. They no longer bind.
+    previous: tuple | None = None
 
 
 def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
@@ -292,8 +297,12 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             if plan is None or balance_warning(market):
                 result = (None, market)
                 return
-            policy = saved(profile, venue=venue)
-            fields, warning = {}, ""
+            policy, day = saved_day(profile, venue=venue)
+            previous = None
+            if policy and day != exchange_day(market.server_ms):
+                # Saved limits bind on their own UTC day. Later they only show what changes.
+                previous, policy = (policy, day), None
+            fields, warning, switches = {}, "", ()
             try:
                 draft = suggest(
                     venue, plan, market, policy, entered=entered, include_target=action == "suggest"
@@ -306,13 +315,14 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     and not (draft.fixed_size and k in ("target_firo", "skew_bp"))
                 }
                 fields.update(vars(draft.limits))
+                switches = ("one_sided",) if draft.one_sided else ()
             except (TradingError, ReadError) as exc:
                 if isinstance(exc, IncompleteSuggestion):
                     fields = exc.fields
                 control.depth_limited = isinstance(exc, OrderSizeError) and exc.depth_limited
                 warning = str(exc)
             result = (
-                _Suggestions(venue, plan, fields, warning, action == "suggest"),
+                _Suggestions(venue, plan, fields, warning, action == "suggest", switches, previous),
                 market,
             )
             control.problem = bool(warning)
@@ -413,6 +423,8 @@ class TradeDialog(QDialog):
         self._status_target = None
         self._recovery_status = ""
         self._suggested = {}
+        # Limits shown from the order journal that the member did not type.
+        self._restored = {}
         self.held = _Keys()
         self.needs_setup = False
         # Text for the form only. Preview parses every value again before any request.
@@ -635,7 +647,7 @@ class TradeDialog(QDialog):
         self.suggest.setAutoDefault(False)
         self.suggest.setToolTip(
             "Use your entered session cap for a range, or start with 5% of free funds. "
-            "The default share of the best level is 5%. Keeps your edits and saved limits. No orders are sent."
+            "The default share of the best level is 5%. Keeps your edits and the limits saved today. No orders are sent."
         )
         self.suggest.clicked.connect(lambda: self.begin("suggest"))
         guide.addWidget(self.suggest)
@@ -988,16 +1000,21 @@ class TradeDialog(QDialog):
 
     def _restore_limits(self):
         """The order journal takes precedence over edits and remembered drafts."""
+        self._restored, self.setup.limits_day = {}, None
         try:
-            policy = saved(self.profile, venue=self.venue)
+            policy, day = saved_day(self.profile, venue=self.venue)
         except TradingError as exc:
             self._message(str(exc))
             return
-        limits = self.drafts.get(self.venue, {}).get("limits", {})
-        if policy:
-            limits = {name: format(getattr(policy, name), "f") for name in _LIMITS}
+        typed = self.drafts.get(self.venue, {}).get("limits", {})
         for name in _LIMITS:
-            self.fields[name].setText(limits.get(name, ""))
+            text = typed.get(name, "")
+            if policy and format(getattr(policy, name), "f") != text:
+                # The member did not type this one, so it counts as a suggestion: the draft
+                # does not keep it, and Suggest from balances may replace it on a later day.
+                text = self._restored[name] = self._suggested[name] = number(getattr(policy, name))
+                self.setup.limits_day = day
+            self.fields[name].setText(text)
         self._limits_loaded = True
 
     def _remember(self):
@@ -1181,7 +1198,7 @@ class TradeDialog(QDialog):
             self._restore_limits()
             self.draft_warning.setVisible(not trade_drafts.save(self.profile, self.drafts))
             self.setup.show_step(False)
-            message = "Cleared this exchange’s drafts. Saved daily limits still apply."
+            message = "Cleared this exchange’s drafts. Saved daily limits stay in place."
         else:
             self.mode.select(item["mode"])
             for key, value in item["fields"].items():
@@ -1220,10 +1237,15 @@ class TradeDialog(QDialog):
         for name in tuple(self._suggested):
             if names is not None and name not in names:
                 continue
+            if name in self._restored and self._suggested[name] == self._restored[name]:
+                continue  # The journal's limits come from no balance check. They stay.
             value = self._suggested.pop(name)
             field = self.fields[name]
             # Preserve edits without leaving the retired value recoverable by Undo.
             field.setText("" if field.text() == value else field.text())
+            if name == "target_firo" and not field.text():
+                # One side alone is refused without a target, and Simple hides the box.
+                self.setup.one_sided.setChecked(False)
 
     def _fit_suggestions(self):
         """Only reduce generated values. A manually entered cap always needs review."""
@@ -1334,6 +1356,9 @@ class TradeDialog(QDialog):
                 field.setText(text)
                 filled += 1
             self._suggested[name] = text
+            if name == "target_firo" and "one_sided" in draft.switches:
+                # The tick needs this target. _clear_suggestions retires the two together.
+                self.setup.one_sided.setChecked(True)
         if draft and draft.mode == "Two-sided range" and self.setup.by_budget.isChecked():
             self.setup.budget.seed_range(fields.get("total"), refresh=refresh)
         if fields:
@@ -1355,6 +1380,22 @@ class TradeDialog(QDialog):
             summary.append(f"{minimum}Size step {number(market.rules.step)} FIRO")
         if filled:
             summary.append(f"Filled {filled} fields. Review Strategy and Limits.")
+        if draft and draft.previous:
+            old, day = draft.previous
+            changes = []
+            for name, title in _LIMITS.items():
+                was, now = getattr(old, name), fields.get(name)
+                # Only a value this check left in the form replaces one. Typed limits stay.
+                if now is None or now == was or self._suggested.get(name) != number(now):
+                    continue
+                looser = now < was if name == "min_firo" else now > was
+                mark = " (looser)" if looser else ""
+                changes.append(f"{title} {number(was)} -> {number(now)}{mark}")
+            if changes:
+                # The form no longer shows that day's limits, so Limits stops saying it does.
+                self.setup.limits_day = None
+                when = time.strftime("%d %b", time.gmtime(day * DAY_MS // 1000))
+                summary.append(f"Limits for today replace those of {when}: {', '.join(changes)}.")
         if conflict := self.setup.limits_issue():
             summary.append(str(conflict))
         if self.setup.by_budget.isChecked() and self.setup.budget.apply.isEnabledTo(self.setup):
@@ -2306,7 +2347,11 @@ class TradeDialog(QDialog):
                 elif stage == "snapshot" and self.monitoring:
                     # Only Session.run emits snapshots. A start click can still be cancelled.
                     # Save on reset or hide, keeping disk writes out of the monitoring loop.
-                    self._suggested.clear()
+                    # The draft adopts what the session uses, except two kinds of suggestion:
+                    # limits, which the journal holds for their day, and the target with its
+                    # skew, whose one-sided switch is never stored.
+                    kept = ("target_firo", "skew_bp", *_LIMITS)
+                    self._suggested = {k: v for k, v in self._suggested.items() if k in kept}
                     if not self.control.abort.is_set():
                         self.stage.setText("Paused" if message.phase == "Paused" else "Running")
                     self._status_update = message
