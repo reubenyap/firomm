@@ -284,7 +284,7 @@ class TradingStatusTests(unittest.TestCase):
         self.assertIn("Session needs review", d.operation_status.heading.text())
         self.assertIn("Desktop interrupted", d.operation_status.detail.text())
         self.assertIn("Check open orders", d.operation_status.detail.text())
-        self.assertIn("NonKYC request stopped.", d.operation_status.detail.text())
+        self.assertIn("Session ended. Bought 0 FIRO", d.operation_status.detail.text())
 
     def test_interrupted_session_keeps_failed_cancellation_in_recovery(self):
         d = self.interrupted_query(fail_cancel=True)

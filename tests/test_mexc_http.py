@@ -586,6 +586,49 @@ class TransportTests(unittest.TestCase):
                 with mexc_socket("api.mexc.com", 5):
                     create.return_value.connect.assert_called_with(address)
 
+    def test_a_dead_first_address_leaves_time_for_the_next(self):
+        dead, live = ("2606:4700:4700::1111", 443, 0, 0), ("1.1.1.1", 443)
+        answers = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", dead),
+            # Neither a wrong port nor a scoped address is tried or counted as the last one.
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.0.0.1", 80)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1001", 443, 0, 7)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", live),
+        ]
+        with (
+            mexc_network(),
+            patch("socket.getaddrinfo", return_value=answers),
+            patch("socket.socket") as create,
+        ):
+            sock = create.return_value
+            sock.connect.side_effect = [TimeoutError, None]
+            with mexc_socket("api.mexc.com", 60):
+                self.assertEqual([c.args[0] for c in sock.connect.call_args_list], [dead, live])
+            first, last, kept = (c.args[0] for c in sock.settimeout.call_args_list)
+        self.assertTrue(29 < first <= 30)
+        # The last usable address may use all that is left, and the caller gets a socket with that much.
+        self.assertGreater(last, 30)
+        self.assertEqual(kept, last)
+
+    def test_address_families_alternate_before_four_are_kept(self):
+        dead = [(f"2606:4700:4700::{n}", 443, 0, 0) for n in range(1, 6)]
+        live = ("1.1.1.1", 443)
+        answers = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", address) for address in dead]
+        answers.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", live))
+        with (
+            mexc_network(),
+            patch("socket.getaddrinfo", return_value=answers),
+            patch("socket.socket") as create,
+        ):
+            sock = create.return_value
+            sock.connect.side_effect = [TimeoutError, None]
+            with mexc_socket("api.mexc.com", 60):
+                self.assertEqual([c.args[0] for c in sock.connect.call_args_list], [dead[0], live])
+            sock.connect.side_effect = TimeoutError
+            with self.assertRaises(OSError), mexc_socket("api.mexc.com", 60):
+                pass
+            self.assertEqual(sock.connect.call_count, 2 + 4)
+
     def test_only_dns_bound_public_hosts_use_tls(self):
         self.assertTrue(client_tls().check_hostname)
         self.assertEqual(client_tls().verify_mode, ssl.CERT_REQUIRED)

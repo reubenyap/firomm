@@ -83,9 +83,22 @@ class SetupChecks(unittest.TestCase):
                     result, client = self.run_check(
                         profile, "MEXC", action, DIP, on_read=lambda c: c.set()
                     )
-                    self.assertIn("Stopped", result)
+                    self.assertEqual(result, "Stopped. No orders were sent.")
                     client.test_order.assert_not_called()
                     self.assertFalse(list(profile.iterdir()))
+
+    def test_a_stopped_manual_verification_still_points_to_the_exchange(self):
+        for action in ("verify", "settle"):
+            with self.subTest(action=action), TemporaryDirectory() as folder:
+                factory = Mock()
+                control = trade_dialog._Control(Event())
+                factory.return_value.server_ms.side_effect = control.set
+                with patch.dict(trading.CLIENTS, {"MEXC": factory}, clear=True):
+                    trade_dialog._run(
+                        Path(folder), Entry("fixture", "fixture"), "MEXC", None, action, control, ()
+                    )
+                result = "Stopped. Check the exchange for any outstanding orders."
+                self.assertEqual(control.events.get_nowait(), ("done", result))
 
     def test_no_stop_from_unverified_response_or_failed_profile(self):
         def rejected(control):

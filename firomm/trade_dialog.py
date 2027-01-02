@@ -7,6 +7,7 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from . import awake, trade_drafts
 from .execution import (
+    DAY_MS,
     TradingError,
     can_verify,
     confirm_fee,
@@ -201,17 +203,18 @@ class _Control:
 
     def is_set(self, *, heartbeat=False):
         with self._clock_lock:
-            now = time.monotonic()
+            now, wall = time.monotonic(), time.time()
             if (
                 self.worker_failed.is_set()
                 or not 0 <= now - self.beat < 3
-                or abs(time.time() - now - self.offset) > 3
+                or abs(wall - now - self.offset) > 3
             ):
                 if not self.abort.is_set():
                     self.interrupted = True
                 self.abort.set()
             elif heartbeat:
-                self.beat = now
+                # Renew both marks, as the key lock does, or slow clock drift adds up over hours.
+                self.beat, self.offset = now, wall - now
             return self.abort.is_set()
 
     def set(self):
@@ -243,7 +246,7 @@ class _Suggestions:
 
 
 def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
-    result = "Stopped. Check the exchange for any outstanding orders."
+    cautious = result = "Stopped. Check the exchange for any outstanding orders."
     try:
         if action == "fee" and venue == "Biconomy":
             if not control.is_set():
@@ -265,6 +268,9 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             return
         if pending(profile) or control.is_set():
             raise TradingError("Check outstanding orders before starting.")
+        # No tracked order is open. Until a session is armed, only reads and MEXC's
+        # test route are used, and that route places nothing.
+        result = "Stopped. No orders were sent."
         diagnostic = venue == "MEXC" and action in ("test", "test_order")
         if not diagnostic and action not in ("balances_read", "suggest", "preview"):
             raise TradingError("Unsupported trading action.")
@@ -346,6 +352,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     return
                 control.session_cursor = order_cursor(profile)
                 control.session_error = True
+                result = cautious
                 # Idle sleep would leave the orders live with no checks running. Hold only
                 # for a confirmed session, until its own cancellation pass has ended.
                 release = awake.hold()
@@ -2272,6 +2279,10 @@ class TradeDialog(QDialog):
                             consent += " Fixed size ignores market depth."
                         if self.plan.unlimited:
                             consent += " Unlimited session volume."
+                        left = (DAY_MS - market.server_ms % DAY_MS) // 60_000
+                        if left <= self.plan.minutes:
+                            # A session starts 12 s or more after this check, so the boundary counts.
+                            consent += f" Midnight UTC ends it in about {max(left, 1)} min."
                         self.consent.setText(consent + _AWAKE_NOTE)
                         self.start.show()
                         self.stop.setText("Discard preview")
@@ -2367,6 +2378,13 @@ class TradeDialog(QDialog):
                 if self.monitoring or self.order
                 else "Stopping this check. No orders sent."
             )
+
+    def keyPressEvent(self, event):
+        # Esc, like any Cancel key, would stop a confirmed session through reject().
+        # Stop and cancel or F12 ends it.
+        if event.matches(QKeySequence.Cancel) and self.monitoring:
+            return
+        super().keyPressEvent(event)
 
     def reject(self):
         if self.control:

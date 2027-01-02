@@ -786,6 +786,15 @@ def _slice_error(plan, market, filled):
                     f"Inventory sizing applies {room:f}/{span:f} of the order size. "
                     f"Review the {plan.target_firo:f} FIRO target against {market.total_firo:f} held."
                 )
+                if room < minimum:
+                    # A whole order no longer fits inside the limit, so no cap or depth can place it.
+                    name, bound = (
+                        ("Maximum", plan.limits.max_firo) if buy else ("Minimum", plan.limits.min_firo)
+                    )
+                    details.append(
+                        f"Only {room:f} FIRO of room is left before your {name} FIRO held of {bound:f}."
+                    )
+                    room = ZERO
         if room:
             # Sizing scales the smaller of the cap and depth share, before step rounding.
             required = minimum * span
@@ -2082,14 +2091,11 @@ class Session:
         return result
 
     def _run(self):
-        try:
-            reason = self._run_cycles()
-        except _CANCELED:
-            # A request can straddle expiry even on the final settled price
-            # check. Cleanup and settlement errors must still take precedence.
-            if self.stop.is_set() or time.monotonic() < self._session_deadline():
-                raise
-            reason = ""
+        reason = self._run_cycles()
+        ends = self.started + self.plan.minutes * 60
+        midnight = self.midnight is not None and self.midnight <= min(time.monotonic(), ends)
+        if midnight and not (reason or self.stop.is_set()):
+            reason = "Stopped at midnight UTC, when the daily limits reset."
         summary = (
             f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
         )
@@ -2124,11 +2130,12 @@ class Session:
                 # Any conflicting status or identity still stops the session.
                 self.notify("Range fill confirmed. Canceling remaining orders.")
             except _CANCELED:
-                # Age can expire during a signed check, not just while waiting.
-                # Cleanup must confirm both orders before a new cycle can start.
-                if self.quote_until is None or time.monotonic() < self.quote_until:
+                # Age, a stop request or the session's end can interrupt a signed check, not
+                # just a wait. Cleanup must confirm both orders before anything else.
+                if self.quote_until is not None and time.monotonic() >= self.quote_until:
+                    self.notify(_QUOTE_EXPIRED)
+                elif not self.is_set():
                     raise
-                self.notify(_QUOTE_EXPIRED)
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -2176,7 +2183,12 @@ class Session:
                     nonkyc_trade.PRICE_REQUESTS
                 ):
                     break
-                self._mark()
+                try:
+                    self._mark()
+                except _CANCELED:
+                    # A stop request or the session's end can interrupt this price check too.
+                    if not self.is_set():
+                        raise
             if self.plan.manual:
                 break
             if reason := self.plan.exhausted(self.filled, self.rules):

@@ -490,6 +490,21 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(self.http.request.call_count, 2)
                 self.assertFalse(self.writes())
 
+    def test_a_key_that_may_not_trade_the_pair_is_named_as_the_cause(self):
+        with (
+            patch.dict(self.data["selfSymbols"], data=["OTHER"]),
+            self.assertRaisesRegex(MexcError, "key is not set to trade FIRO/USDT"),
+        ):
+            self.client.preflight()
+        # A reply that reports a failure of its own keeps the general text.
+        api._recent.clear()
+        with (
+            patch.dict(self.data["selfSymbols"], code=700002, data=[]),
+            self.assertRaisesRegex(MexcError, "Unexpected MEXC trading response"),
+        ):
+            self.client.preflight()
+        self.assertFalse(self.writes())
+
     def test_rules_and_funds_must_authorize_submission(self):
         for values, key, value in (
             (self.data["account"], "canTrade", 1),
@@ -704,7 +719,9 @@ class TradingTests(unittest.TestCase):
         session = Session(profile, self.entry, plan, self.cancelled, events.append)
         with patch.object(api, "_open", open_connection), self.assertRaises(TradingError) as failure:
             session.run()
-        self.assertIn("MEXC requests paused", str(failure.exception))
+        # The bid was never sent, so cleanup leaves nothing that may still be live.
+        warning = "Every tracked order was verified closed" if leg == "buy" else "MEXC requests paused"
+        self.assertIn(warning, str(failure.exception))
         self.assertTrue(any("Check MEXC directly" in event for event in events))
         self.assertFalse(any("Continuing with REST" in event for event in events))
         self.assertTrue(release.is_set())

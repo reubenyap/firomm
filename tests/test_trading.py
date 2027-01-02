@@ -578,6 +578,13 @@ class SliceErrorTests(unittest.TestCase):
         self.assertIn("0/70", blocked)
         self.assertNotIn("order cap", blocked)
         self.assertNotIn("Wait for", blocked)
+        # Less than one order of room: a larger cap or more depth could not help either.
+        tight = self.error(plan, replace(BOOK, total_firo=D(119)))
+        self.assertIn("Only 1 FIRO of room is left before your Maximum FIRO held of 120.", tight)
+        self.assertNotIn("order cap", tight)
+        self.assertNotIn("Wait for", tight)
+        low = self.error(plan, replace(BOOK, total_firo=D(1)))
+        self.assertIn("Only 1 FIRO of room is left before your Minimum FIRO held of 0.", low)
 
 
 class SessionTests(unittest.TestCase):

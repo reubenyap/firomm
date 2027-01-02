@@ -55,6 +55,29 @@ class HeartbeatTests(unittest.TestCase):
             self.assertTrue(control.is_set(heartbeat=True))
             self.assertTrue(control.abort.is_set())
 
+    def test_slow_clock_drift_does_not_add_up_but_a_jump_still_stops(self):
+        with patch.object(trade_dialog, "time") as clock:
+            clock.monotonic.return_value = clock.time.return_value = 0
+            control = trade_dialog._Control(Event())
+            for beat in range(1, 6):
+                # The clocks part by one second per heartbeat: five in all, never three at once.
+                clock.monotonic.return_value, clock.time.return_value = beat, beat * 2
+                self.assertFalse(control.is_set(heartbeat=True))
+            clock.time.return_value += 4
+            self.assertTrue(control.is_set())
+            self.assertTrue(control.interrupted)
+
+    def test_only_the_ui_heartbeat_keeps_a_session_alive(self):
+        with patch.object(trade_dialog, "time") as clock:
+            clock.monotonic.return_value = clock.time.return_value = 0
+            control = trade_dialog._Control(Event())
+            clock.monotonic.return_value = clock.time.return_value = 2
+            self.assertFalse(control.is_set())
+            # The worker's own polls do not count as a heartbeat.
+            clock.monotonic.return_value = clock.time.return_value = 3
+            self.assertTrue(control.is_set())
+            self.assertTrue(control.interrupted)
+
 
 class TradeDialogTests(unittest.TestCase):
     def setUp(self):
@@ -2528,6 +2551,27 @@ class TradeDialogTests(unittest.TestCase):
         self.assertFalse(summary.isVisible())
         self.clients["MEXC"].return_value.submit.assert_not_called()
 
+    def test_esc_still_discards_a_preview_and_leaves_an_idle_page(self):
+        d = self.dialog()
+        self.preview(d)
+        self.assertNotIn("Midnight", d.consent.text())
+        QTest.keyClick(d.scroll, Qt.Key_Escape)
+        self.assertTrue(d.control.abort.is_set())
+        self.wait(lambda: d.control is None)
+        QTest.keyClick(d, Qt.Key_Escape)
+        self.assertFalse(d.isVisible())
+        self.clients["MEXC"].return_value.submit.assert_not_called()
+
+    def test_consent_says_when_midnight_utc_will_cut_the_session_short(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        # One minute to midnight for a one-minute plan: a session starts 12 s or more later.
+        client.preflight.return_value = replace(client.preflight.return_value, server_ms=EPOCH - 60_000)
+        self.configure(d)
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        self.assertIn("Midnight UTC ends it in about 1 min.", d.consent.text())
+
     def test_return_cannot_start_trading_and_a_fresh_preview_never_focuses_start(self):
         d = self.dialog()
         self.preview(d)
@@ -2896,6 +2940,10 @@ class TradeDialogTests(unittest.TestCase):
         w.showNormal()
         self.wait(d.stop.isVisible)
         client.cancel.assert_not_called()
+        # Esc leaves a confirmed session running. Only Stop and cancel or F12 ends it.
+        for key in (Qt.Key_Escape, Qt.Key_Cancel):
+            QTest.keyClick(d.stop, key)
+            self.assertFalse(d.control.abort.is_set())
         QTest.keyClick(d.stop, Qt.Key_F12)
         self.wait(lambda: d.control is None)
         client.cancel.assert_called_once_with(client.submit.call_args.args[0])

@@ -192,12 +192,56 @@ class SessionProgressTests(unittest.TestCase):
 
     def test_session_countdown_respects_exchange_midnight(self):
         self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms - 5000)
-        self.run_plan(MANUAL)
+        self.assertIn("Stopped at midnight UTC", self.run_plan(MANUAL))
         self.assertEqual(self.updates[0].deadline, 70)
         self.assertEqual(self.updates[-1].deadline, 15)
         self.assertEqual(self.now, 15)
         self.client.query.assert_not_called()
         self.client.cancel.assert_called_once()
+
+    def test_only_a_session_that_midnight_cut_short_says_so(self):
+        plain = "Session ended. Bought 0 FIRO, sold 0 FIRO."
+
+        def run(seconds_to_midnight, *, cancel_takes=0, stop=False, fill=0):
+            self.now = 10
+            self.stop.clear()
+            self.profile = Path(self.enterContext(TemporaryDirectory()))
+            self.client.preflight.return_value = replace(
+                BOOK, server_ms=BOOK.server_ms - seconds_to_midnight * 1000
+            )
+
+            def query(ticket):
+                if stop:
+                    self.stop.set()
+                return report(ticket, fill, terminal=fill == ticket.qty)
+
+            def cancel(ticket):
+                self.now += cancel_takes
+                return report(ticket, terminal=True)
+
+            self.client.query.side_effect = query
+            self.client.cancel.side_effect = cancel
+            return self.run_plan(MANUAL)
+
+        # Cleanup that runs past the planned end still names midnight.
+        self.assertIn("Stopped at midnight UTC", run(5, cancel_takes=100))
+        # Not after a stop request, not when the duration ended it first, not a day away.
+        self.assertEqual(run(30, stop=True, cancel_takes=25), plain)
+        self.assertEqual(run(65, cancel_takes=10), plain)
+        self.assertEqual(run(86400, fill=5), "Session ended. Bought 5 FIRO, sold 0 FIRO.")
+
+    def test_a_cap_reason_is_not_replaced_by_the_midnight_sentence(self):
+        self.client.preflight.return_value = replace(BOOK, server_ms=BOOK.server_ms - 30_000)
+
+        def fill_late(ticket):
+            if ticket.side == "buy" and self.now >= 34:
+                self.now = 41  # Midnight was at 40.
+                return report(ticket, ticket.qty, terminal=True)
+            return report(ticket)
+
+        self.client.query.side_effect = fill_late
+        result = self.run_plan(replace(RANGE, venue="MEXC", total=D(4)))
+        self.assertEqual(result, "Session ended. Bought 4 FIRO, sold 0 FIRO. Reached the buy cap.")
 
     def test_pair_tracks_both_sides_and_retains_unknown_submission_when_cancel_fails(self):
         def submit(ticket):

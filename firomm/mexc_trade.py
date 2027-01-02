@@ -472,7 +472,17 @@ class Client:
                 for ticket in resting:
                     _check_ticket(ticket)
             rules, info = self._market_rules()
-            _rules(self._signed("GET"), info)
+            own = self._signed("GET")
+            if (
+                own["code"] in (0, 200)
+                and isinstance(own["data"], list)
+                and api._PAIR not in own["data"]
+            ):
+                raise MexcError(
+                    "This MEXC API key is not set to trade FIRO/USDT. "
+                    "Add the pair to the key's trading pairs on MEXC."
+                )
+            _rules(own, info)
             account = self._get("account")
             if account["canTrade"] is not True:
                 raise MexcError("MEXC has disabled trading on this account.")

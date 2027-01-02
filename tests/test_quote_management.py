@@ -484,6 +484,56 @@ class MaintenanceTests(unittest.TestCase):
             self.session().run()
         self.client.submit.assert_not_called()
 
+    def test_a_stop_during_a_request_ends_normally_unless_cleanup_finds_a_problem(self):
+        def interrupted(ticket):
+            self.stop.set()
+            raise trading.mexc_trade.OperationCanceled("MEXC order operation canceled.")
+
+        self.client.query.side_effect = interrupted
+        self.assertIn("Session ended.", self.session().run())
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertIsNone(pending(self.profile))
+        # An order that closed without our cancellation is still reported.
+        self.stop.clear()
+        self.client.cancel_attempted = False
+        with self.assertRaisesRegex(TradingError, "closed early"):
+            self.session().run()
+
+    def test_only_a_stop_or_the_sessions_end_explains_an_interrupted_settled_price_check(self):
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+        for cause in ("stop", "end", None):
+            with self.subTest(cause=cause), TemporaryDirectory() as folder:
+                self.profile, self.now = Path(folder), 0
+                self.stop.clear()
+
+                def interrupted(*, rules, cause=cause):
+                    if cause == "stop":
+                        self.stop.set()
+                    elif cause == "end":
+                        self.now = 121
+                    raise trading.mexc_trade.OperationCanceled("MEXC order operation canceled.")
+
+                self.client.prices.side_effect = interrupted
+                session = self.session(replace(PAIR, total=D(8)))
+                if cause:
+                    self.assertEqual(session.run(), "Session ended. Bought 4 FIRO, sold 0 FIRO.")
+                else:
+                    with self.assertRaises(trading.mexc_trade.OperationCanceled):
+                        session.run()
+                self.assertIsNone(pending(self.profile))
+
+    def test_a_stop_during_cleanup_does_not_explain_an_earlier_interruption(self):
+        self.client.query.side_effect = trading.mexc_trade.OperationCanceled("Interrupted")
+
+        def cancel(ticket):
+            self.stop.set()
+            return report(ticket, terminal=True)
+
+        self.client.cancel.side_effect = cancel
+        with self.assertRaisesRegex(trading.mexc_trade.OperationCanceled, "Interrupted"):
+            self.session().run()
+        self.assertIsNone(pending(self.profile))
+
     def test_age_during_status_check_cleans_up_and_requotes(self):
         session = self.session(replace(PAIR, max_age=24, minutes=1))
         real = trading.mexc_trade.Client(self.entry, session, self.profile)
