@@ -14,7 +14,7 @@ from .mexc_http import MexcError, defer_reads, public_get
 from .mexc_wire import DEALS, DEPTH, MAX_FRAME, decode, depth_frame
 from .model import MAX_FEED_AGE, LiveTrade
 from .reads import _retry_after, wait_retry
-from .refresh import PublicReads, Refresh, access_refused, clock_sample, close_stream
+from .refresh import RETRY, PublicReads, Refresh, access_refused, clock_sample, close_stream
 
 _HOST = "wbs-api.mexc.com"
 _CLOCK_INTERVAL = 60_000
@@ -97,8 +97,8 @@ class _Stream:
         # Only REST snapshots may enter here. The shared decoder checks all fields.
         if not isinstance(data, dict) or "lastUpdateId" not in data:
             raise ValueError("Invalid depth snapshot")
-        requested = at if requested_at is None else requested_at
-        self.snapshot_due = requested + 1000
+        asked = requested = at if requested_at is None else requested_at
+        self.snapshot_due = asked + 1000
         if "timestamp" in data:
             venues._check_mexc_timestamp(data)
             sampled = data["timestamp"] - self.offset
@@ -107,6 +107,8 @@ class _Stream:
             requested = min(requested, sampled)
         book = self.depth.ingest(data, at)
         if not book:
+            # A different version confirmed nothing.
+            self.snapshot_due = asked + RETRY
             return None
         baseline = venues._integer(data["lastUpdateId"])
         if self.bridge is None:
@@ -257,6 +259,9 @@ class MarketFeed(Thread):
                     route = "time" if now >= clock_due else "depth"
                     if route == "time":
                         clock_due = now + _CLOCK_INTERVAL
+                    else:
+                        # A failed read leaves this retry time in place.
+                        stream.snapshot_due = now + RETRY
                     refresh = Refresh(self._read, route, now, stream.depth.book, _ms)
                     refresh.start()
                     continue

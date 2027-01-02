@@ -276,6 +276,57 @@ class NonKycFeedTests(unittest.TestCase):
         self.assertEqual([type(e) for e in self.events], [Rules, Book, Book, last])
         self.assertEqual(self.events[2].valid_until, 3790)
 
+    def test_quiet_book_survives_missed_depth_checks_until_its_own_deadline(self):
+        # The book from 10 expires at 2010. A failed read and a cached older
+        # answer prove nothing, so ask again instead of reconnecting.
+        replies = [
+            feed.NonKycError("failed"),
+            depth(sequence=9, timestamp=EPOCH + 1260),
+            depth(timestamp=EPOCH + 1510),
+        ]
+        original = self.rest.side_effect
+
+        def read(name):
+            if name != "depth":
+                return original(name)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.rest.side_effect = read
+        frames = [(5, TRADES), (10, BOOK)]
+        for at in (1010, 1260, 1510):
+            frames += [(at, None), (at + 50, self.finish_job)]
+        self.drive(frames + [(1600, None)])
+        self.assertEqual([job.requested for job in self.jobs], [1010, 1260, 1510])
+        self.assertEqual([type(e) for e in self.events], [Rules, Book, Book])
+        self.assertEqual(self.events[-1].valid_until, 3510)
+
+    def test_depth_checks_that_never_match_still_expire_the_book(self):
+        original = self.rest.side_effect
+
+        def read(name):
+            if name == "depth":
+                raise feed.NonKycError("failed", status=502)
+            return original(name)
+
+        self.rest.side_effect = read
+        frames = [(5, TRADES), (10, BOOK)]
+        for at in (1010, 1260, 1510, 1760):
+            frames += [(at, None), (at + 50, self.finish_job)]
+        self.drive(frames + [(2011, None)])
+        self.assertEqual([job.requested for job in self.jobs], [1010, 1260, 1510, 1760])
+        self.assertEqual([type(e) for e in self.events], [Rules, Book, str])
+        self.assertIn("Reconnecting", self.events[-1])
+
+    def test_failed_clock_and_rule_reads_still_end_the_stream(self):
+        for route in ("time", "market"):
+            job = Refresh(Mock(side_effect=feed.NonKycError("failed")), route, 0, None, lambda: 0)
+            job.run()
+            with self.assertRaises(feed.NonKycError):
+                job.applicable(self.ws, None)
+
     def test_refresh_cannot_revive_expired_book(self):
         self.drive([(5, TRADES), (10, BOOK), (1010, None), (2001, self.finish_job)])
         self.assertEqual([type(e) for e in self.events], [Rules, Book, str])

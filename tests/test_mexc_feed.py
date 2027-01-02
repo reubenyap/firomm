@@ -305,6 +305,61 @@ class PublicFeedTests(unittest.TestCase):
         self.assertEqual(self.events[2].expires_at, 3900)
         self.assertFalse(any(isinstance(e, str) for e in self.events))
 
+    def test_quiet_book_survives_missed_depth_checks_until_its_own_deadline(self):
+        # The book from 200 expires at 2200. A failed read and a cached older
+        # answer prove nothing, so ask again instead of reconnecting.
+        replies = [MexcError("failed"), self.data["depth"], self.changed_depth()]
+
+        def read(name):
+            if name != "depth" or len(self.events) < 2:
+                return self.data[name]
+            reply = replies.pop(0) if replies else self.changed_depth()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.read.side_effect = read
+        with patch.object(feed.Refresh, "start", feed.Refresh.run):
+            self.drive(
+                [(10, ack(DEPTH)), (200, ack(DEALS))] + [(at, None) for at in range(1200, 2700, 50)],
+                [change(11, 11, 200)],
+            )
+        calls = [c.args[0] for c in self.read.call_args_list]
+        self.assertEqual(calls[3:], ["depth"] * 4)
+        books = [e for e in self.events if isinstance(e, Book)]
+        self.assertEqual([(b.at, b.valid_until) for b in books], [(200, 2200), (1700, 3700)])
+        self.assertFalse(any(isinstance(e, str) for e in self.events))
+
+    def test_depth_checks_that_never_match_still_expire_the_book(self):
+        def read(name):
+            if name == "depth" and len(self.events) >= 2:
+                raise MexcError("failed", status=502)
+            return self.data[name]
+
+        self.read.side_effect = read
+        with patch.object(feed.Refresh, "start", feed.Refresh.run):
+            self.drive(
+                [(10, ack(DEPTH)), (200, ack(DEALS))] + [(at, None) for at in range(1200, 2400, 50)],
+                [change(11, 11, 200)],
+            )
+        # The opening baseline, then one check every 250 ms from 1200 to 2200.
+        self.assertEqual([c.args[0] for c in self.read.call_args_list][3:], ["depth"] * 6)
+        self.assertEqual([type(e) for e in self.events], [Rules, Book, str])
+        self.assertIn("Reconnecting", self.events[-1])
+
+    def test_refused_limited_or_failed_clock_reads_still_end_the_stream(self):
+        for route, failure in (
+            ("depth", MexcError("denied", status=403)),
+            ("depth", MexcError("limit", status=429, retry_after=60)),
+            ("depth", MexcError("cooldown", status=503, retry_after=60)),
+            ("depth", MexcError("unknown", status=404)),
+            ("time", MexcError("failed")),
+        ):
+            job = feed.Refresh(Mock(side_effect=failure), route, 0, None, lambda: 0)
+            job.run()
+            with self.assertRaises(MexcError):
+                job.applicable(self.ws, None)
+
     def test_failed_refresh_start_and_close_do_not_stop_retries(self):
         self.ws.close.side_effect = RuntimeError("private detail")
         with patch.object(feed.Refresh, "start", side_effect=RuntimeError("private detail")):

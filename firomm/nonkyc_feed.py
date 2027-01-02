@@ -15,7 +15,7 @@ from . import offline, venues
 from .model import MAX_FEED_AGE, LiveTrade, Rules
 from .nonkyc_http import NonKycError, defer_reads, public_get
 from .reads import _retry_after, wait_retry
-from .refresh import PublicReads, Refresh, access_refused, clock_sample, close_stream
+from .refresh import RETRY, PublicReads, Refresh, access_refused, clock_sample, close_stream
 
 _HOST = "ws.nonkyc.io"
 _SYMBOL = "FIRO/USDT"
@@ -135,6 +135,7 @@ class _Stream:
         if current.seq != previous.seq:
             # A change may already be queued on the socket. It must still
             # arrive in sequence before the last verified depth expires.
+            self.confirm_due = requested + RETRY
             return None
         if any(
             new[: len(old)] != old
@@ -278,6 +279,8 @@ class MarketFeed(Thread):
             if not pending:
                 if stream.confirm_due is not None and now >= stream.confirm_due:
                     pending = Refresh(self._read, "depth", now, stream.book, _ms)
+                    # A failed read leaves this retry time in place.
+                    stream.confirm_due = now + RETRY
                 elif now >= clock_due:
                     pending = Refresh(self._read, "time", now, stream.book, _ms)
                     clock_due = now + 60000

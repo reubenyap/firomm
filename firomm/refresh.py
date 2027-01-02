@@ -5,6 +5,10 @@ from threading import Lock, Thread
 
 from .reads import ReadError
 
+# Ask again this soon after a depth check that proved nothing, while the last
+# proof is still valid. A quiet book otherwise expires before the next check.
+RETRY = 250
+
 
 def access_refused(status):
     return status in (401, 403, 451) or 300 <= status < 400
@@ -77,17 +81,19 @@ class Refresh(Thread):
             self.reply = OSError("Market refresh failed.")
 
     def applicable(self, ws, book):
-        # An accepted WebSocket change supersedes a pending confirmation,
-        # even if the REST response caught up to the new sequence number.
-        superseded = self.route == "depth" and self.book is not book
-        # Access refusals and cooldowns also outrank a concurrent disconnect.
-        if isinstance(self.reply, Exception) and not (
-            superseded
+        failed = isinstance(self.reply, Exception)
+        # A depth check without an answer proved nothing. The book keeps its
+        # deadline and the listener asks again. Access refusals and cooldowns
+        # still end the stream and outrank a concurrent disconnect.
+        if failed and not (
+            self.route == "depth"
             and isinstance(self.reply, ReadError)
-            and self.reply.status in (500, 502, 503, 504)
+            and self.reply.status in (0, 500, 502, 503, 504)
             and not self.reply.retry_after
         ):
             raise self.reply
         if ws.close_code is not None:
             raise OSError("Disconnected during refresh.")
-        return not superseded
+        # An accepted WebSocket change supersedes a pending confirmation,
+        # even if the REST response caught up to the new sequence number.
+        return not failed and (self.route != "depth" or self.book is book)
