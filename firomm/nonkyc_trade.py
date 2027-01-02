@@ -628,13 +628,12 @@ class Client:
                 raise NonKycError("NonKYC cancellation conflicts with the recorded order.")
             try:
                 before = self._execution(ticket, row, order_id)
-            except ValueError:
-                # A disputed status can still identify an active remainder.
-                # Only cancel an acknowledged ID with consistent quantities.
-                if prior and row.get("isActive") is True and row.get("status") in _OPEN_STATUSES:
-                    remainder = ticket.qty - _amount(row["executedQuantity"])
-                    if remainder > 0 and remainder == _amount(row["remainQuantity"]):
-                        self._signed("cancel", order_id=order_id, cancellation=True)
+            except (KeyError, TypeError, ArithmeticError, ValueError):
+                # The journal holds this exact ID and the reply matches the ticket. Cancel
+                # unless a known status shows the order closed. Another wording of an open
+                # order, or a status that contradicts its quantities, must not leave it live.
+                if prior and row.get("status") not in ("Filled", "Cancelled"):
+                    self._signed("cancel", order_id=order_id, cancellation=True)
                 raise
             if before.terminal:
                 return before

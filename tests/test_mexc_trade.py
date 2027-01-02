@@ -1430,6 +1430,25 @@ class TradingTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
         self.assertEqual(self.http.request.call_args.args[0], "GET")
 
+    def test_a_create_reply_of_another_type_is_refused_once_its_id_is_saved(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, SELL, self.entry.key)
+        # The lookup that would follow echoes the type that was sent. It is never asked.
+        self.orders.extend([order(SELL, type="LIMIT"), order(SELL)])
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            client.submit(SELL)
+        self.assertEqual(len(self.orders), 1)
+        self.assertEqual(last_report(profile, SELL), Report("MEXC123", D(0), False, "Unknown"))
+
+    def test_cancel_accepts_another_type_in_every_reply_for_a_maker_only_order(self):
+        # The reply to DELETE can repeat the order, so all three replies echo LIMIT here.
+        echo = order(SELL, type="LIMIT")
+        self.orders.extend([echo, dict(echo, status="CANCELED"), dict(echo, status="CANCELED")])
+        self.assertEqual(self.client.cancel(SELL), Report("MEXC123", D(0), True, "CANCELED"))
+        self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
+
     def test_manual_status_poll_leaves_capacity_for_both_cancellations(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         reserve(profile, BUY, self.entry.key)
@@ -1757,7 +1776,6 @@ class TradingTests(unittest.TestCase):
             {"orderId": self.entry.key},
             {"orderId": "reflected_" + self.entry.secret},
             {"orderId": "never&symbol=OTHER"},
-            {"type": "MARKET"},
             {"price": "0.53"},
             {"side": "SELL"},
             {"symbol": "OTHER"},
@@ -1876,29 +1894,31 @@ class TradingTests(unittest.TestCase):
                 self.assert_dispute_and_recover(profile)
                 self.assertEqual(len(self.writes()), 1)
 
-    def test_disputed_cancel_requires_acknowledged_identity_and_explicit_open_remainder(self):
-        for changes in (
-            {"clientOrderId": "other"},
-            {"orderId": "other"},
-            {"origQty": "9"},
-            {"status": "UNKNOWN"},
-            {"status": "FILLED"},
-            {"executedQty": "10"},
-            {"executedQty": "11"},
-            {"executedQty": "NaN"},
-            None,
+    def test_disputed_cancel_requires_acknowledged_identity_and_no_known_closure(self):
+        for changes, sent in (
+            ({"clientOrderId": "other"}, False),
+            ({"orderId": "other"}, False),
+            ({"origQty": "9"}, False),
+            ({"status": "FILLED"}, False),
+            (None, False),
+            # Whatever else the reply says about its state, the matched order is cancelled.
+            ({"status": "UNKNOWN"}, True),
+            ({"executedQty": "10"}, True),
+            ({"executedQty": "11"}, True),
+            ({"executedQty": "NaN"}, True),
         ):
             with self.subTest(changes=changes), TemporaryDirectory() as folder:
+                self.http.reset_mock()
                 profile = Path(folder)
                 reserve(profile, BUY, self.entry.key)
                 if changes is not None:
                     reconcile(profile, BUY, Report("MEXC123", D(0), False, "NEW"))
-                self.orders.append(dict(order(executedQty="2"), **(changes or {})))
-                with self.assertRaisesRegex(
-                    TradingError, "No cancellation request was sent for the buy"
-                ):
+                self.orders.extend([dict(order(executedQty="2"), **(changes or {})), {}][: 1 + sent])
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     resolve(profile, self.entry, "MEXC", cancel=True)
-                self.assertFalse(self.writes())
+                unsent = "No cancellation request was sent for the buy" in str(caught.exception)
+                self.assertEqual((unsent, len(self.writes())), (not sent, int(sent)))
+                self.assertFalse(self.orders)
                 self.assertEqual(outstanding(profile), (BUY,))
 
     def test_disputed_status_cannot_repeat_delete_on_ack_or_final_lookup(self):

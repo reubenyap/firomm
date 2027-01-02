@@ -1753,12 +1753,14 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertEqual(saved.filled, 1)
                 self.assertFalse(self.writes())
 
-                # Uncertain closure requires a new lookup. Its malformed
-                # status cannot itself authorize a cancellation request.
-                self.replies(TIME, active)
-                with self.assertRaisesRegex(TradingError, "No cancellation request"):
+                # Uncertain closure requires a new lookup. A status that shows a closure
+                # sends nothing. Any other cancels the matched order, which stays unresolved.
+                self.replies(TIME, active, ACK)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-                self.assertFalse(self.writes())
+                sent = status != "Filled"
+                self.assertEqual("No cancellation request" in str(caught.exception), not sent)
+                self.assertEqual(len(self.writes()), int(sent))
                 self.assertFalse(last_report(profile, BUY).terminal)
                 self.assertEqual(last_report(profile, BUY).filled, 1)
 
@@ -1786,15 +1788,16 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(outstanding(profile), (BUY,))
         self.assertFalse(self.writes())
 
-        # Contradictory activity only retires closure. An independently
-        # verified lookup is still required before any cancellation write.
-        self.replies(TIME, active)
-        with self.assertRaisesRegex(TradingError, "No cancellation request"):
+        # Contradictory activity retires closure. The matched order is cancelled by its
+        # identity, and only an independently verified lookup can close it again.
+        self.replies(TIME, active, ACK)
+        with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
             trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-        self.assertIn(
-            "/api/v2/getorder/" + BUY.client_id, [c.args[1] for c in self.conn.request.call_args_list]
+        self.assertNotIn("No cancellation request", str(caught.exception))
+        self.assertEqual(
+            [c.args[1] for c in self.conn.request.call_args_list][1:],
+            ["/api/v2/getorder/" + BUY.client_id, "/api/v2/cancelorder"],
         )
-        self.assertFalse(self.writes())
         self.assertFalse(last_report(profile, BUY).terminal)
         self.assertEqual(last_report(profile, BUY).filled, 1)
 
@@ -2089,18 +2092,19 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertFalse(outstanding(profile))
                 self.assertFalse(self.writes())
 
-    def test_disputed_cancel_requires_acknowledged_identity_and_active_remainder(self):
-        for changes in (
-            {"id": "other"},
-            {"userProvidedId": "other"},
-            {"quantity": "4"},
-            {"status": "Unknown"},
-            {"status": "Filled"},
-            {"isActive": False},
-            {"isActive": 1},
-            {"remainQuantity": "3"},
-            {"executedQuantity": "4"},
-            None,
+    def test_disputed_cancel_requires_acknowledged_identity_and_no_known_closure(self):
+        for changes, sent in (
+            ({"id": "other"}, False),
+            ({"userProvidedId": "other"}, False),
+            ({"quantity": "4"}, False),
+            ({"status": "Filled"}, False),
+            (None, False),
+            # Whatever else the reply says about its state, the matched order is cancelled.
+            ({"status": "Unknown"}, True),
+            ({"isActive": False}, True),
+            ({"isActive": 1}, True),
+            ({"remainQuantity": "3"}, True),
+            ({"executedQuantity": "4"}, True),
         ):
             with self.subTest(changes=changes):
                 if changes is None:
@@ -2108,12 +2112,11 @@ class NonKycTradeTests(unittest.TestCase):
                     reserve(profile, BUY, self.entry.key)
                 else:
                     profile = self.reserve_bid()
-                self.replies(TIME, dict(dict(ORDER, status="Active"), **(changes or {})))
-                with self.assertRaisesRegex(
-                    TradingError, "No cancellation request was sent for the buy"
-                ):
+                self.replies(TIME, dict(dict(ORDER, status="Active"), **(changes or {})), ACK)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-                self.assertFalse(self.writes())
+                unsent = "No cancellation request was sent for the buy" in str(caught.exception)
+                self.assertEqual((unsent, len(self.writes())), (not sent, int(sent)))
                 self.assertEqual(outstanding(profile), (BUY,))
 
     def test_disputed_final_lookup_does_not_repeat_cancellation(self):
