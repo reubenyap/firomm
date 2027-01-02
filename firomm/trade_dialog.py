@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import awake, trade_drafts
+from . import awake, trade_drafts, trade_levels
 from .execution import (
     DAY_MS,
     TradingError,
@@ -251,7 +251,16 @@ class _Suggestions:
     previous: tuple | None = None
 
 
-def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
+def _day_limits(profile, venue, market):
+    """The saved limits that bind at this check, or else those of an earlier day with that day."""
+    policy, day = saved_day(profile, venue=venue)
+    if policy and day != exchange_day(market.server_ms):
+        # Saved limits bind on their own UTC day. Later they only show what changes.
+        return None, (policy, day)
+    return policy, None
+
+
+def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None, level=None):
     cautious = result = "Stopped. Check the exchange for any outstanding orders."
     try:
         if action == "fee" and venue == "Biconomy":
@@ -290,46 +299,67 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             check_saved_stop(profile, market, venue=venue, latch=False)
             if control.is_set():
                 return
+        lookup = action in ("balances_read", "suggest")
+        saved = None
+        if level and not lookup:
+            # A level is sized again from the prices of this signed check. The plan reviewed
+            # is then centred on them, and it is the object the session trades.
+            saved, _ = _day_limits(profile, venue, market)
+            plan = suggest(venue, plan, market, saved, entered=entered, level=level)
         if diagnostic:
             result = diagnose(client, market, control, plan)
             return
-        if action in ("balances_read", "suggest"):
+        if lookup:
             if plan is None or balance_warning(market):
                 result = (None, market)
                 return
-            policy, day = saved_day(profile, venue=venue)
-            previous = None
-            if policy and day != exchange_day(market.server_ms):
-                # Saved limits bind on their own UTC day. Later they only show what changes.
-                previous, policy = (policy, day), None
+            policy, previous = _day_limits(profile, venue, market)
             fields, warning, switches = {}, "", ()
             try:
                 draft = suggest(
-                    venue, plan, market, policy, entered=entered, include_target=action == "suggest"
+                    venue,
+                    plan,
+                    market,
+                    policy,
+                    entered=entered,
+                    include_target=action == "suggest",
+                    level=level,
                 )
                 preview_details(draft, market)  # No journal writes or authorization.
                 fields = {
                     k: getattr(draft, k)
                     for k in field_names(plan)
-                    if (action == "suggest" or k not in _QUOTE_OPTIONS)
+                    # A level sets every field. Otherwise only Suggest fills the quote options,
+                    # and a fixed size leaves the target to the member.
+                    if level
+                    or (action == "suggest" or k not in _QUOTE_OPTIONS)
                     and not (draft.fixed_size and k in ("target_firo", "skew_bp"))
                 }
                 fields.update(vars(draft.limits))
-                switches = ("one_sided",) if draft.one_sided else ()
+                switches = tuple(k for k in ("fixed_size", "one_sided") if getattr(draft, k))
             except (TradingError, ReadError) as exc:
                 if isinstance(exc, IncompleteSuggestion):
                     fields = exc.fields
                 control.depth_limited = isinstance(exc, OrderSizeError) and exc.depth_limited
                 warning = str(exc)
+            # A level's check replaces what its last one left in the form, as Suggest does.
+            refresh = action == "suggest" or bool(level)
             result = (
-                _Suggestions(venue, plan, fields, warning, action == "suggest", switches, previous),
+                _Suggestions(venue, plan, fields, warning, refresh, switches, previous),
                 market,
             )
             control.problem = bool(warning)
             return
         try:
-            summary, tickets, risk = preview_details(plan, market, profile, dashboard=True)
-            detail = (summary, plan, market, tickets, risk)
+            summary, tickets, risk = preview_details(
+                plan, market, profile, dashboard=True, level=bool(level)
+            )
+            terms = ()
+            if level:
+                terms = trade_levels.explain(
+                    plan, market, level, used=risk.used, saved=saved is not None
+                )
+            detail = (summary, plan, market, tickets, risk, terms)
             stage = "preview"
         except BalanceMismatch as exc:
             detail = str(exc)
@@ -431,6 +461,8 @@ class TradeDialog(QDialog):
         self.drafts = trade_drafts.load(profile)
         self._limits_loaded = False
         self._draft_mode = None
+        # The risk level whose settings the form holds. They are the level's, never the draft's.
+        self._draft_level = ""
         self.control = None
         self.order = None
         self.session_cursor = None
@@ -640,13 +672,14 @@ class TradeDialog(QDialog):
         self.balances = action_button("Check balances", lambda: self.begin("balances_read"))
         self.balances.setToolTip(
             "Read free funds and size rules. In Simple, fill blank Provide liquidity settings "
-            "using your chosen cap or 5% of free funds by default. Review before previewing."
+            "using your risk level, or else your chosen cap or 5% of free funds by default. "
+            "Review before previewing."
         )
         guide.addWidget(self.balances)
         self.suggest = QPushButton("Suggest from balances")
         self.suggest.setAutoDefault(False)
         self.suggest.setToolTip(
-            "Use your entered session cap for a range, or start with 5% of free funds. "
+            "Use your risk level or your entered session cap for a range, or start with 5% of free funds. "
             "The default share of the best level is 5%. Keeps your edits and the limits saved today. No orders are sent."
         )
         self.suggest.clicked.connect(lambda: self.begin("suggest"))
@@ -746,6 +779,8 @@ class TradeDialog(QDialog):
         self.setup.budget_changed.connect(self._refresh_draft)
         self.setup.draft_edited.connect(self._draft_edited)
         self.setup.fixed_size.toggled.connect(self._fixed_changed)
+        self.setup.level.currentIndexChanged.connect(self._level_changed)
+        self.setup.simple.toggled.connect(self._level_changed)
         self.setup.budget.apply.clicked.connect(self._fit_suggestions)
         for name, field in self.fields.items():
             field.textEdited.connect(lambda _, key=name: self._manual_entry(key))
@@ -983,6 +1018,11 @@ class TradeDialog(QDialog):
             blocked = self.mode.blockSignals(True)
             self.mode.select(remembered)
             self.mode.blockSignals(blocked)
+        saved = self.drafts.get(venue, {})
+        blocked = self.setup.level.blockSignals(True)
+        self.setup.level.setCurrentIndex(max(0, self.setup.level.findText(saved.get("level", ""))))
+        self.setup.level.blockSignals(blocked)
+        self.fields["depth_usdt"].setText(saved.get("depth_usdt", ""))
         self._limits_loaded = False
         self.session_cursor = None
         self.session_settings = None
@@ -1006,7 +1046,8 @@ class TradeDialog(QDialog):
         except TradingError as exc:
             self._message(str(exc))
             return
-        typed = self.drafts.get(self.venue, {}).get("limits", {})
+        # A level sets the day's limits itself, so limits typed for Custom stay in the draft.
+        typed = {} if self._draft_level else self.drafts.get(self.venue, {}).get("limits", {})
         for name in _LIMITS:
             text = typed.get(name, "")
             if policy and format(getattr(policy, name), "f") != text:
@@ -1040,6 +1081,15 @@ class TradeDialog(QDialog):
             "modes": {**prior["modes"], mode: entries},
             "limits": typed(_LIMITS) if self._limits_loaded else prior["limits"],
         }
+        if self._draft_level:
+            # The form holds the level's settings. What was entered for Custom stays as it was.
+            draft.update(modes=prior["modes"], limits=prior["limits"])
+        for name, text in (
+            ("level", self.setup.level.currentText() if self.setup.level.currentIndex() else ""),
+            ("depth_usdt", self.fields["depth_usdt"].text().strip()),
+        ):
+            if text:
+                draft[name] = text
         # A previous write failure needs a retry even if the form hasn't changed.
         if draft != prior or not self.draft_warning.isHidden():
             self.drafts[self.venue] = draft
@@ -1059,6 +1109,7 @@ class TradeDialog(QDialog):
             or self.setup.isHidden()
             or not self.market.isVisible()
             or self.market.venue != self.venue
+            or self.setup.risk_level()
         ):
             return
         allowed = {"lower", "upper"} if self.mode.currentData() == "Two-sided range" else {"limit"}
@@ -1078,6 +1129,12 @@ class TradeDialog(QDialog):
     def _fixed_changed(self, enabled):
         if enabled:
             self._clear_suggestions({"target_firo", "skew_bp"})
+
+    def _level_changed(self):
+        # A level's settings are its own. Entering or leaving one swaps the draft in the form,
+        # as a change of strategy does.
+        if self.setup.risk_level() != self._draft_level:
+            self._select()
 
     def _draft_edited(self):
         # Applying a quantity is an explicit edit even if the numeric amount
@@ -1126,6 +1183,14 @@ class TradeDialog(QDialog):
                 problems["Strategy"] = exc
         if depth_gap and not problems:
             problems["Strategy"] = FieldError("clip", _DEPTH_HINT)
+        if self.setup.risk_level():
+            # Preview sizes a level from the account itself. Only the amount is entered.
+            problems = {}
+            try:
+                if values["depth_usdt"]:
+                    parse_field("depth_usdt", values["depth_usdt"], mode)
+            except FieldError as exc:
+                problems["Strategy"] = exc
         self.problems = problems
         for index, name in enumerate(("Strategy", "Limits"), 1):
             issue = problems.get(name)
@@ -1187,6 +1252,8 @@ class TradeDialog(QDialog):
         if self.control or self.order or self.invalidated or self.setup.isHidden():
             return
         self._clear_result()
+        # Saved settings are entries of your own, so they load into Custom.
+        self.setup.level.setCurrentIndex(0)
         self.setup.clear_budget()
         self._clear_suggestions()
         self.setup.one_sided.setChecked(False)
@@ -1336,6 +1403,9 @@ class TradeDialog(QDialog):
             if qty
         ]
         summary = []
+        if draft and "fixed_size" in draft.switches:
+            # Before the fields: ticking it retires a target suggested for another size.
+            self.setup.fixed_size.setChecked(True)
         # Update each generated field in place. Clearing the price and fee
         # transiently would invalidate even an unchanged applied budget.
         filled = 0
@@ -1378,7 +1448,14 @@ class TradeDialog(QDialog):
         if not self.control.depth_limited:
             minimum = f"Minimum order {' and '.join(minimums)}   ·   " if minimums else ""
             summary.append(f"{minimum}Size step {number(market.rules.step)} FIRO")
-        if filled:
+        level = self.setup.risk_level()
+        if level and "clip" in fields:
+            each = trade_levels.each_side(fields["clip"], market.bid, market.ask)
+            summary.append(
+                f"{level}: one buy and one sell order of up to {number(fields['clip'])} FIRO "
+                f"each, about {each} USDT. Preview shows today's limits and what you risk."
+            )
+        elif filled:
             summary.append(f"Filled {filled} fields. Review Strategy and Limits.")
         if draft and draft.previous:
             old, day = draft.previous
@@ -1420,14 +1497,20 @@ class TradeDialog(QDialog):
         self._clear_result()
         self._clear_suggestions()
         self._remember()
+        level = self._draft_level
         self._show_mode()
+        if level != self._draft_level:
+            # Limits entered for Custom do not apply to a level, and return after it.
+            self._restore_limits()
 
     def _show_mode(self):
         """Show the chosen strategy with this exchange's last entries for it."""
         self.private_updates.setChecked(False)
         self.setup.fixed_size.setChecked(False)
         mode = self._draft_mode = self.mode.currentData()
-        remembered = self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
+        level = self._draft_level = self.setup.risk_level()
+        # A level starts from a blank form. Its own check fills in every setting.
+        remembered = {} if level else self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
         if remembered is not None:
             for name in field_names(mode):
                 self.fields[name].setText(remembered.get(name, ""))
@@ -1444,6 +1527,8 @@ class TradeDialog(QDialog):
         hint = (
             "One limit order. A marketable price can fill immediately."
             if mode.startswith("Limit")
+            else trade_levels.describe(level)
+            if level
             else "Both sides can fill. Check balances fills blanks in Simple. "
             "0 removes the session cap per side. Order and daily limits still apply."
             if paired
@@ -2066,6 +2151,10 @@ class TradeDialog(QDialog):
             self._key_message(_RECOVERY_ONLY, problem=True)
             return
         self._clear_result()
+        # A risk level sizes its plan inside the signed check, from the prices that check reads.
+        derived = ("balances_read", "suggest", "preview", "test_order")
+        level = self.setup.risk_level() if action in derived else ""
+        entered = None
         try:
             plan = None
             if action == "suggest":
@@ -2082,7 +2171,10 @@ class TradeDialog(QDialog):
                 and self.mode.currentData() == "Two-sided range"
             ):
                 plan = self.mode.currentData()
-            if action in ("preview", "test_order"):
+            if level:
+                plan, amount = self.mode.currentData(), self.fields["depth_usdt"].text().strip()
+                entered = {"depth_usdt": parse_field("depth_usdt", amount, plan)} if amount else {}
+            elif action in ("preview", "test_order"):
                 plan = self.read_plan(test_order=testing)
             entry = self.unlock()
         except (TradingError, VaultError) as exc:
@@ -2092,11 +2184,8 @@ class TradeDialog(QDialog):
             self._key_message(str(exc), problem=True)
             return
         lookup = action in ("balances_read", "suggest")
-        entered = (
-            self._suggestion_inputs(refresh=action == "suggest")
-            if lookup and plan is not None
-            else None
-        )
+        if lookup and plan is not None and not level:
+            entered = self._suggestion_inputs(refresh=action == "suggest")
         self._showing_result = testing or lookup or action == "preview"
         self._set_balances()
         # In recovery-only mode this process still holds the profile, so the paper
@@ -2136,7 +2225,7 @@ class TradeDialog(QDialog):
             Thread(
                 target=_run,
                 args=(self.profile, entry, self.venue, plan, action, self.control, verification),
-                kwargs={"entered": entered},
+                kwargs={"entered": entered, "level": level},
                 name="real-spot",
             ).start()
         except RuntimeError:
@@ -2309,23 +2398,36 @@ class TradeDialog(QDialog):
                         self.confirm_fills.setVisible(bool(self.control.external_ids))
                         self.stop.setText("Stop balance check")
                     else:
-                        summary, self.plan, market, tickets, risk = message
+                        summary, self.plan, market, tickets, risk, terms = message
                         self.stage.setText(
                             "3 / 3   Review" if self.setup.simple.isChecked() else "Review"
                         )
-                        self.whole_session.display(self.plan)
+                        each = terms and trade_levels.each_side(self.plan.clip, market.bid, market.ask)
+                        self.whole_session.display(self.plan, each)
                         self.whole_session.show()
                         self.clock.hide()
                         self.dashboard.review(
-                            self.plan, market, tickets, risk, checked_at=self.control.checked_at
+                            self.plan,
+                            market,
+                            tickets,
+                            risk,
+                            checked_at=self.control.checked_at,
+                            terms=terms,
                         )
                         book = market.display_book(self.plan.venue, time.monotonic())
                         self.checked_market.show_orders(self.plan, book, tickets, review=risk)
                         self._message(summary, title="Order review")
                         consent = f"Starting authorizes real orders on {self.plan.venue} for the whole session."
-                        if self.plan.fixed_size:
+                        if terms:
+                            # Fixed size and no session cap, in the terms that bound a level.
+                            consent += (
+                                f" Each order is about {each} USDT whatever other orders the "
+                                "book shows. After a fill it can be placed again, as far as "
+                                "today's limits allow, until the session ends."
+                            )
+                        if self.plan.fixed_size and not terms:
                             consent += " Fixed size ignores market depth."
-                        if self.plan.unlimited:
+                        if self.plan.unlimited and not terms:
                             consent += " Unlimited session volume."
                         left = (DAY_MS - market.server_ms % DAY_MS) // 60_000
                         if left <= self.plan.minutes:

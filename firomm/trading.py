@@ -8,7 +8,7 @@ from decimal import Decimal as D
 from math import ceil
 from threading import Event
 
-from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade
+from . import biconomy_trade, live_limits, mexc_trade, nonkyc_trade, trade_levels
 from .execution import (
     NONKYC_FEE_ROUNDING,
     REFUSED_CREATE_STATUSES,
@@ -499,9 +499,114 @@ def _size_warning(venue, rules, lines, *, depth, paired):
     return "\n".join(message)
 
 
+def _level_plan(venue, market, limits, depth, name, held, fee_pct):
+    """One order each side worth a stated amount of USDT, with limits sized for the UTC day."""
+    level = trade_levels.LEVELS[name]
+    ceiling = trade_levels.MAX_SIDE_USDT.get(venue)
+    if ceiling is None:
+        raise TradingError(f"Risk levels are not available on {venue}.")
+    if held.normalize().as_tuple().exponent < -12:
+        raise TradingError("The FIRO total exceeds 12 decimal places. Use Custom.")
+    rules, rate = market.rules, fee_pct / 100
+    # Each side keeps at least ten basis points after paying its own fee twice over.
+    width = max(level.width_bp, 2 * fee_pct * 100 + 10)
+    # The session ends once the midpoint has moved this far: the distance and the slack.
+    move = width / BP + max(trade_levels.SLACK_PCT, fee_pct) / 100
+    mid = (market.bid + market.ask) / 2
+    lower = down(mid * (1 - move) * (1 - width / BP), rules.tick)
+    upper = up(mid * (1 + move) * (1 + width / BP), rules.tick)
+    if lower <= 0 or market.bid < lower or market.ask > upper:
+        raise TradingError(
+            f"Other people's best prices, {market.bid:f} to buy and {market.ask:f} to sell, are "
+            f"too far apart for {name} right now. Check again when they are closer."
+        )
+    _, ask = _range_prices(market, lower, upper, width, fee_pct)
+    minimum = _minimum(rules, lower)
+    # Either order is funded on its own: the buy at any price in the range, the sale with a
+    # FIRO fee. A buy that only the price now could fund would end the session with an error
+    # as soon as the price rose.
+    funded = min(market.usdt * ask / (upper * (1 + rate)), market.firo * ask / (1 + rate))
+    typed = depth is not None
+    if not typed:
+        depth = min(ceiling, funded * level.share_pct / 100)
+    elif depth > ceiling:
+        raise TradingError(
+            f"{trade_levels.money(depth)} USDT on each side is above the {ceiling} USDT that "
+            f"Simple keeps on {venue} in this version. Enter {ceiling} or less, or use Custom."
+        )
+    clip = down(depth / ask, rules.step)
+    if clip < minimum:
+        raise TradingError(
+            f"{trade_levels.money(depth)} USDT on each side is below the smallest order {venue} "
+            f"accepts here, about {up(minimum * ask, D('.01')):f} USDT."
+            + (
+                ""
+                if typed
+                else f" That is {level.share_pct}% of your smaller free balance. "
+                "Enter an amount of your own or add funds."
+            )
+        )
+    if clip * upper * (1 + rate) > market.usdt or clip * (1 + rate) > market.firo:
+        raise TradingError(
+            f"Free funds cannot cover {trade_levels.money(depth)} USDT on each side with fees. "
+            f"The most both sides can fund is about {down(funded, D('.01')):f} USDT."
+        )
+    unit = D("1e-12")
+    if limits is None:
+        # One order of inventory each way for the day, the resting pair plus the level's round
+        # trips of order value, and a stop at the level's fall of the FIRO price.
+        limits = live_limits.Limits(
+            down(held - clip * (1 + rate), unit).normalize(),
+            up(held + clip, unit).normalize(),
+            up(2 * clip * upper * (1 + level.round_trips), unit).normalize(),
+            up(level.day_fall_pct / 100 * (held + clip) * market.bid, unit).normalize(),
+        )
+        target = held.normalize()
+    else:
+        # Limits saved today still bind and can only be tightened. Aim for the holdings from
+        # which one order fits each way, which is where a level's first session began.
+        if not limits.min_firo <= held <= limits.max_firo:
+            raise TradingError(
+                "Your FIRO is outside today's limits. They can only be tightened until midnight UTC."
+            )
+        target = down((limits.min_firo + limits.max_firo * (1 + rate)) / (2 + rate), unit).normalize()
+        allowed = down(
+            min(limits.max_firo - target, (target - limits.min_firo) / (1 + rate)), rules.step
+        )
+        if allowed < minimum or typed and clip > allowed:
+            raise TradingError(
+                f"Today's limits allow at most {down(allowed * ask, D('.01')):f} USDT on each "
+                f"side, and the smallest order here is about {up(minimum * ask, D('.01')):f} "
+                "USDT. They were set with today's first order and can only be tightened until "
+                "midnight UTC."
+            )
+        clip = min(clip, allowed)
+    return Plan(
+        venue,
+        "Two-sided range",
+        ZERO,
+        level.minutes,
+        fee_pct,
+        clip=clip,
+        participation=D(5),
+        lower=lower,
+        upper=upper,
+        width=width,
+        limits=limits,
+        max_age=600,
+        target_firo=target,
+        one_sided=True,
+        fixed_size=True,
+    )
+
+
 @accounting_precision
-def suggest(venue, mode, market, limits=None, *, entered=None, include_target=True) -> Plan:
-    """Draft editable settings from one preflight. Preview still checks the day's journal."""
+def suggest(venue, mode, market, limits=None, *, entered=None, include_target=True, level=None) -> Plan:
+    """Draft editable settings from one preflight. Preview still checks the day's journal.
+
+    A risk level takes only `depth_usdt`, the USDT to keep on each side, from the entries.
+    Every other setting is its own. `limits` must then be those saved on this UTC day.
+    """
     held, cash = live_limits._totals(market, Ledger(venue))
     rules = market.rules
     if market.bid % rules.tick or market.ask % rules.tick:
@@ -528,6 +633,10 @@ def suggest(venue, mode, market, limits=None, *, entered=None, include_target=Tr
             f"of {fee_pct:f}%. Review the maximum fee before sizing orders."
         )
     rate = fee_pct / 100
+    if level:
+        if not paired:
+            raise TradingError("Risk levels apply to Provide liquidity only.")
+        return _level_plan(venue, market, limits, entered.get("depth_usdt"), level, held, fee_pct)
     minutes = 5 if manual else 10
     share = entered.get("participation", D(5))
     funds_fraction = D(".05")
@@ -903,21 +1012,25 @@ def preview(plan, market, profile=None):
 
 
 @accounting_precision
-def preview_details(plan, market, profile=None, *, dashboard=False):
-    """Build the text and dashboard from one quote calculation and daily limit check."""
+def preview_details(plan, market, profile=None, *, dashboard=False, level=False):
+    """Build the text and dashboard from one quote calculation and daily limit check.
+
+    The day's limits bound a risk level's session, and its own sentences on the review say so
+    in those terms. They take the place of the two general lines about volume and depth.
+    """
     orders, risk = _checked_quotes(plan, market, _zero(), 0, profile)
     limits = []
-    if plan.unlimited:
+    if plan.unlimited and not level:
         limits.append(
             f"No session volume cap. Up to {plan.clip:f} FIRO per order until time or limits stop trading."
         )
-    elif "buy" in plan.sides:
+    elif "buy" in plan.sides and not plan.unlimited:
         limits.append(
             f"Buy up to {plan.total:f} FIRO, budget {plan.buy_cost(plan.total):f} USDT incl. fees"
         )
     if not plan.unlimited and "sell" in plan.sides:
         limits.append(f"Sell up to {plan.total:f} FIRO")
-    if plan.fixed_size:
+    if plan.fixed_size and not level:
         limits.append("Fixed size ignores best-level depth. Either side can fill independently.")
     if risk:
         limits.append(risk.summary(market.bid))

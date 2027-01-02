@@ -12,7 +12,8 @@ from pathlib import Path
 
 from .execution import TradingError
 from .model import TRADING_VENUES
-from .trade_form import LIMITS, field_names
+from .trade_form import LEVEL, LIMITS, field_names
+from .trade_levels import LEVELS, MAX_SIDE_USDT
 from .venues import local_path
 
 NAME = "real-drafts.json"
@@ -58,6 +59,12 @@ def clean(raw) -> dict:
             if names := _fields(mode):
                 draft["modes"][mode] = _texts(modes[mode], names)
         draft["limits"] = _texts(item.get("limits"), LIMITS)
+        if venue in MAX_SIDE_USDT:
+            # A risk level and its amount, only where chosen. Earlier builds ignore both keys.
+            level = item.get("level")
+            if isinstance(level, str) and level in LEVELS:
+                draft["level"] = level
+            draft.update(_texts(item, LEVEL))
         drafts[venue] = draft
     return drafts
 

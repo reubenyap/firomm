@@ -1228,6 +1228,201 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(target.text(), "49")
         self.clients["NonKYC"].return_value.submit.assert_not_called()
 
+    def test_a_risk_level_fills_the_plan_from_one_amount_and_a_lock_clears_it(self):
+        d, client = self.nonkyc_range(firo=1000)
+        book = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"][
+            "book"
+        ]
+        market = client.preflight.return_value = replace(
+            client.preflight.return_value,
+            bid_qty=D(book["bids"][0]["quantity"]),
+            ask_qty=D(book["asks"][0]["quantity"]),
+            usdt=D(500),
+            total_usdt=D(500),
+        )
+        setup, amount, mode = d.setup, d.fields["depth_usdt"], "Two-sided range"
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        # Without a level, two FIRO at each best price are too little for a share of them.
+        self.assertEqual(d.response_title.text(), "Not enough depth to quote")
+        self.assertFalse(setup.level_limits.isVisible() or amount.isVisible())
+        setup.by_budget.click()
+        setup.level.setCurrentText("Balanced")
+        # The level leaves one entry. It replaces the sizing and pricing inputs and the step.
+        replaced = ("clip", "total", "participation", "lower", "upper", "minutes", "fee_pct")
+        options = (setup.fixed_size, setup.unlimited, setup.by_budget, setup.spread, setup.forward)
+        self.assertFalse(any(w.isVisible() for w in (*options, *(d.fields[k] for k in replaced))))
+        self.assertTrue(amount.isVisible() and d.preview.parentWidget() is setup)
+        self.assertIn("up to 50", setup.labels["depth_usdt"].text())
+        self.assertEqual(amount.placeholderText(), "10% of your smaller balance")
+        self.assertIn("about 1.2% either way", d.hint.text())
+        self.assertFalse(d.problems)
+
+        def check(book, entered):
+            self.unlock(d, d.balances)
+            self.wait(lambda: d.control is None)
+            plan = trading.suggest("NonKYC", mode, book, entered=entered, level="Balanced")
+            # The form holds the whole plan, and both switches that it needs are ticked.
+            self.assertEqual(d.read_plan(), plan)
+            self.assertTrue(setup.fixed_size.isChecked() and setup.one_sided.isChecked())
+
+        # With no amount: a tenth of the smaller free balance, which is the 500 USDT here.
+        check(market, {})
+        self.assertEqual(d.response_title.text(), "Balances checked")
+        self.assertFalse(d.review_fixed.isVisible())
+        self.assertIn(
+            "Balanced: one buy and one sell order of up to 85.3709 FIRO each", d.status.text()
+        )
+        tile = d.dashboard.metrics[0]
+        self.assertEqual((tile.title.text(), tile.value.text()), ("Each side · USDT", "About 48.82"))
+        self.assertIn("85.3709 FIRO per order", tile.note.text())
+        self.assertIn("Balanced risk level", d.dashboard.summary.text())
+        # The day's limits can be read, not typed. The chart cannot move the range either.
+        d.check_buttons["Limits"].click()
+        self.assertTrue(setup.level_limits.isVisible())
+        self.assertTrue(
+            all(d.fields[k].isReadOnly() and d.fields[k].text() for k in trade_dialog._LIMITS)
+        )
+        lower = d.fields["lower"].text()
+        d._set_prices({"lower": "0.5"})
+        self.assertEqual(d.fields["lower"].text(), lower)
+        d.lock_now.click()
+        self.assertFalse(setup.fixed_size.isChecked() or setup.one_sided.isChecked())
+        cleared = ("clip", "target_firo", *trade_dialog._LIMITS)
+        self.assertFalse(any(d.fields[k].text() for k in cleared))
+        # The next check plans the amount entered, around the prices it reads.
+        amount.setText("25")
+        self.assertEqual(tile.value.text(), "25")
+        higher = replace(market, bid=market.bid + D("0.004"), ask=market.ask + D("0.004"))
+        client.preflight.return_value = higher
+        check(higher, {"depth_usdt": D(25)})
+        self.assertNotEqual(d.fields["lower"].text(), lower)
+        # A refused amount is named in money, and no advice points at an input out of sight.
+        amount.setText("51")
+        d.balances.click()
+        self.wait(lambda: d.control is None)
+        self.assertIn("51.00 USDT on each side is above the 50 USDT", d.status.text())
+        self.assertFalse(d.fields["clip"].text() or setup.sizing_note.isVisible())
+
+    def test_a_level_preview_plans_at_its_own_prices_and_is_reviewed_in_the_days_terms(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Active")
+        amount = d.fields["depth_usdt"]
+        # Preview needs no filled form, only an amount that is a number or left blank.
+        self.assertFalse(d.problems or d.fields["clip"].text())
+        amount.setText("ten")
+        self.assertEqual(d.problems["Strategy"].field, "depth_usdt")
+        d.permission.setChecked(True)
+        d.phrase.setText(self.phrase)
+        d.preview.click()
+        self.assertIsNone(d.control)
+        self.assertIs(d.setup.invalid, amount)
+        self.assertIn("Keep on each side (USDT)", d.setup.feedback.text())
+        amount.setText("20")
+        self.unlock(d, d.test_order)
+        self.wait(lambda: d.control is None)
+        self.assertIn("Test accepted for buy 19.6 FIRO", d.status.text())
+        market = replace(client.preflight.return_value, bid=D("1.10"), ask=D("1.12"))
+        client.preflight.return_value = market
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        plan = d.plan
+        level = {"entered": {"depth_usdt": D(20)}, "level": "Active"}
+        self.assertEqual(plan, trading.suggest("MEXC", "Two-sided range", market, **level))
+        self.assertEqual((plan.lower, plan.upper), (D("1.09"), D("1.13")))
+        # The day's terms stand where the general lines on volume and depth stood.
+        terms = d.dashboard.terms
+        shown = (d.consent.text(), d.status.text(), d.dashboard.summary.text())
+        self.assertTrue(terms.isVisible() and not d.dashboard.outlook.isVisible())
+        for general in ("Unlimited session volume", "No session volume cap", "ixed size"):
+            self.assertNotIn(general, " ".join(shown))
+        for part in (
+            "Active: one buy and one sell order of up to 17.8 FIRO each, about 19.76 USDT",
+            "Today's limits: up to 17.8 FIRO more or 17.8178 FIRO less than you hold now",
+            "They are set with today's first order and can then only be tightened",
+            "Loss stop: if this account is worth about 5.97 USDT less",
+            "It ends after 720 min, at midnight UTC, or when the price has moved about",
+            "up to two orders of about 19.76 USDT each stay on MEXC until you cancel them there",
+            "MEXC does not cancel them for you.",
+            "Not prevented in this version: (1) An order fills and the price keeps going",
+            "(2) The price jumps away and comes back. Each fill can be up to",
+        ):
+            self.assertIn(part, terms.text())
+        self.assertIn("Each order is about 19.76 USDT whatever other orders the book shows.", shown[0])
+        self.assertIn("placed again, as far as today's limits allow, until the session ends.", shown[0])
+        summary = d.whole_session
+        self.assertEqual(
+            (summary.cap_title.text(), summary.cap.text()), ("Each side", "About 19.76 USDT")
+        )
+        with patch.object(trade_dialog, "Session") as session:
+            session.return_value.run.return_value = "Session ended."
+            d.start.click()
+            self.wait(lambda: d.control is None)
+            # The session trades the very plan that was reviewed.
+            self.assertIs(session.call_args.args[2], plan)
+        client.submit.assert_not_called()
+
+    def test_a_level_under_limits_saved_today_says_that_its_own_are_not_in_force(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        policy = Limits(D(40), D(60), D(80), D(4))
+        assess(self.profile, policy, market, (), market.fee, commit=True, venue="NonKYC")
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Cautious")
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        self.assertEqual(d.plan.limits, policy)
+        self.assertIn(
+            "They were set with today's first order and can only be tightened until midnight UTC, "
+            "so Cautious's own limits are not in force today.",
+            d.dashboard.terms.text(),
+        )
+        client.submit.assert_not_called()
+
+    def test_a_level_and_its_amount_are_remembered_beside_the_entries_for_custom(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["clip"].setText("3")
+        d.fields["daily_usdt"].setText("60")
+        level, amount = d.setup.level, d.fields["depth_usdt"]
+        level.setCurrentText("Cautious")
+        amount.setText("12")
+        # A level starts from a blank form. What was entered for Custom waits in the draft.
+        self.assertFalse(d.fields["clip"].text() or d.fields["daily_usdt"].text())
+        d.exchange.setCurrentText("Biconomy")
+        self.assertEqual((level.currentText(), amount.text(), level.isVisible()), ("Custom", "", False))
+        d.exchange.setCurrentText("NonKYC")
+        self.assertEqual((level.currentText(), amount.text()), ("Cautious", "12"))
+        d.close()
+        stored = trade_drafts.load(self.profile)["NonKYC"]
+        self.assertEqual((stored["level"], stored["depth_usdt"]), ("Cautious", "12"))
+        self.assertEqual(
+            (stored["modes"]["Two-sided range"], stored["limits"]),
+            ({"clip": "3"}, {"daily_usdt": "60"}),
+        )
+        d = self.dialog("NonKYC")
+        level, amount = d.setup.level, d.fields["depth_usdt"]
+        self.assertEqual((d.setup.risk_level(), amount.text()), ("Cautious", "12"))
+        # Advanced keeps today's whole path with the entries for Custom. So does Custom.
+        for leave, back in (
+            (d.setup.advanced.click, d.setup.simple.click),
+            (lambda: level.setCurrentIndex(0), lambda: level.setCurrentIndex(1)),
+        ):
+            leave()
+            self.assertEqual((d.fields["clip"].text(), d.fields["daily_usdt"].text()), ("3", "60"))
+            self.assertTrue(d.fields["clip"].isVisible() and not amount.isVisible())
+            back()
+            self.assertFalse(d.fields["clip"].text() or d.fields["daily_usdt"].text())
+        # Saved settings are entries of one's own, so loading or clearing them ends the level.
+        d.apply_preset("clear")
+        self.assertEqual((level.currentText(), amount.text()), ("Custom", ""))
+        self.assertNotIn("NonKYC", trade_drafts.load(self.profile))
+        for factory in self.clients.values():
+            factory.assert_not_called()
+
     def test_edited_spread_updates_the_budget_minimum_without_an_exchange_call(self):
         d, client = self.nonkyc_range()
         d.setup.fixed_size.click()
