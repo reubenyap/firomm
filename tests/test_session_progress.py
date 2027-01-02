@@ -9,7 +9,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from firomm import live_limits, trading
-from firomm.execution import TradingError, outstanding
+from firomm.execution import BookRejected, TradingError, outstanding
 from firomm.vault import Entry
 from tests.test_trading import BOOK, MANUAL, RANGE, fills, price_book, report
 
@@ -182,6 +182,28 @@ class SessionProgressTests(unittest.TestCase):
         self.assertFalse(outstanding(self.profile))
         with self.assertRaisesRegex(TradingError, "Daily loss stop"):
             trading.preview(plan, BOOK, self.profile)
+
+    def test_last_snapshot_carries_the_bid_and_time_of_the_valuation_that_ended_the_session(self):
+        low = replace(BOOK, bid=D("0.44"), ask=D("0.4402"))
+        refused = BookRejected("No external ask after excluding our orders.", low.bid)
+        for plan, read, script, published in (
+            # A price check while the order rests, twelve seconds after the account check.
+            (MANUAL, "prices", [price_book("0.44", "0.45")], low.bid),
+            # A book the client refused is never published, yet the stop is measured at its bid.
+            (MANUAL, "prices", [refused], BOOK.bid),
+            # An account check while both quotes rest.
+            (replace(RANGE, venue="MEXC"), "preflight", [BOOK, BOOK, low], low.bid),
+        ):
+            with self.subTest(read=read, published=published):
+                self.profile = Path(self.enterContext(TemporaryDirectory()))
+                self.now, self.updates = 10, []
+                getattr(self.client, read).side_effect = script
+                with self.assertRaisesRegex(TradingError, "Daily loss stop"):
+                    self.run_plan(plan)
+                self.assertFalse(outstanding(self.profile))
+                last = self.updates[-1]
+                self.assertEqual((last.mark, last.mark_at), (low.bid, 22))
+                self.assertEqual(last.book.bids[0][0], published)
 
     def test_unrelated_book_stops_the_session_and_cancels_without_publishing_it(self):
         self.client.prices.return_value = price_book(venue="NonKYC")

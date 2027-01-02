@@ -193,6 +193,7 @@ class _Control:
         self.deadline = None
         self.session_cursor = None
         self.session_error = False
+        self.ended_at = None
         self.problem = False
         self.interrupted = False
         self.external_ids = ()
@@ -276,12 +277,12 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             raise TradingError("Unsupported trading action.")
         client = CLIENTS[venue](entry, control)
         market = setup_preflight(venue, client, control)
-        # Only a successful preflight reaches here. A stop racing that return
-        # must not erase a measured loss. An ongoing preview checks it in assess.
+        # Only a successful preflight reaches here. These checks refuse at the daily loss
+        # stop without saving it: only a session locks the day. A preview checks in assess.
         if action != "preview" or control.is_set():
             if control.worker_failed.is_set():
                 return
-            check_saved_stop(profile, market, venue=venue)
+            check_saved_stop(profile, market, venue=venue, latch=False)
             if control.is_set():
                 return
         if diagnostic:
@@ -368,6 +369,7 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                         on_update=control.update,
                     ).run()
                 finally:
+                    control.ended_at = time.monotonic()
                     release()
                 control.session_error = False
                 return
@@ -684,7 +686,8 @@ class TradeDialog(QDialog):
         )
         for check in (self.balances, self.suggest, self.test_mexc, self.test_order):
             check.setToolTip(
-                check.toolTip() + "\nThis check can trigger a saved daily loss stop until midnight UTC."
+                check.toolTip() + "\nThis check tells you when the account is at or below a saved "
+                "daily loss stop. Only a running session locks the day."
             )
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))
@@ -1477,6 +1480,9 @@ class TradeDialog(QDialog):
             and self.held.unlocked
         )
         session_error = self.control is not None and self.control.session_error
+        # Sleep, a stalled window or a paper desk failure withholds the valuation. An error does not.
+        interrupted = session_error and self.control.interrupted
+        ended_at = self.control.ended_at if self.control else None
         if self.control and self.control.session_cursor is not None:
             self.session_cursor = self.control.session_cursor
             self._remember()
@@ -1591,7 +1597,8 @@ class TradeDialog(QDialog):
                     tuple(record.order for record in records),
                     session=self.session_cursor is not None,
                     records=records,
-                    interrupted=session_error,
+                    interrupted=interrupted,
+                    ended=ended_at,
                 )
                 if self.session_settings and self.session_cursor is not None:
                     try:

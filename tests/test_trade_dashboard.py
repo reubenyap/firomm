@@ -205,6 +205,16 @@ class SessionResults(unittest.TestCase):
         self.assertIn("1 unsent or rejected", self.dash.sides["sell"].note.text())
         self.assertIn("0.004 FIRO, 0.003 USDT", self.dash.summary.text())
 
+    def test_receipt_values_at_the_session_mark_and_gives_its_age_once_it_is_not_fresh(self):
+        # The published book is from the check before. The session last valued at 0.48.
+        update = replace(self.update, mark=D(".48"), mark_at=30)
+        for ended, age in ((89, ""), (215, ", checked 185s before the session ended")):
+            self.dash.running(self.plan, update)
+            self.finish(self.record("buy", (), 4), ended=ended)
+            self.assertEqual(self.values(), ["0", "0", "-2.2"])
+            heading = self.dash.performance_heading.text()
+            self.assertTrue(heading.endswith("Last bid 0.48 USDT" + age), heading)
+
     def test_disputed_or_unknown_quantity_cannot_report_zero_profit(self):
         for status in ("Disputed fill", "Unknown", "Check status"):
             self.dash.running(

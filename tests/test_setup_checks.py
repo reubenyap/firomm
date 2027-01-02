@@ -1,4 +1,4 @@
-"""A setup read can trip an existing stop but cannot adopt new operator limits."""
+"""A setup read refuses at an existing stop but cannot lock the day or adopt new operator limits."""
 
 import os
 import sqlite3
@@ -21,6 +21,10 @@ from firomm.vault import Entry
 from tests.test_trading import BOOK, LIMITS, MANUAL
 
 DIP = replace(BOOK, bid=D("0.44"), ask=D("0.4402"))
+AT_STOP = (
+    "Daily loss stop: at a bid of 0.44 USDT the account value is at or below today's limit, "
+    "so no order can be placed now. Only a running session locks the day."
+)
 
 
 class SetupChecks(unittest.TestCase):
@@ -55,7 +59,7 @@ class SetupChecks(unittest.TestCase):
         self.assertTrue(control.events.empty())
         return result, client
 
-    def test_stopping_at_preflight_return_keeps_a_measured_loss_without_arming(self):
+    def test_stopping_at_preflight_return_reports_the_stop_without_arming_or_locking(self):
         for venue in TRADING_VENUES:
             actions = ["balances_read", "preview", "suggest"]
             if venue == "MEXC":
@@ -64,16 +68,19 @@ class SetupChecks(unittest.TestCase):
                 with self.subTest(venue=venue, action=action), TemporaryDirectory() as folder:
                     profile = Path(folder)
                     live_limits.assess(profile, LIMITS, BOOK, (), BOOK.fee, commit=True, venue=venue)
+                    journal = profile / "real-orders.sqlite"
+                    before = journal.read_bytes()
                     with patch.object(trade_dialog, "preview_details") as preview:
-                        _, client = self.run_check(
+                        result, client = self.run_check(
                             profile, venue, action, DIP, on_read=lambda c: c.set()
                         )
                     preview.assert_not_called()
                     client.test_order.assert_not_called()
                     self.assertIsNone(pending(profile))
-                    self.assertEqual(live_limits.saved(profile, venue), LIMITS)
-                    with self.assertRaisesRegex(TradingError, "Daily loss stop"):
-                        trading.preview(replace(MANUAL, venue=venue), BOOK, profile)
+                    self.assertEqual(result, AT_STOP)
+                    # Nothing was saved, so the same UTC day is open once the bid is back.
+                    self.assertEqual(journal.read_bytes(), before)
+                    trading.preview(replace(MANUAL, venue=venue), BOOK, profile)
 
     def test_interrupted_read_cannot_adopt_settings_or_expose_account_data(self):
         with TemporaryDirectory() as folder:
@@ -114,7 +121,7 @@ class SetupChecks(unittest.TestCase):
                 check.assert_not_called()
                 trading.preview(MANUAL, BOOK, profile)
 
-    def test_breach_survives_rebound_after_any_authenticated_setup_check(self):
+    def test_any_authenticated_setup_check_refuses_at_the_stop_and_only_a_session_locks_it(self):
         for venue in TRADING_VENUES:
             checks = ["balances_read", "suggest"]
             if venue == "MEXC":
@@ -124,15 +131,20 @@ class SetupChecks(unittest.TestCase):
                     profile = Path(folder)
                     plan = replace(MANUAL, venue=venue)
                     live_limits.assess(profile, LIMITS, BOOK, (), BOOK.fee, commit=True, venue=venue)
+                    journal = profile / "real-orders.sqlite"
+                    before = journal.read_bytes()
                     result, client = self.run_check(profile, venue, action, DIP)
-                    self.assertIn("Daily loss stop", result)
+                    self.assertEqual(result, AT_STOP)
                     client.test_order.assert_not_called()
-                    self.assertEqual(live_limits.saved(profile, venue), LIMITS)
                     self.assertIsNone(pending(profile))
-                    with self.assertRaisesRegex(TradingError, "Daily loss stop"):
-                        trading.preview(plan, BOOK, Path(folder))
-                    tomorrow = replace(BOOK, server_ms=BOOK.server_ms + live_limits.DAY_MS)
-                    self.assertIn("Limit buy", trading.preview(plan, tomorrow, profile))
+                    # Nothing was saved, so the same UTC day is open once the bid is back.
+                    self.assertEqual(journal.read_bytes(), before)
+                    self.assertIn("Limit buy", trading.preview(plan, BOOK, profile))
+                    # A session's own check locks the day. The setup check then reports it as before.
+                    with self.assertRaisesRegex(TradingError, "wait until the next UTC day") as locked:
+                        live_limits.assess(profile, LIMITS, DIP, (), BOOK.fee, commit=True, venue=venue)
+                    result, _ = self.run_check(profile, venue, action, BOOK)
+                    self.assertEqual(result, str(locked.exception))
 
     def test_no_policy_or_new_day_does_not_set_a_baseline_or_confirm_transfers(self):
         with TemporaryDirectory() as folder:
@@ -150,16 +162,15 @@ class SetupChecks(unittest.TestCase):
                 trading.preview(MANUAL, tomorrow, profile)
             self.assertIn("Limit buy", trading.preview(MANUAL, BOOK, profile))
 
-    def test_only_the_same_venue_can_trip_the_stop_and_missing_totals_cannot_hide_it(self):
+    def test_only_the_same_venue_meets_the_stop_and_missing_totals_cannot_hide_it(self):
         with TemporaryDirectory() as folder:
             profile = Path(folder)
             live_limits.assess(profile, LIMITS, BOOK, (), BOOK.fee, commit=True)
-            self.run_check(profile, "NonKYC", "balances_read", DIP)
-            trading.preview(MANUAL, BOOK, profile)
+            result, _ = self.run_check(profile, "NonKYC", "balances_read", DIP)
+            self.assertEqual(result, (None, DIP))
             result, _ = self.run_check(profile, "MEXC", "test", replace(DIP, total_firo=None))
-            self.assertIn("Daily loss stop", result)
-            with self.assertRaisesRegex(TradingError, "Daily loss stop"):
-                trading.preview(MANUAL, BOOK, profile)
+            self.assertEqual(result, AT_STOP)
+            trading.preview(MANUAL, BOOK, profile)
 
     def test_setup_does_not_consume_a_deferred_mark_or_adopt_draft_values(self):
         with TemporaryDirectory() as folder:

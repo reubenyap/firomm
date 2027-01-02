@@ -275,12 +275,17 @@ class TradingStatusTests(unittest.TestCase):
         self.assertIn("Desktop interrupted", result)
         self.assertIn("Check open orders", result)
         d.control = control
+        for stage, update in list(control.events.queue):
+            if stage == "snapshot":
+                d.dashboard.running(RANGE, update)
         d.reset(result)
         return d
 
     def test_interrupted_session_keeps_the_warning_above_the_receipt(self):
         d = self.interrupted_query()
         self.assertFalse(outstanding(self.harness.profile))
+        # The monitor valued the session while it ran. After an interruption the receipt does not.
+        self.assertEqual([t.value.text() for t in d.dashboard.results], ["0", "—", "—"])
         self.assertIn("Session needs review", d.operation_status.heading.text())
         self.assertIn("Desktop interrupted", d.operation_status.detail.text())
         self.assertIn("Check open orders", d.operation_status.detail.text())

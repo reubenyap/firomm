@@ -272,6 +272,11 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_id
 
 
 _STOP = "Daily loss stop. Check {venue} orders and wait until the next UTC day."
+# A setup check or a preview met the stop. It saves nothing, so the day stays open.
+_AT_STOP = (
+    "Daily loss stop: at a bid of {bid:f} USDT the account value is at or below today's limit, "
+    "so no order can be placed now. Only a running session locks the day."
+)
 
 
 class WorkingOrderRisk(TradingError):
@@ -376,11 +381,12 @@ class Exposure:
         )
 
 
-def _saved_day(db, ledger, row, bid, *, consume_pending=False):
+def _saved_day(db, ledger, row, bid, *, consume_pending=False, latch=True):
     """Value settled holdings before accepting any new policy or order.
 
-    A diagnostic may trip the saved stop. It cannot consume a deferred mark,
-    reset the opening balance or change the operator's limits.
+    Only a session saves the stop. A setup check or a preview refuses at it with
+    latch=False and writes nothing. Neither can consume a deferred mark, reset the
+    opening balance or change the operator's limits.
     """
     if row["stopped"] == 2:
         raise TradingError(
@@ -406,6 +412,8 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
             db.execute(f"UPDATE {ledger.days} SET pending_bid=NULL WHERE day=?", (day,))
     # Missing or lagging account totals must not hide a loss on settled holdings.
     if usdt + firo * bid <= opening - prior.loss_usdt:
+        if not latch:
+            raise TradingError(_AT_STOP.format(bid=bid))
         db.execute(f"UPDATE {ledger.days} SET stopped=1 WHERE day=?", (day,))
         # Persist the stop before raising. No proposed limit has been written.
         db.commit()
@@ -414,8 +422,8 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
 
 
 @accounting_precision
-def check_saved_stop(profile, market, *, venue):
-    """Apply an authenticated setup check to an existing UTC day only."""
+def check_saved_stop(profile, market, *, venue, latch=True):
+    """Apply an authenticated check to an existing UTC day only. A setup check never latches."""
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
     with _journal(profile) as db:
@@ -425,12 +433,12 @@ def check_saved_stop(profile, market, *, venue):
         _check_day(db, ledger, day)
         row = _last(db, ledger)
         if row and row["day"] == day:
-            _saved_day(db, ledger, row, market.bid)
+            _saved_day(db, ledger, row, market.bid, latch=latch)
 
 
 @accounting_precision
-def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC"):
-    """Only confirmed sessions may set a daily baseline or change limits."""
+def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC", latch=True):
+    """Only confirmed sessions may set a daily baseline, change limits or latch the stop."""
     if any(ticket.venue != venue for ticket in orders):
         raise TradingError("Unexpected venue for the daily limits.")
     if not isinstance(limits, Limits):
@@ -451,7 +459,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
             opening = usdt + firo * market.bid
         else:
             prior, opening, firo, usdt, used = _saved_day(
-                db, ledger, row, market.bid, consume_pending=True
+                db, ledger, row, market.bid, consume_pending=latch, latch=latch
             )
             after = row["after_fill"]
             if _totals(market, ledger) != (firo, usdt):
@@ -461,6 +469,9 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
             if not limits.tighter_than(prior):
                 raise TradingError(f"{ledger.venue} limits can only be tightened until midnight UTC.")
         exposure = Exposure(day, limits, opening, firo, usdt, used, orders, rate, venue)
+        if not latch and exposure.equity(market.bid) <= opening - limits.loss_usdt:
+            # A preview meets its own tighter stop. The check below would tell it to wait a day.
+            raise TradingError(_AT_STOP.format(bid=market.bid))
         # Never lock in a proposed policy which the order cannot satisfy.
         exposure.check(market.bid)
         if commit:

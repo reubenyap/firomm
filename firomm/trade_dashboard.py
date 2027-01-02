@@ -33,6 +33,11 @@ def duration(seconds):
     return f"{mins:02}:{secs:02}"
 
 
+# A session values the account about every 12 s. A receipt whose last bid is older than
+# this when the session ended, as after long cancellation retries, says how old it was.
+_STALE_BID = 60
+
+
 class SessionSummary(QFrame):
     """The entire authorization, independent of the first orders and any later draft edits."""
 
@@ -334,7 +339,7 @@ class TradeDashboard(QWidget):
         self.breakdown.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.addWidget(self.breakdown)
         self.stats = SessionPerformance()
-        self.start = self.bid = None
+        self.start = self.bid = self.bid_at = None
         self.reset("")
 
     def set_balances(self, market, now=None):
@@ -613,7 +618,7 @@ class TradeDashboard(QWidget):
         self.summary.setText("\n".join(lines))
 
     @accounting_precision
-    def _results(self, p, *, live=False, pending=False):
+    def _results(self, p, *, live=False, pending=False, bid_age=None):
         self.performance_heading.show()
         if p is None:
             self.performance_heading.setText("Session performance unavailable")
@@ -629,6 +634,8 @@ class TradeDashboard(QWidget):
         priced = not pending and p.equity_change is not None
         if priced:
             heading += f"   ·   Last bid {number(self.bid)} USDT"
+            if bid_age is not None and bid_age >= _STALE_BID:
+                heading += f", checked {int(bid_age)}s before the session ended"
         elif pending:
             heading += "   ·   Settlement pending"
         self.performance_heading.setText(heading)
@@ -709,6 +716,11 @@ class TradeDashboard(QWidget):
             self.bid = self.book_at = None
             self.quote_map.clear()
             self.summary.clear()
+        if update.mark is not None:
+            # Value at the bid the session itself last valued at. A book the range guard
+            # refused never arrives above, and its bid is the one that ended the session.
+            self.bid = update.mark
+        self.bid_at = update.mark_at
         # A paced strategy can wait through several account checks before its
         # first reservation. Only then are balances and the daily policy fixed.
         if self.start is None and update.active:
@@ -774,8 +786,12 @@ class TradeDashboard(QWidget):
         )
 
     @accounting_precision
-    def finished(self, rows, *, session, records=(), interrupted=False):
-        """Show the reconciled receipt and return its verified bid for History."""
+    def finished(self, rows, *, session, records=(), interrupted=False, ended=None):
+        """Show the reconciled receipt and return its verified bid for History.
+
+        interrupted means sleep, a stalled window or a paper desk failure, after which the
+        last bid can be hours old. A session that an error ended keeps its valuation.
+        """
         self.reset("Session receipt" if session else "Order check complete")
         for side, tile in self.sides.items():
             orders = [r for r in rows if r.side == side]
@@ -813,5 +829,5 @@ class TradeDashboard(QWidget):
         start = None if interrupted else self.start
         p = performance(records, start=start, bid=self.bid) if len(records) == len(rows) else None
         self.summary.setText(receipt(rows, p))
-        self._results(p)
+        self._results(p, bid_age=None if None in (ended, self.bid_at) else ended - self.bid_at)
         return self.bid if p is not None and p.vs_hold is not None else None

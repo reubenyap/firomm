@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QScrollAr
 
 from firomm import mexc_feed, nonkyc_feed, trade_dialog, trade_drafts, trade_presets, trading
 from firomm.execution import (
+    BookRejected,
     Fill,
     Market,
     Report,
@@ -673,11 +674,11 @@ class TradeDialogTests(unittest.TestCase):
             d.status.text(),
         )
         self.assertIsNone(pending(self.profile))
-        self.assertEqual(d.dashboard.results[0].value.text(), "10.1")
-        self.assertEqual(d.dashboard.results[2].value.text(), "—")
+        # Every order is verified closed, so the error leaves the receipt its valuation.
+        self.assertEqual([t.value.text() for t in d.dashboard.results], ["10.1", "-0.11", "-0.11"])
         history = trade_dialog.TradeHistory(None, self.profile, d.venue)
         history.session.setCurrentIndex(1)
-        self.assertIn("P&L vs holding unavailable", history.session_summary.text())
+        self.assertIn("P&L vs holding -0.11 USDT at last bid 1 USDT", history.session_summary.text())
         history.close()
 
     def test_private_throttle_alerts_even_with_end_alerts_disabled(self):
@@ -685,6 +686,65 @@ class TradeDialogTests(unittest.TestCase):
 
     def test_private_throttle_takes_priority_over_end_alerts(self):
         self.check_throttle_alert(True)
+
+    def test_receipt_after_a_loss_stop_or_a_range_exit_is_valued_at_the_bid_that_ended_it(self):
+        # Each session buys 5 FIRO at 0.99 while the bid is 1: a gain of 0.04505 USDT at that
+        # bid. The check before the ask then meets a lower bid, which ends the session.
+        refused = BookRejected("Range crossed or uncertain. Stopping both quotes.", D("0.95"))
+        for venue, bid, ending, holding, account in (
+            # The loss stop values the account at the bid of a book the monitor also gets.
+            ("MEXC", "0.9", "Daily loss stop", "-0.45495", "-5.45495"),
+            # The range guard refuses its book, which never reaches the monitor.
+            ("NonKYC", "0.95", "Range crossed", "-0.20495", "-2.70495"),
+        ):
+            with self.subTest(ending=ending):
+                d = self.dialog(venue)
+                client = self.clients[venue].return_value
+                market = client.preflight.return_value
+                fallen = replace(market, bid=D(bid), ask=D(bid) + D("0.02"))
+                client.submit.return_value = Report("bid1", D(5), True, "FILLED", D("4.95"))
+                client.fills.return_value = (
+                    Fill("trade1", EPOCH, D("0.99"), D(5), D("4.95"), D("0.00495"), "USDT", True),
+                )
+                self.preview(d, "Two-sided range")
+                client.preflight.side_effect = [market, fallen if venue == "MEXC" else refused]
+                d.start.click()
+                self.wait(lambda d=d: d.control is None)
+                self.assertIn(ending, d.status.text())
+                self.assertIsNone(pending(self.profile))
+                client.submit.assert_called_once()
+                results = [tile.value.text() for tile in d.dashboard.results]
+                self.assertEqual(results, ["4.95", holding, account])
+                self.assertTrue(d.dashboard.performance_heading.text().endswith(f"Last bid {bid} USDT"))
+                history = trade_dialog.TradeHistory(None, self.profile, venue)
+                history.session.setCurrentIndex(1)
+                summary = history.session_summary.text()
+                self.assertIn(f"P&L vs holding {holding} USDT at last bid {bid} USDT", summary)
+                history.close()
+                d.close()
+
+    def test_receipt_gives_the_age_of_a_bid_checked_long_before_the_session_ended(self):
+        d = self.dialog()
+        client = self.clients["MEXC"].return_value
+        client.submit.return_value = Report("bid1", D(10), True, "FILLED", D("10.1"))
+        client.fills.return_value = (
+            Fill("trade1", EPOCH, D("1.01"), D(10), D("10.1"), D("0.01"), "USDT", False),
+        )
+        self.preview(d)
+        control = d.control
+        # Hold the monitor back until the session thread has ended and recorded when.
+        d.timer.stop()
+        d.start.click()
+        events = control.events.queue
+        self.wait(lambda: len(events) and events[-1][0] == "done")
+        valued = [update.mark_at for stage, update in events if stage == "snapshot"][-1]
+        self.assertTrue(0 <= control.ended_at - valued < 5)
+        # As if verifying closure had then taken three more minutes.
+        control.ended_at = valued + 185.5
+        d.timer.start()
+        self.wait(lambda: d.control is None)
+        heading = d.dashboard.performance_heading.text()
+        self.assertTrue(heading.endswith("Last bid 1 USDT, checked 185s before the session ended"))
 
     def test_grouping_failure_does_not_obscure_the_journal_or_receipt(self):
         d = self.dialog()

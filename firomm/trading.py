@@ -849,6 +849,8 @@ def _wait_reason(plan, market, filled, elapsed):
 
 def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=None, initial=True):
     check_limits = profile is not None
+    # Only a confirmed session locks the day at the loss stop. A preview refuses and saves nothing.
+    latch = session_client is not None
     try:
         orders = checked = plan.quotes(market, filled, elapsed)
         if initial and not orders:
@@ -871,7 +873,9 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=No
     except (TradingError, ReadError):
         # A rejected proposal must not hide a measured daily loss.
         if check_limits:
-            live_limits.assess(profile, plan.limits, market, (), plan.fee_pct / 100, venue=plan.venue)
+            live_limits.assess(
+                profile, plan.limits, market, (), plan.fee_pct / 100, venue=plan.venue, latch=latch
+            )
         raise
     risk = None
     if check_limits:
@@ -885,6 +889,7 @@ def _checked_quotes(plan, market, filled, elapsed, profile, *, session_client=No
             plan.fee_pct / 100,
             commit=session_client is not None and bool(orders),
             venue=plan.venue,
+            latch=latch,
         )
         if not orders:
             risk = replace(risk, orders=())
@@ -1303,6 +1308,10 @@ class SessionUpdate:
     closed: tuple[tuple[Ticket, Report], ...] = ()
     reconciling: tuple[str, ...] = ()
     cancel_unsent: tuple[str, ...] = ()
+    # The bid at which the session last valued the account, and when in monotonic seconds.
+    # A refused book is never published as the book above, yet its bid can end the session.
+    mark: D | None = None
+    mark_at: float | None = None
 
     @property
     def verified_orders(self):
@@ -1374,6 +1383,7 @@ class Session:
         self.started = None
         self.quote_until = None
         self.deferred_bid = None
+        self._valued = None, None  # The bid of the last valuation and its time, for the receipt.
         self.rules = None
         self.stream = None
         self._market_client = None
@@ -1436,6 +1446,8 @@ class Session:
             closed=tuple(closed),
             reconciling=tuple(t.side for t, _ in self.reports) if self._phase == "Reconciling" else (),
             cancel_unsent=tuple(self._skipped_cancels),
+            mark=self._valued[0],
+            mark_at=self._valued[1],
         )
         try:
             self.on_update(update)
@@ -1827,6 +1839,7 @@ class Session:
         # Reuse the external levels already fetched for the risk check. Neither
         # order notifications nor a price-only poll refresh the account clock.
         self._book = book
+        self._valued = book.bids[0][0], time.monotonic()
         self._check_exposure(book.bids[0][0])
         if self.plan.paired and not self.plan.lower <= book.mid <= self.plan.upper:
             raise TradingError("Range crossed. Stopping both quotes.")
@@ -1887,6 +1900,7 @@ class Session:
         self._publish(phase="Checking", reason="Checking balances, prices and existing orders.")
         start = time.monotonic()
         market = client.preflight(**kwargs)
+        self._valued = market.bid, start
         day = live_limits.exchange_day(market.server_ms)
         if self.day is not None and self.day != day:
             raise TradingError(
@@ -2139,6 +2153,7 @@ class Session:
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
+                self._valued = exc.bid, time.monotonic()
                 if self.exposure and self.active:
                     # Check any observed balance now and the final position
                     # again after cancellation.

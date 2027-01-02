@@ -189,6 +189,9 @@ class VenueRecoveryTests(unittest.TestCase):
                 lower = replace(BOOK, bid=D(".4"), ask=D(".4001"), total_usdt=D("100.01"))
                 with self.assertRaisesRegex(TradingError, "Daily loss"):
                     trading.preview(replace(RANGE, venue=venue), lower, self.profile)
+                # The preview saved nothing. A session's check at the same balances locks the day.
+                with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    self.assess(venue, lower)
                 with self.assertRaisesRegex(TradingError, "Daily loss"):
                     self.assess(venue)
 
