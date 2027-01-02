@@ -20,10 +20,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import UNVERIFIED_STATUSES
+from .execution import OPERATOR_SETTLED, UNVERIFIED_STATUSES
 from .risk import accounting_precision
 from .theme import color, number_font, restyle
 from .trade_form import FieldError, parse_field
+from .trade_levels import each_side
 from .trade_performance import SessionPerformance, fees_priced, performance
 from .trade_setup import button, estimate, label, number, signed_estimate
 
@@ -31,6 +32,11 @@ from .trade_setup import button, estimate, label, number, signed_estimate
 def duration(seconds):
     mins, secs = divmod(max(0, ceil(seconds)), 60)
     return f"{mins:02}:{secs:02}"
+
+
+# A session values the account about every 12 s. A receipt whose last bid is older than
+# this when the session ended, as after long cancellation retries, says how old it was.
+_STALE_BID = 60
 
 
 class SessionSummary(QFrame):
@@ -65,11 +71,15 @@ class SessionSummary(QFrame):
             item.setFont(number_font(item))
 
     @accounting_precision
-    def display(self, plan):
+    def display(self, plan, each=""):
+        """`each` is the most one order of a risk level is worth, in USDT, in place of a cap."""
         buy = "buy" in plan.sides
         self.venue.setText(f"{plan.venue} · {plan.mode}")
         self.cap_title.setText("Cap per side" if plan.paired else "Buy cap" if buy else "Sell cap")
         self.cap.setText("Unlimited" if plan.unlimited else f"{number(plan.total)} FIRO")
+        if each:
+            self.cap_title.setText("Each side")
+            self.cap.setText(f"Up to {each} USDT")
         if plan.unlimited:
             self.amount_title.setText("Max per order")
             self.amount.setText(f"{number(plan.clip)} FIRO")
@@ -323,6 +333,10 @@ class TradeDashboard(QWidget):
         box.addWidget(self.quote_timing)
         self.outlook = label(style="subhead", wrap=True)
         box.addWidget(self.outlook)
+        # A risk level's own sentences about its session, right below its first orders.
+        self.terms = label(wrap=True)
+        self.terms.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.addWidget(self.terms)
         self.performance_heading = label(style="subhead", wrap=True)
         box.addWidget(self.performance_heading)
         self.results = tiles(box, 3)
@@ -334,7 +348,7 @@ class TradeDashboard(QWidget):
         self.breakdown.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.addWidget(self.breakdown)
         self.stats = SessionPerformance()
-        self.start = self.bid = None
+        self.start = self.bid = self.bid_at = None
         self.reset("")
 
     def set_balances(self, market, now=None):
@@ -378,6 +392,7 @@ class TradeDashboard(QWidget):
         self.quote_timing.hide()
         self.summary.clear()
         self.outlook.hide()
+        self.terms.hide()
         self.performance_heading.hide()
         self.breakdown.hide()
         for tile in (*self.metrics, *self.sides.values(), *self.results):
@@ -416,6 +431,15 @@ class TradeDashboard(QWidget):
             if clip
             else "",
         )
+        if setup.risk_level():
+            # What a level keeps on each side: the amount entered, or what its check came to.
+            touch = setup.budget.touch
+            each = read("depth_usdt")
+            self.metrics[0].display(
+                "Each side · USDT",
+                f"About {each_side(clip, *touch)}" if clip and touch and not each else number(each),
+                f"{number(clip)} FIRO per order at the last check" if clip else "",
+            )
         self.metrics[1].display(
             ("Max buy · USDT" if buy else "Sale at floor · USDT") + (" per order" if unlimited else ""),
             number(gross),
@@ -574,7 +598,8 @@ class TradeDashboard(QWidget):
         self.quote_timing.setText("   ·   ".join(timing))
         self.quote_timing.setVisible(bool(timing))
 
-    def review(self, plan, market, tickets, risk, *, checked_at=None):
+    def review(self, plan, market, tickets, risk, *, checked_at=None, terms=()):
+        """`terms` are a risk level's own sentences. They replace the general session lines."""
         self.stats = SessionPerformance()
         self.start = self.bid = None
         self.reset("First proposed orders" if tickets else "No immediate order proposed")
@@ -583,7 +608,9 @@ class TradeDashboard(QWidget):
         self.tick(now)
         self.quote_map.display(market.bid, market.ask, tickets, proposed=True)
         self._orders(plan, tickets)
-        if plan.unlimited and tickets:
+        self.terms.setText("\n".join(terms))
+        self.terms.setVisible(bool(terms))
+        if plan.unlimited and tickets and not terms:
             self.outlook.setText(plan.next_cycle_estimate(market, risk))
             self.outlook.show()
         self._account(market, risk.used, plan)
@@ -598,7 +625,7 @@ class TradeDashboard(QWidget):
         lines = [f"{price}   /   Fee ceiling {number(plan.fee_pct)}%"]
         if not tickets:
             lines.append("If you confirm, this session can place orders later.")
-        if not plan.manual:
+        if not plan.manual and not terms:
             size = f"Up to {number(plan.clip)} FIRO per order"
             size += (
                 " · fixed size ignores depth."
@@ -613,7 +640,7 @@ class TradeDashboard(QWidget):
         self.summary.setText("\n".join(lines))
 
     @accounting_precision
-    def _results(self, p, *, live=False, pending=False):
+    def _results(self, p, *, live=False, pending=False, bid_age=None):
         self.performance_heading.show()
         if p is None:
             self.performance_heading.setText("Session performance unavailable")
@@ -629,6 +656,8 @@ class TradeDashboard(QWidget):
         priced = not pending and p.equity_change is not None
         if priced:
             heading += f"   ·   Last bid {number(self.bid)} USDT"
+            if bid_age is not None and bid_age >= _STALE_BID:
+                heading += f", checked {int(bid_age // 60)} min before the session ended"
         elif pending:
             heading += "   ·   Settlement pending"
         self.performance_heading.setText(heading)
@@ -709,6 +738,11 @@ class TradeDashboard(QWidget):
             self.bid = self.book_at = None
             self.quote_map.clear()
             self.summary.clear()
+        if update.mark is not None:
+            # Value at the bid the session itself last valued at. A book the range guard
+            # refused never arrives above, and its bid is the one that ended the session.
+            self.bid = update.mark
+        self.bid_at = update.mark_at
         # A paced strategy can wait through several account checks before its
         # first reservation. Only then are balances and the daily policy fixed.
         if self.start is None and update.active:
@@ -774,8 +808,12 @@ class TradeDashboard(QWidget):
         )
 
     @accounting_precision
-    def finished(self, rows, *, session, records=(), interrupted=False):
-        """Show the reconciled receipt and return its verified bid for History."""
+    def finished(self, rows, *, session, records=(), interrupted=False, ended=None):
+        """Show the reconciled receipt and return its verified bid for History.
+
+        interrupted means sleep, a stalled window or a paper desk failure, after which the
+        last bid can be hours old. A session that an error ended keeps its valuation.
+        """
         self.reset("Session receipt" if session else "Order check complete")
         for side, tile in self.sides.items():
             orders = [r for r in rows if r.side == side]
@@ -792,6 +830,9 @@ class TradeDashboard(QWidget):
                     full = sum(r.filled == r.qty for r in sent)
                     partial = sum(0 < r.filled < r.qty for r in sent)
                     detail += f"   ·   {full} fully filled   ·   {partial} partial   ·   {count - full - partial} unfilled"
+                # A hand-settled order is counted above, with the quantity the exchange reported.
+                if settled := sum(r.status == OPERATOR_SETTLED for r in orders):
+                    detail += f"   ·   {settled} manually settled"
                 if manual:
                     detail += f"   ·   {manual} manually closed"
                 if skipped := len(orders) - count - manual:
@@ -810,5 +851,5 @@ class TradeDashboard(QWidget):
         start = None if interrupted else self.start
         p = performance(records, start=start, bid=self.bid) if len(records) == len(rows) else None
         self.summary.setText(receipt(rows, p))
-        self._results(p)
+        self._results(p, bid_age=None if None in (ended, self.bid_at) else ended - self.bid_at)
         return self.bid if p is not None and p.vs_hold is not None else None

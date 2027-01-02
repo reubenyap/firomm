@@ -28,6 +28,8 @@ LIMITS = {
     "daily_usdt": "Daily order value (USDT)",
     "loss_usdt": "Daily loss stop (USDT)",
 }
+# What a risk level asks for. It sizes a plan and is not one of its fields.
+LEVEL = {"depth_usdt": "Keep on each side (USDT)"}
 _OPTIONAL = ("tolerance_bp", "max_age", "target_firo", "skew_bp")
 _BUDGET = {"cash": "Buy budget (USDT)", "inventory": "Sell inventory (FIRO)"}
 
@@ -69,7 +71,7 @@ def parse_field(name: str, raw: str, mode: str) -> D | int | None:
     text = raw.strip()
     if not text and name in _OPTIONAL:
         return None
-    title = FIELDS.get(name) or LIMITS.get(name) or _BUDGET[name]
+    title = FIELDS.get(name) or LIMITS.get(name) or LEVEL.get(name) or _BUDGET[name]
     if name == "total" and mode == "Two-sided range":
         title = "Total FIRO per side"
     if not text:

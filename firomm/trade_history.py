@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .execution import (
+    OPERATOR_SETTLED,
     OrderFilter,
     TradingError,
     _has_column,
@@ -528,6 +529,11 @@ class TradeHistory(QDialog):
             message = "Order closed. Fills or fee currency still need verification in Real trading."
         elif order.possibly_live:
             message = "Possibly live. Recorded fills can be incomplete. Check the exchange."
+        elif order.status == OPERATOR_SETTLED and order.gross is None:
+            message = (
+                "Manual settlement. The reported quantity is kept without complete trade details. "
+                "Verify fills and fees directly on the exchange."
+            )
         elif order.gross is None:
             message = "Complete fill details are unavailable for this order."
         else:

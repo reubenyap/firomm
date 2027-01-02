@@ -938,9 +938,27 @@ class Window(QMainWindow):
         self.show_notice()
         self.enable_trading()
 
+    def recovery_only(self):
+        """The paper desk failed, but this process still holds the profile's writer lock.
+
+        Only then may the order journal and the key vault be used to resolve real orders.
+        """
+        # Fail closed. Anything but the worker's own flag means another desk may own the profile.
+        return bool(self.view and self.view.status == "Error") and (
+            self.worker.profile_held.is_set() is True
+        )
+
     def show_notice(self):
         message = self.view.message
-        if self.view.status == "Error":
+        if self.view.status == "Error" and message and message[-1] not in ".!?":
+            message += "."  # An error text from elsewhere may end without a full stop.
+        if self.recovery_only() and self.journal_ok and self.unresolved:
+            order = self.unresolved
+            message += (
+                f" An unresolved real {order.side} order on {order.venue} may still be live."
+                " Choose Resolve real orders to check or cancel it, or check the exchange directly."
+            )
+        elif self.view.status == "Error":
             message += " Check the exchange directly for any open real orders."
         elif not self.journal_ok:
             message += " Cannot check open orders. Verify your exchanges directly."
@@ -991,10 +1009,11 @@ class Window(QMainWindow):
         )
 
     def enable_trading(self):
+        # After a paper failure only the journal conditions below can enable the button.
         self.real.setEnabled(
             bool(
                 self.view
-                and self.view.status != "Error"
+                and (self.view.status != "Error" or self.recovery_only())
                 and not self.view.live_status
                 and (
                     not self.journal_ok
@@ -1020,7 +1039,11 @@ class Window(QMainWindow):
             else self.last_trading_venue or self.feed_source.currentText()
         )
         dialog = self.real_dialog = TradeDialog(
-            self.real_page, self.worker.profile, venue, self.worker.failed
+            self.real_page,
+            self.worker.profile,
+            venue,
+            self.worker.failed,
+            recovery_only=self.recovery_only(),
         )
         dialog.setWindowFlags(Qt.Widget)
         self.real_layout.addWidget(dialog)
@@ -1033,6 +1056,9 @@ class Window(QMainWindow):
 
     def finish_recovery(self):
         self.check_real_orders()
+        if self.recovery_only() and self.journal_ok and not self.unresolved:
+            # Leave the result on screen. The page itself refuses a new session.
+            return
         # Recovery alone can interrupt a simulation. Recheck before allowing setup.
         if not self.journal_ok or self.unresolved or not self.real.isEnabled():
             self.real_dialog.invalidate()
@@ -1048,7 +1074,7 @@ class Window(QMainWindow):
                 if not self.worker.failed.is_set():
                     self.save_display(dialog)
             dialog.deleteLater()
-            if self.view.status != "Error":
+            if self.view.status != "Error" or self.recovery_only():
                 self.check_real_orders()
         self.setWindowTitle(f"{APP_NAME}   /   Paper trading")
         self.pages.setCurrentWidget(self.paper_page)
@@ -1106,17 +1132,28 @@ class Window(QMainWindow):
             return
         previous, self.view = self.view, view
         self.show_feed(view, previous)
+        recovery = self.recovery_only()
         if not previous and view.status != "Error":
             self.restore_display()
             self.check_real_orders()
+        elif not previous and recovery:
+            # The paper desk failed, but a real order may still be live. Read the journal.
+            self.check_real_orders()
+            if self.journal_ok and self.unresolved:
+                # No page opens by itself here, so nothing else would call for attention.
+                QApplication.beep()
+                QApplication.alert(self)
         self.enable_trading()
         if not previous:
             self.loading.hide()
-            if self.journal_ok and self.real.isEnabled():
+            # Recovery waits for a click, so the paper failure is read first.
+            if self.journal_ok and self.real.isEnabled() and not recovery:
                 self.real_trading()
             else:
                 self.paper_trading()
-        if self.real_dialog and (
+        if self.real_dialog and recovery:
+            self.real_dialog.limit_to_recovery()
+        elif self.real_dialog and (
             view.status == "Error"
             or view.live_status
             or (not self.unresolved and view.status not in ("Ready", "Stopped"))

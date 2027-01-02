@@ -336,3 +336,18 @@ class PrivateStreamTests(unittest.TestCase):
         )
         self.dial.assert_not_called()
         self.assertFalse(self.messages)
+
+    def test_a_stopped_stream_waits_without_a_limit_for_the_session_to_close_it(self):
+        def issue(method, key=None):
+            self.stop.set()
+            return self.key
+
+        self.client.listen_key.side_effect = issue
+        with patch.object(self.stream._closing, "wait", return_value=True) as wait:
+            self.stream._run(self.entry)
+        # Order cleanup can retry for minutes. The key is deleted whenever that has ended.
+        wait.assert_called_once_with()
+        self.assertEqual(
+            self.client.listen_key.call_args_list, [call("POST"), call("DELETE", self.key)]
+        )
+        self.dial.assert_not_called()

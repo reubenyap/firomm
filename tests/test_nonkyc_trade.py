@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
@@ -100,6 +101,8 @@ class NonKycTradeTests(unittest.TestCase):
         self.response = self.conn.getresponse.return_value.__enter__.return_value
         self.response.status = 200
         self.response.length = 0
+        # Cleanup waits between cancellation attempts. A scripted exchange never sleeps.
+        self.enterContext(patch.object(trading, "_pause"))
 
     def replies(self, *rows):
         api._recent.clear()
@@ -220,15 +223,18 @@ class NonKycTradeTests(unittest.TestCase):
         changed = dict(book, bids=[dict(book["bids"][0], quantity="3"), *book["bids"][1:]])
         regressed = dict(book, sequence=str(int(book["sequence"]) - 1))
         other_info = dict(info, id="different-firo-market")
-        for current_info, current_book in (
-            (info, changed),
-            (info, regressed),
-            (other_info, dict(book, marketid=other_info["id"])),
+        # Only an older book of the same market is a failure that a session may wait out.
+        for current_info, current_book, transient in (
+            (info, changed, False),
+            (info, regressed, True),
+            (other_info, dict(book, marketid=other_info["id"]), False),
+            (other_info, dict(regressed, marketid=other_info["id"]), False),
         ):
             with self.subTest(book=current_book):
                 self.ready(info=current_info, book=current_book)
-                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
+                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently") as caught:
                     self.client.preflight()
+                self.assertIs(caught.exception.transient, transient)
                 with self.assertRaisesRegex(api.NonKycError, "fresh NonKYC preflight"):
                     self.client.submit(BUY)
                 self.assertFalse(self.writes())
@@ -245,7 +251,8 @@ class NonKycTradeTests(unittest.TestCase):
         plan = trading.suggest(
             "NonKYC", RANGE.mode, market, entered={"fixed_size": True, "total": D(3)}
         )
-        for seq in (str(int(book["sequence"]) - 1), book["sequence"]):
+        older = str(int(book["sequence"]) - 1)
+        for seq in (older, book["sequence"]):
             with self.subTest(seq=seq), TemporaryDirectory() as directory:
                 changed = dict(
                     book,
@@ -253,17 +260,25 @@ class NonKycTradeTests(unittest.TestCase):
                     bids=[dict(book["bids"][0], quantity="3"), *book["bids"][1:]],
                 )
                 self.ready(info=info, book=changed)
+                lines = []
                 session = trading.Session(
                     Path(directory),
                     self.entry,
                     plan,
                     self.stop,
-                    lambda _: None,
+                    lines.append,
                     preview_ms=market.server_ms,
                     preview_depth=self.client.last_depth,
                 )
-                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
-                    session.run()
+                if seq == older:
+                    # An older book pauses the session. Nothing is priced from it. The wait
+                    # ends here as a stop request would end it.
+                    with patch.object(self.stop, "wait", return_value=True):
+                        self.assertIn("Session ended.", session.run())
+                    self.assertTrue(lines[-1].startswith("Paused. NonKYC gave no usable answer."))
+                else:
+                    with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
+                        session.run()
                 self.assertFalse(self.writes() or outstanding(session.profile))
 
     def test_captured_second_preflight_regression_cancels_bid_without_sending_ask(self):
@@ -296,14 +311,18 @@ class NonKycTradeTests(unittest.TestCase):
             ACK,
             closed,
         )
+        lines = []
         session = trading.Session(
-            profile, self.entry, replace(RANGE, clip=D(3), fixed_size=True), self.stop, lambda _: None
+            profile, self.entry, replace(RANGE, clip=D(3), fixed_size=True), self.stop, lines.append
         )
+        # An older book before the ask pauses the session once the bid is verified closed.
+        # The wait ends here as a stop request would end it.
         with (
             patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id]),
-            self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"),
+            patch.object(self.stop, "wait", return_value=True),
         ):
-            session.run()
+            self.assertIn("Session ended.", session.run())
+        self.assertTrue(lines[-1].startswith("Paused. NonKYC gave no usable answer."))
         self.assertEqual(
             [c.args[1] for c in self.writes()], ["/api/v2/createorder", "/api/v2/cancelorder"]
         )
@@ -554,7 +573,7 @@ class NonKycTradeTests(unittest.TestCase):
         )
         self.assertFalse(outstanding(session.profile))
 
-    def test_second_slow_clock_stops_and_cancels_the_bid_without_an_ask(self):
+    def test_second_slow_clock_pauses_and_cancels_the_bid_without_an_ask(self):
         submission, _, bid, _ = self.captured_pair()
         self.timed_replies(
             *submission[:8],
@@ -566,18 +585,23 @@ class NonKycTradeTests(unittest.TestCase):
             dict(bid, status="Cancelled", isActive=False, remainQuantity="0"),
             delays={9: 1635, 10: 1410},
         )
+        lines = []
         session = trading.Session(
             Path(self.enterContext(TemporaryDirectory())),
             self.entry,
             replace(RANGE, clip=D(3), fixed_size=True),
             self.stop,
-            lambda _: None,
+            lines.append,
         )
+        # The second slow sample ends the check. The bid is cancelled and the session pauses.
+        # The wait ends here as a stop request would end it.
         with (
             patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id]),
-            self.assertRaisesRegex(api.NonKycError, "clock check too slow.*1410 ms.*stopped.*Wait"),
+            patch.object(self.stop, "wait", return_value=True),
         ):
-            session.run()
+            self.assertIn("Session ended.", session.run())
+        self.assertTrue(any("1635 ms" in line and "Retrying" in line for line in lines))
+        self.assertTrue(lines[-1].startswith("Paused. NonKYC gave no usable answer."))
         self.assertEqual(
             [c.args[1] for c in self.writes()], ["/api/v2/createorder", "/api/v2/cancelorder"]
         )
@@ -1750,12 +1774,14 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertEqual(saved.filled, 1)
                 self.assertFalse(self.writes())
 
-                # Uncertain closure requires a new lookup. Its malformed
-                # status cannot itself authorize a cancellation request.
-                self.replies(TIME, active)
-                with self.assertRaisesRegex(TradingError, "No cancellation request"):
+                # Uncertain closure requires a new lookup. A status that shows a closure
+                # sends nothing. Any other cancels the matched order, which stays unresolved.
+                self.replies(TIME, active, ACK)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-                self.assertFalse(self.writes())
+                sent = status != "Filled"
+                self.assertEqual("No cancellation request" in str(caught.exception), not sent)
+                self.assertEqual(len(self.writes()), int(sent))
                 self.assertFalse(last_report(profile, BUY).terminal)
                 self.assertEqual(last_report(profile, BUY).filled, 1)
 
@@ -1783,15 +1809,16 @@ class NonKycTradeTests(unittest.TestCase):
         self.assertEqual(outstanding(profile), (BUY,))
         self.assertFalse(self.writes())
 
-        # Contradictory activity only retires closure. An independently
-        # verified lookup is still required before any cancellation write.
-        self.replies(TIME, active)
-        with self.assertRaisesRegex(TradingError, "No cancellation request"):
+        # Contradictory activity retires closure. The matched order is cancelled by its
+        # identity, and only an independently verified lookup can close it again.
+        self.replies(TIME, active, ACK)
+        with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
             trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-        self.assertIn(
-            "/api/v2/getorder/" + BUY.client_id, [c.args[1] for c in self.conn.request.call_args_list]
+        self.assertNotIn("No cancellation request", str(caught.exception))
+        self.assertEqual(
+            [c.args[1] for c in self.conn.request.call_args_list][1:],
+            ["/api/v2/getorder/" + BUY.client_id, "/api/v2/cancelorder"],
         )
-        self.assertFalse(self.writes())
         self.assertFalse(last_report(profile, BUY).terminal)
         self.assertEqual(last_report(profile, BUY).filled, 1)
 
@@ -2086,18 +2113,23 @@ class NonKycTradeTests(unittest.TestCase):
                 self.assertFalse(outstanding(profile))
                 self.assertFalse(self.writes())
 
-    def test_disputed_cancel_requires_acknowledged_identity_and_active_remainder(self):
-        for changes in (
-            {"id": "other"},
-            {"userProvidedId": "other"},
-            {"quantity": "4"},
-            {"status": "Unknown"},
-            {"status": "Filled"},
-            {"isActive": False},
-            {"isActive": 1},
-            {"remainQuantity": "3"},
-            {"executedQuantity": "4"},
-            None,
+    def test_disputed_cancel_requires_acknowledged_identity_and_no_known_closure(self):
+        for changes, sent in (
+            ({"id": "other"}, False),
+            ({"userProvidedId": "other"}, False),
+            ({"quantity": "4"}, False),
+            # A known closed status sends nothing, although the order is still marked active.
+            ({"status": "Filled"}, False),
+            ({"status": "Cancelled"}, False),
+            # Nor does an order whose exchange ID the journal does not hold.
+            (None, False),
+            # Whatever else the reply says about its state, the matched order is cancelled.
+            ({"status": "Unknown"}, True),
+            ({"isActive": False}, True),
+            ({"isActive": 1}, True),
+            ({"remainQuantity": "3"}, True),
+            ({"executedQuantity": "4"}, True),
+            ({"executedQuantity": "bad"}, True),
         ):
             with self.subTest(changes=changes):
                 if changes is None:
@@ -2105,13 +2137,31 @@ class NonKycTradeTests(unittest.TestCase):
                     reserve(profile, BUY, self.entry.key)
                 else:
                     profile = self.reserve_bid()
-                self.replies(TIME, dict(dict(ORDER, status="Active"), **(changes or {})))
-                with self.assertRaisesRegex(
-                    TradingError, "No cancellation request was sent for the buy"
-                ):
+                self.replies(TIME, dict(dict(ORDER, status="Active"), **(changes or {})), ACK)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     trading.resolve(profile, self.entry, "NonKYC", cancel=True)
-                self.assertFalse(self.writes())
+                unsent = "No cancellation request was sent for the buy" in str(caught.exception)
+                self.assertEqual((unsent, len(self.writes())), (not sent, int(sent)))
                 self.assertEqual(outstanding(profile), (BUY,))
+
+    def test_a_failed_cancellation_of_an_unreadable_order_keeps_the_first_reason(self):
+        profile = self.reserve_bid()
+        unreadable = dict(ORDER, status="Unknown")
+        reason = " Reason: NonKYC returned unexpected order or market data."
+        # The exchange refuses the cancellation, or it gets no answer. The warning still
+        # names the reply that could not be read, and the refusal blames no key.
+        for failed in (api.NonKycError("NonKYC read refused (HTTP 403).", status=403), TimeoutError()):
+            with self.subTest(cancellation=failed):
+                self.replies(TIME, unreadable, failed)
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
+                    trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+                self.assertEqual(str(caught.exception), trading.OPEN_WARNING + reason)
+                self.assertEqual(len(self.writes()), 1)
+        # A pause that the exchange asks for is still named in its place.
+        self.replies(TIME, unreadable, api.NonKycError("Cooldown", retry_after=60))
+        with self.assertRaisesRegex(TradingError, "refusing requests for about 1 more min"):
+            trading.resolve(profile, self.entry, "NonKYC", cancel=True)
+        self.assertEqual(outstanding(profile), (BUY,))
 
     def test_disputed_final_lookup_does_not_repeat_cancellation(self):
         profile = self.reserve_bid()
@@ -2143,3 +2193,73 @@ class NonKycTradeTests(unittest.TestCase):
         with self.assertRaises(api.NonKycError):
             self.client.cancel(replace(BUY, venue="MEXC"))
         self.assertFalse(self.writes())
+
+    def cancel_with_a_journal_that_cannot_be_written(self, damage):
+        profile = self.reserve_bid()
+        client = trade.Client(self.entry, self.stop, profile)
+        self.replies(TIME, ORDER, ACK)
+        with damage(profile), self.assertRaisesRegex(TradingError, "Cannot verify the real order"):
+            client.cancel(BUY)
+        # The lookup matched the journaled ID, so the cancellation went out once. The error
+        # still ends the attempt before any confirming lookup.
+        self.assertEqual(
+            [call.args[:2] for call in self.conn.request.call_args_list],
+            [
+                ("GET", "/api/v2/time"),
+                ("GET", "/api/v2/getorder/" + BUY.client_id),
+                ("POST", "/api/v2/cancelorder"),
+            ],
+        )
+        (request,) = self.writes()
+        self.assertEqual(json.loads(request.kwargs["body"]), {"id": ORDER["id"], "type": "standard"})
+        self.assertIs(client.cancel_attempted, True)
+        return profile
+
+    def test_cancel_reaches_an_acknowledged_order_when_a_journal_write_fails(self):
+        failure = TradingError("Cannot verify the real order journal. Check open orders.")
+        self.cancel_with_a_journal_that_cannot_be_written(
+            lambda profile: patch.object(trade, "reconcile", side_effect=failure)
+        )
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0, "The superuser can write a read-only file."
+    )
+    def test_cancel_reaches_an_acknowledged_order_when_the_journal_file_is_read_only(self):
+        def read_only(profile):
+            journal = profile / "real-orders.sqlite"
+            journal.chmod(0o400)
+            self.addCleanup(journal.chmod, 0o600)
+            return nullcontext()
+
+        profile = self.cancel_with_a_journal_that_cannot_be_written(read_only)
+        # Nothing was saved: the journal still shows the order as it was acknowledged.
+        self.assertEqual(last_report(profile, BUY), Report(ORDER["id"], D(0), False, "New"))
+
+    def test_a_failed_cancellation_never_replaces_a_journal_that_cannot_be_written(self):
+        profile = self.reserve_bid()
+        client = trade.Client(self.entry, self.stop, profile)
+        failure = TradingError("Cannot verify the real order journal. Check open orders.")
+        for failed in (api.NonKycError("NonKYC read refused (HTTP 403).", status=403), TimeoutError()):
+            with self.subTest(cancellation=failed):
+                self.replies(TIME, ORDER, failed)
+                with (
+                    patch.object(trade, "reconcile", side_effect=failure),
+                    self.assertRaisesRegex(TradingError, "Cannot verify the real order journal"),
+                ):
+                    client.cancel(BUY)
+                self.assertEqual(len(self.writes()), 1)
+
+    def test_cancel_without_an_acknowledged_id_sends_nothing_when_the_journal_write_fails(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        reserve(profile, BUY, self.entry.key)
+        client = trade.Client(self.entry, self.stop, profile)
+        self.replies(TIME, ORDER, ACK)
+        failure = TradingError("Cannot verify the real order journal. Check open orders.")
+        with (
+            patch.object(trade, "reconcile", side_effect=failure),
+            self.assertRaisesRegex(TradingError, "Cannot verify the real order journal"),
+        ):
+            client.cancel(BUY)
+        # The journal never held this exchange ID, so it cannot vouch for a cancellation.
+        self.assertFalse(self.writes())
+        self.assertIs(client.cancel_attempted, False)

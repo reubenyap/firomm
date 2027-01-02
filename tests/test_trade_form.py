@@ -45,7 +45,8 @@ class TradeFormTests(unittest.TestCase):
                         )
                     for key in LIMITS:
                         self.inputs[key] = format(getattr(draft.limits, key), "f")
-                    self.assertEqual(self.plan(mode, venue), draft)
+                    # A switch is no field. The form carries it beside them.
+                    self.assertEqual(self.plan(mode, venue, one_sided=draft.one_sided), draft)
 
     def test_decimal_precision_and_optional_quote_defaults(self):
         self.inputs.update(total=" 12.123456789012 ", max_age="", tolerance_bp=" ", target_firo="")

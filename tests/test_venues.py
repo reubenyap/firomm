@@ -44,6 +44,11 @@ class Adapters(unittest.TestCase):
         info["symbols"][0]["status"] = "2"
         with self.assertRaises(ValueError):
             mexc_rules(FIXTURES["MEXC"]["defaultSymbols"], info)
+        # MEXC documents "msg": null for its symbol lists and has answered "success".
+        listed, info = FIXTURES["MEXC"]["defaultSymbols"], FIXTURES["MEXC"]["exchangeInfo"]
+        self.assertEqual(mexc_rules(dict(listed, msg=None), info), RULES["MEXC"])
+        with self.assertRaises(ValueError):
+            mexc_rules(dict(listed, msg="denied"), info)
         symbols = deepcopy(FIXTURES["Biconomy"]["symbols"])
         symbols["data"][0].update(minQuantityBase="3", minQuantityQuote="7")
         rule = biconomy_rules(symbols)

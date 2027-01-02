@@ -6,6 +6,7 @@ import ssl
 import sys
 import time
 from contextlib import contextmanager
+from itertools import zip_longest
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Thread, local
 
@@ -119,9 +120,16 @@ def _socket(hosts, host, timeout, remaining):
             break
         except Empty:
             continue
-    for family, kind, proto, _, address in addresses[:4]:
-        if address[1] != 443 or (len(address) == 4 and address[3]) or not _public_address(address[0]):
-            continue
+    usable = [
+        (family, kind, proto, address)
+        for family, kind, proto, _, address in addresses
+        if address[1] == 443 and not (len(address) == 4 and address[3]) and _public_address(address[0])
+    ]
+    # Alternate the families before keeping four, so a dead IPv6 or IPv4 route cannot fill the list.
+    lead = [item for item in usable if item[0] == usable[0][0]]
+    rest = [item for item in usable if item[0] != usable[0][0]]
+    usable = [item for pair in zip_longest(lead, rest) for item in pair if item][:4]
+    for tried, (family, kind, proto, address) in enumerate(usable, 1):
         timeout = left()
         _access.dialing = True
         try:
@@ -129,9 +137,11 @@ def _socket(hosts, host, timeout, remaining):
         finally:
             _access.dialing = False
         try:
-            sock.settimeout(timeout)
+            # A dead route, often IPv6, may use half of the time left. The last address gets it all.
+            sock.settimeout(timeout if tried == len(usable) else timeout / 2)
             _access.target = address
             sock.connect(address)
+            sock.settimeout(timeout)
             return sock
         except OSError:
             sock.close()

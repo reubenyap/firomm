@@ -60,11 +60,13 @@ def _identifier(value):
     return str(value)
 
 
-def _identity(row, ticket, entry, acknowledgement=None):
+def _identity(row, ticket, entry, acknowledgement=None, *, any_type=False):
     # The query documentation names the quantity Qty. Open orders and POST use origQty.
+    # MEXC may echo another type for a maker-only order. That never stops a cancellation,
+    # and it stops a new order only once its ID is saved.
     if (
         row["symbol"] != api._PAIR
-        or row["type"] != _kind(ticket)
+        or (not any_type and row["type"] != _kind(ticket))
         or row["side"] != ticket.side.upper()
         or _amount(row["price"]) != ticket.price
         or _amount(row.get("origQty", row.get("Qty"))) != ticket.qty
@@ -186,12 +188,16 @@ class Client:
         self._clock_at = None
         self._listen_key = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         self.cancel_attempted = False
+        self.cancel_refused = None
+        self.lookup_refused = None
+        self.lookup_read = False
 
     def _remaining(self):
         left = 25 - (time.monotonic() - self._start)
         if not 0 < left <= 25:
-            raise MexcError("MEXC order operation timed out.")
+            raise MexcError("MEXC order operation timed out.", transient=True)
         if self._cancelled.is_set():
             raise OperationCanceled("MEXC order operation canceled.")
         return left
@@ -214,7 +220,9 @@ class Client:
     def _depth_time(self):
         left = MAX_FEED_AGE / 1000 - (time.monotonic() - self._depth_at)
         if not 0 < left <= MAX_FEED_AGE / 1000:
-            raise MexcError("MEXC order book expired. Check the order status before continuing.")
+            raise MexcError(
+                "MEXC order book expired. Check the order status before continuing.", transient=True
+            )
         return min(left, self._remaining())
 
     def _timestamp(self):
@@ -249,7 +257,7 @@ class Client:
 
     def _check_sync(self):
         if not 0 <= self._synced - self._start <= 1:
-            raise MexcError("MEXC server time check was too slow.")
+            raise MexcError("MEXC server time check was too slow.", transient=True)
         self._day_left()
 
     def listen_key(self, method, key=None):
@@ -312,7 +320,7 @@ class Client:
             raise MexcError("MEXC UTC day changed. Check daily limits and preview again.")
         window = int(self.send_time() * 1000) if use_depth else 5000
         if window < 1:
-            raise MexcError("MEXC order book expired.")
+            raise MexcError("MEXC order book expired.", transient=True)
         query = urlencode(dict(params, recvWindow=window, timestamp=stamp))
         signature = hmac.digest(self._entry.secret.encode(), query.encode(), "sha256").hex()
         headers = {
@@ -338,6 +346,7 @@ class Client:
 
     def _signed(self, method, ticket=None, order_id=None):
         route = "order"
+        lookup = None
         if method == "GET" and order_id is not None:
             route = "myTrades"
             query, headers = self._sign(
@@ -347,6 +356,8 @@ class Client:
             route = "selfSymbols"
             query, headers = self._sign({})
         elif method == "GET":
+            # Only the reply to this exact lookup can show that MEXC holds no such order.
+            lookup, self.lookup_refused, self.lookup_read = self, None, False
             query, headers = self._sign(
                 {"symbol": api._PAIR, "origClientOrderId": ticket.client_id}, weight=2
             )
@@ -365,6 +376,7 @@ class Client:
                 error=MexcError,
                 defer_reads=api.defer_reads,
                 account_time=self._remaining,
+                lookup=lookup,
             )
         return order_json(
             api._open,
@@ -389,14 +401,18 @@ class Client:
             if band["filterType"] != "PERCENT_PRICE_BY_SIDE":
                 raise ValueError
             api._budget(10)
-            ticker = read_json(
-                api._open,
-                "/api/v3/ticker/price?symbol=FIROUSDT",
-                {"Connection": "close"},
-                error=MexcError,
-                defer_reads=api.defer_reads,
-                account_time=self._remaining,
-            )
+            try:
+                ticker = read_json(
+                    api._open,
+                    "/api/v3/ticker/price?symbol=FIROUSDT",
+                    {"Connection": "close"},
+                    error=MexcError,
+                    defer_reads=api.defer_reads,
+                    account_time=self._remaining,
+                )
+            except MexcError as exc:
+                exc.signed = False  # A public read. Its failure says nothing about the key.
+                raise
             last = _amount(ticker["price"])
             up, down = _amount(band["bidMultiplierUp"]), _amount(band["askMultiplierDown"])
             if ticker["symbol"] != api._PAIR or not last or down > 1:
@@ -427,7 +443,11 @@ class Client:
         # The optional response timestamp can change even for the same version.
         prior = self.last_depth
         if prior and (book.seq < prior.seq or (book.seq == prior.seq and book != prior)):
-            raise MexcError("MEXC depth changed inconsistently. Stop and preview again.")
+            raise MexcError(
+                "MEXC depth changed inconsistently. Stop and preview again.",
+                # An older book. A session waits for a newer one.
+                transient=book.seq < prior.seq,
+            )
         self.last_depth = book
         return book
 
@@ -443,6 +463,7 @@ class Client:
     @accounting_precision
     def preflight(self, allow=None, bounds=None, *, resting=()):
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         with self._operation():
             self._check_sync()
             if allow is not None:
@@ -459,7 +480,17 @@ class Client:
                 for ticket in resting:
                     _check_ticket(ticket)
             rules, info = self._market_rules()
-            _rules(self._signed("GET"), info)
+            own = self._signed("GET")
+            if (
+                own["code"] in (0, 200)
+                and isinstance(own["data"], list)
+                and api._PAIR not in own["data"]
+            ):
+                raise MexcError(
+                    "This MEXC API key is not set to trade FIRO/USDT. "
+                    "Add the pair to the key's trading pairs on MEXC."
+                )
+            _rules(own, info)
             account = self._get("account")
             if account["canTrade"] is not True:
                 raise MexcError("MEXC has disabled trading on this account.")
@@ -552,9 +583,9 @@ class Client:
         if partial:
             raise PartialFill("Range order partly filled during the MEXC check. Check fills.")
 
-    def _order(self, row, ticket, *, acknowledgement=None, previous=None):
+    def _order(self, row, ticket, *, acknowledgement=None, previous=None, any_type=False):
         """Check identity before trusting any execution evidence from a response."""
-        order_id = _identity(row, ticket, self._entry, acknowledgement)
+        order_id = _identity(row, ticket, self._entry, acknowledgement, any_type=any_type)
         if previous is not None and order_id != previous.order_id:
             raise MexcError("MEXC order changed identity.")
         return self._execution(row, ticket, order_id, acknowledgement)
@@ -600,9 +631,9 @@ class Client:
             reconcile(self._profile, ticket, report)
         return report
 
-    def _query(self, ticket, previous=None):
+    def _query(self, ticket, previous=None, *, any_type=False):
         row = self._signed("GET", ticket)
-        order = self._order(row, ticket, previous=previous)
+        order = self._order(row, ticket, previous=previous, any_type=any_type)
         if previous and order.filled < previous.filled:
             raise MexcError("MEXC order lost reported fills.")
         return self._report(row, ticket, order)
@@ -646,7 +677,9 @@ class Client:
         with self._operation(resume=True):
             row = self._signed("POST", ticket)
             # POST can omit the client ID and fills. Only a matching GET can settle it.
-            ack = self._order(row, ticket, acknowledgement="POST")
+            # The type is compared once the ID is saved. Another type is not the order that
+            # was confirmed, but it is on the exchange, and cleanup matches it by this ID.
+            ack = self._order(row, ticket, acknowledgement="POST", any_type=True)
             if ack.filled:
                 # Save the ID and known amount atomically, pending confirmation.
                 if ack.terminal:
@@ -654,6 +687,7 @@ class Client:
                 self._report(row, ticket, ack, remember=True)
             elif self._profile is not None:
                 record_identity(self._profile, ticket, ack.order_id)
+            _identity(row, ticket, self._entry, "POST")
             return self._query(ticket, ack)
 
     def query(self, ticket):
@@ -737,7 +771,7 @@ class Client:
             return previous
         if "executedQty" not in row and _fill_hint(row) is None:
             return previous
-        ack = self._order(row, ticket, acknowledgement="DELETE", previous=previous)
+        ack = self._order(row, ticket, acknowledgement="DELETE", previous=previous, any_type=True)
         if ack.filled < previous.filled:
             raise MexcError("MEXC cancellation conflicts with the recorded order.")
         if not ack.filled:
@@ -752,20 +786,17 @@ class Client:
         _check_ticket(ticket)
         with self._operation():
             row = self._signed("GET", ticket)
-            order_id = _identity(row, ticket, self._entry)
+            order_id = _identity(row, ticket, self._entry, any_type=True)
             prior = last_report(self._profile, ticket) if self._profile is not None else None
             if prior and (prior.order_id != order_id or prior.terminal):
                 raise MexcError("MEXC cancellation conflicts with the recorded order.")
             try:
                 order = self._execution(row, ticket, order_id)
-            except (MexcError, TradingError):
-                # Only a previously acknowledged ID and an explicit open
-                # remainder permit cancellation despite an inconsistent status.
-                if (
-                    prior
-                    and row.get("status") in _OPEN_STATUSES
-                    and _amount(row["executedQty"]) < ticket.qty
-                ):
+            except (ArithmeticError, ValueError):
+                # The journal holds this exact ID and the reply matches the ticket. Cancel
+                # unless a known status shows the order closed. Another wording of an open
+                # order, or a status that contradicts its quantities, must not leave it live.
+                if prior and row.get("status") not in ("FILLED", "CANCELED", "PARTIALLY_CANCELED"):
                     self._cancel_once(ticket, prior)
                 raise
             if order.terminal:
@@ -783,4 +814,4 @@ class Client:
                         self._cancel_once(ticket, saved)
                 raise
             previous = self._cancel_once(ticket, previous)
-            return self._query(ticket, previous)
+            return self._query(ticket, previous, any_type=True)

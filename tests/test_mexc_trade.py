@@ -89,6 +89,8 @@ class TradingTests(unittest.TestCase):
         response = self.http.getresponse.return_value.__enter__.return_value
         response.status, response.length = 200, 0
         response.read.side_effect = self.reply
+        # Cleanup waits between cancellation attempts. A scripted exchange never sleeps.
+        self.enterContext(patch("firomm.trading._pause"))
         self.orders = deque()
         self.data = deepcopy(venues.FIXTURES["MEXC"])
         self.row = self.data["exchangeInfo"]["symbols"][0]
@@ -488,6 +490,21 @@ class TradingTests(unittest.TestCase):
                 self.assertEqual(self.http.request.call_count, 2)
                 self.assertFalse(self.writes())
 
+    def test_a_key_that_may_not_trade_the_pair_is_named_as_the_cause(self):
+        with (
+            patch.dict(self.data["selfSymbols"], data=["OTHER"]),
+            self.assertRaisesRegex(MexcError, "key is not set to trade FIRO/USDT"),
+        ):
+            self.client.preflight()
+        # A reply that reports a failure of its own keeps the general text.
+        api._recent.clear()
+        with (
+            patch.dict(self.data["selfSymbols"], code=700002, data=[]),
+            self.assertRaisesRegex(MexcError, "Unexpected MEXC trading response"),
+        ):
+            self.client.preflight()
+        self.assertFalse(self.writes())
+
     def test_rules_and_funds_must_authorize_submission(self):
         for values, key, value in (
             (self.data["account"], "canTrade", 1),
@@ -702,7 +719,9 @@ class TradingTests(unittest.TestCase):
         session = Session(profile, self.entry, plan, self.cancelled, events.append)
         with patch.object(api, "_open", open_connection), self.assertRaises(TradingError) as failure:
             session.run()
-        self.assertIn("MEXC requests paused", str(failure.exception))
+        # The bid was never sent, so cleanup leaves nothing that may still be live.
+        warning = "Every tracked order was verified closed" if leg == "buy" else "MEXC requests paused"
+        self.assertIn(warning, str(failure.exception))
         self.assertTrue(any("Check MEXC directly" in event for event in events))
         self.assertFalse(any("Continuing with REST" in event for event in events))
         self.assertTrue(release.is_set())
@@ -963,21 +982,33 @@ class TradingTests(unittest.TestCase):
             api._recent.clear()
             depth["lastUpdateId"] = seq
             depth["bids"][0][1] = "90"
+            lines = []
             session = Session(
                 profile,
                 self.entry,
                 self.range_plan(),
                 self.cancelled,
-                lambda _: None,
+                lines.append,
                 preview_ms=preview.server_ms,
                 preview_depth=self.client.last_depth,
             )
-            with self.subTest(seq=seq), self.assertRaisesRegex(MexcError, "MEXC depth"):
-                session.run()
+            with self.subTest(seq=seq):
+                if seq < 102:
+                    # An older book pauses the session. Nothing is priced from it. The wait
+                    # ends here as a stop request would end it.
+                    with patch.object(self.cancelled, "wait", return_value=True):
+                        self.assertIn("Session ended.", session.run())
+                    self.assertTrue(lines[-1].startswith("Paused. MEXC gave no usable answer."))
+                else:
+                    with self.assertRaisesRegex(MexcError, "MEXC depth"):
+                        session.run()
             self.assertFalse(self.writes() or outstanding(profile))
 
     def test_regressing_second_preflight_cancels_bid_without_posting_ask(self):
-        self.check_second_preflight_rejected(self.data["depth"], "lastUpdateId", 101, "MEXC depth")
+        # An older book before the ask pauses the session once the bid is verified closed.
+        # The wait ends here as a stop request would end it.
+        with patch.object(self.cancelled, "wait", return_value=True):
+            self.check_second_preflight_rejected(self.data["depth"], "lastUpdateId", 101, None)
 
     def test_changed_quote_limit_after_bid_is_rechecked_before_posting_ask(self):
         self.check_second_preflight_rejected(self.row, "maxQuoteAmount", "5.5", "price or value")
@@ -995,9 +1026,14 @@ class TradingTests(unittest.TestCase):
                 target[field] = value
 
         self.http.request.side_effect = exchange
-        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
-        with self.assertRaisesRegex(MexcError, error):
-            session.run()
+        lines = []
+        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lines.append)
+        if error:
+            with self.assertRaisesRegex(MexcError, error):
+                session.run()
+        else:
+            self.assertIn("Session ended.", session.run())
+            self.assertTrue(lines[-1].startswith("Paused. MEXC gave no usable answer."))
         self.assertEqual([call.args[0] for call in self.writes()], ["POST", "DELETE"])
         self.assertFalse(self.orders)
         self.assertFalse(outstanding(profile))
@@ -1411,6 +1447,49 @@ class TradingTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
         self.assertEqual(self.http.request.call_args.args[0], "GET")
 
+    def test_a_create_reply_of_another_type_is_refused_once_its_id_is_saved(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, SELL, self.entry.key)
+        # The lookup that would follow echoes the type that was sent. It is never asked.
+        self.orders.extend([order(SELL, type="LIMIT"), order(SELL)])
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            client.submit(SELL)
+        self.assertEqual(len(self.orders), 1)
+        self.assertEqual(last_report(profile, SELL), Report("MEXC123", D(0), False, "Unknown"))
+
+    def test_a_create_reply_of_another_type_keeps_the_fill_it_reports(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, SELL, self.entry.key)
+        self.orders.append(order(SELL, type="LIMIT", status="PARTIALLY_FILLED", executedQty="2"))
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            client.submit(SELL)
+        # The ID and the fill were saved before the type was refused.
+        self.assertEqual(last_report(profile, SELL), Report("MEXC123", D(2), False, "PARTIALLY_FILLED"))
+
+    def test_cancel_accepts_another_type_in_every_reply_for_a_maker_only_order(self):
+        # The reply to DELETE can repeat the order, so all three replies echo LIMIT here.
+        echo = order(SELL, type="LIMIT")
+        self.orders.extend([echo, dict(echo, status="CANCELED"), dict(echo, status="CANCELED")])
+        self.assertEqual(self.client.cancel(SELL), Report("MEXC123", D(0), True, "CANCELED"))
+        self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
+
+    def test_a_status_check_and_the_open_orders_check_still_refuse_another_type(self):
+        # Only a cancellation goes by identity alone. An order of another type is not the
+        # maker-only order that was confirmed.
+        resting = replace(BUY, maker=True)
+        echo = order(resting, type="LIMIT")
+        self.orders.append(echo)
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            self.client.query(resting)
+        self.data["openOrders"] = [echo]
+        with self.assertRaisesRegex(MexcError, "Resolve all other FIRO/USDT orders on MEXC"):
+            self.client.preflight(allow=resting)
+        self.assertFalse(self.writes())
+
     def test_manual_status_poll_leaves_capacity_for_both_cancellations(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         reserve(profile, BUY, self.entry.key)
@@ -1738,7 +1817,6 @@ class TradingTests(unittest.TestCase):
             {"orderId": self.entry.key},
             {"orderId": "reflected_" + self.entry.secret},
             {"orderId": "never&symbol=OTHER"},
-            {"type": "MARKET"},
             {"price": "0.53"},
             {"side": "SELL"},
             {"symbol": "OTHER"},
@@ -1857,29 +1935,36 @@ class TradingTests(unittest.TestCase):
                 self.assert_dispute_and_recover(profile)
                 self.assertEqual(len(self.writes()), 1)
 
-    def test_disputed_cancel_requires_acknowledged_identity_and_explicit_open_remainder(self):
-        for changes in (
-            {"clientOrderId": "other"},
-            {"orderId": "other"},
-            {"origQty": "9"},
-            {"status": "UNKNOWN"},
-            {"status": "FILLED"},
-            {"executedQty": "10"},
-            {"executedQty": "11"},
-            {"executedQty": "NaN"},
-            None,
+    def test_disputed_cancel_requires_acknowledged_identity_and_no_known_closure(self):
+        for changes, sent in (
+            ({"clientOrderId": "other"}, False),
+            ({"orderId": "other"}, False),
+            ({"origQty": "9"}, False),
+            # A known closed status sends nothing, although the quantities contradict it.
+            ({"status": "FILLED"}, False),
+            ({"status": "CANCELED", "executedQty": "10"}, False),
+            ({"status": "PARTIALLY_CANCELED", "executedQty": "0"}, False),
+            # Nor does an order whose exchange ID the journal does not hold.
+            (None, False),
+            # Whatever else the reply says about its state, the matched order is cancelled.
+            ({"status": "UNKNOWN"}, True),
+            ({"executedQty": "10"}, True),
+            ({"executedQty": "11"}, True),
+            ({"executedQty": "NaN"}, True),
+            ({"executedQty": "bad"}, True),
         ):
             with self.subTest(changes=changes), TemporaryDirectory() as folder:
+                self.http.reset_mock()
                 profile = Path(folder)
                 reserve(profile, BUY, self.entry.key)
                 if changes is not None:
                     reconcile(profile, BUY, Report("MEXC123", D(0), False, "NEW"))
-                self.orders.append(dict(order(executedQty="2"), **(changes or {})))
-                with self.assertRaisesRegex(
-                    TradingError, "No cancellation request was sent for the buy"
-                ):
+                self.orders.extend([dict(order(executedQty="2"), **(changes or {})), {}][: 1 + sent])
+                with self.assertRaisesRegex(TradingError, "Unresolved") as caught:
                     resolve(profile, self.entry, "MEXC", cancel=True)
-                self.assertFalse(self.writes())
+                unsent = "No cancellation request was sent for the buy" in str(caught.exception)
+                self.assertEqual((unsent, len(self.writes())), (not sent, int(sent)))
+                self.assertFalse(self.orders)
                 self.assertEqual(outstanding(profile), (BUY,))
 
     def test_disputed_status_cannot_repeat_delete_on_ack_or_final_lookup(self):

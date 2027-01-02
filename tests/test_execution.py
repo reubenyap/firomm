@@ -389,6 +389,9 @@ class RecoveryTests(unittest.TestCase):
 
     def test_manual_closure_and_corrupt_profile_fail_closed(self):
         reserve(self.profile, self.bid, self.key)
+        # Only an acknowledged order is tied to its key. tests/test_replacement_key.py
+        # covers the order that no exchange ever acknowledged.
+        record_identity(self.profile, self.bid, "venue1")
         confirmation = "CLOSED " + self.bid.client_id
         for key, phrase in ((self.key, "CLOSED"), ("wrong", confirmation)):
             with self.assertRaises(TradingError):

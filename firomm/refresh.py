@@ -73,6 +73,7 @@ class Refresh(Thread):
             self.reply = type(exc)(
                 "Market refresh failed.", status=exc.status, retry_after=exc.retry_after
             )
+            self.reply.signed = exc.signed
         except Exception:  # noqa: BLE001 - never print a transport traceback from a daemon
             self.reply = OSError("Market refresh failed.")
 

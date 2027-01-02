@@ -21,11 +21,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .execution import DAY_MS
 from .risk import accounting_precision, down, order_loss, up
 from .strategy import prices
 from .theme import number_font, restyle
 from .trade_form import (
     FIELDS,
+    LEVEL,
     LIMITS,
     FieldError,
     budget_size,
@@ -36,6 +38,7 @@ from .trade_form import (
     strategy_values,
     zero_total,
 )
+from .trade_levels import LEVELS, MAX_SIDE_USDT
 
 _GOALS = {
     "Limit buy": "Buy at a specific price",
@@ -68,6 +71,7 @@ _TIPS = {
     "max_firo": "Highest total FIRO balance allowed after purchases. Includes locked FIRO.",
     "daily_usdt": "Combined value of buys and sells at their limit prices for this exchange and UTC day. Open orders also use this budget.",
     "loss_usdt": "Stop for the UTC day if account value falls this much from its opening level. FIRO is valued at the best bid, so a price drop alone can trigger it.",
+    "depth_usdt": "About how much each of your two orders is worth, in USDT. Leave it blank to use the level's share of your free USDT or of your free FIRO at the price now, whichever is worth less.",
 }
 _ADVANCED = {"participation", "width", *_QUOTE_OPTIONS}
 _DEFAULTS = {"participation": "5", "width": "100"}
@@ -224,6 +228,7 @@ class BudgetEditor(QWidget):
         self.total_firo = market.total_firo if market is not None else None
         self.touch = (market.bid, market.ask) if market is not None else None
         self.depth = (market.bid_qty, market.ask_qty) if market is not None else None
+        self.server_ms = market.server_ms if market is not None else None
         if market is not None:
             self.balance = market.usdt, market.firo, checked, time.time() - elapsed
             self.expiry.start(max(1, int((60 - elapsed) * 1000)))
@@ -440,6 +445,8 @@ class TradeSetup(QFrame):
         self.setObjectName("setup")
         self.limits_page = False
         self.invalid = None
+        # The UTC day of the journal's limits while the form still shows them untyped.
+        self.limits_day = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
@@ -474,6 +481,19 @@ class TradeSetup(QFrame):
         choice.addWidget(self.mode_label)
         choice.addWidget(self.mode, 1)
         form.addLayout(choice)
+        self.level = QComboBox()
+        self.level.setAccessibleName("Risk level")
+        self.level.addItems(("Custom", *LEVELS))
+        self.level.setToolTip(
+            "Custom leaves every setting to you. A level sets the distance from the market price, "
+            "the price range, the duration and the day's limits from one amount."
+        )
+        choice = QHBoxLayout()
+        self.level_label = label("Risk level", "muted")
+        self.level_label.setBuddy(self.level)
+        choice.addWidget(self.level_label)
+        choice.addWidget(self.level, 1)
+        form.addLayout(choice)
         self.hint = label(style="muted", wrap=True)
         form.addWidget(self.hint)
         self.fields = {}
@@ -500,6 +520,13 @@ class TradeSetup(QFrame):
         limits.setContentsMargins(0, 0, 0, 0)
         limits.setSpacing(10)
         limits.addWidget(label("Inventory & daily limits", "subhead", wrap=True))
+        self.level_limits = label(
+            "Your risk level sets these four limits, or keeps the ones that today's first order "
+            "saved. Choose Custom to enter your own.",
+            "muted",
+            wrap=True,
+        )
+        limits.addWidget(self.level_limits)
         limits.addWidget(
             label(
                 "Include locked FIRO. Buys and sells both count toward the daily order value. "
@@ -508,7 +535,7 @@ class TradeSetup(QFrame):
                 wrap=True,
             )
         )
-        for name, title in (FIELDS | LIMITS).items():
+        for name, title in (FIELDS | LIMITS | LEVEL).items():
             field = self.fields[name] = _amount(title, _TIPS[name])
             field.installEventFilter(self)
             if name in _DEFAULTS:
@@ -534,6 +561,7 @@ class TradeSetup(QFrame):
         self._editing_spread = False
         self.spread.textChanged.connect(self._set_width)
         self.fields["width"].textChanged.connect(self._set_spread)
+        self._row(form, "depth_usdt")
         self._row(form, "clip")
         self._row(form, "participation")
         self.fixed_size.toggled.connect(self._fixed_changed)
@@ -747,6 +775,27 @@ class TradeSetup(QFrame):
             self._show_field("participation", not self.limits_page and not self.fixed_size.isChecked())
         self.size_summary.setText(self.sizing_summary())
         self.size_summary.setVisible(simple and not self.limits_page)
+        if self.risk_level():
+            # A level sets all of these itself. Its amount is the only entry left on the page.
+            for widget in (
+                self.sizing_heading,
+                self.fixed_size,
+                self.session_heading,
+                self.unlimited,
+                self.by_budget,
+                self.budget,
+                self.size_summary,
+                self.range_note,
+                self.forward,
+            ):
+                widget.hide()
+            for name in (*FIELDS, "spread"):
+                self._show_field(name, False)
+
+    def risk_level(self):
+        """The chosen level while Simple offers it for Provide liquidity. Otherwise none."""
+        on = self.simple.isChecked() and self.mode.currentData() == "Two-sided range"
+        return self.level.currentText() if on and self.level.currentIndex() else ""
 
     def sizing_summary(self):
         """Describe current amounts; preview remains the authority for valid orders."""
@@ -867,6 +916,8 @@ class TradeSetup(QFrame):
 
     def sizing_issue(self):
         """Advisory only. Preview rechecks actual balances, prices and trading rules."""
+        if self.risk_level():
+            return None  # A level sizes its orders inside its own check.
         mode = self.mode.currentData()
         active = self.by_budget.isChecked()
         values = {}
@@ -910,7 +961,24 @@ class TradeSetup(QFrame):
         if not isinstance(held, Decimal) or not held.is_finite() or self.budget.free_balances() is None:
             return None
         mode = self.mode.currentData()
-        review = "Review Limits or use Suggest from balances to refresh generated values."
+        review = (
+            "Review Limits. Suggest from balances replaces only limits you did not type. "
+            "Clear a limit to have it suggested again. Limits saved today can only be tightened."
+        )
+        if self.limits_day is not None and self.budget.server_ms:
+            # The exchange clock of the last check decides which UTC day it is.
+            today = self.budget.server_ms // DAY_MS
+            if self.limits_day == today:
+                local = time.strftime("%H:%M", time.localtime((today + 1) * DAY_MS // 1000))
+                review = (
+                    "These limits were set with today's first order. "
+                    f"You can only tighten them until midnight UTC ({local} here)."
+                )
+            else:
+                review = (
+                    "These limits are left from an earlier day. "
+                    "Suggest from balances replaces the ones you did not type."
+                )
         try:
             low = parse_field("min_firo", self.fields["min_firo"].text(), mode)
             high = parse_field("max_firo", self.fields["max_firo"].text(), mode)
@@ -1021,6 +1089,9 @@ class TradeSetup(QFrame):
             self.set_rules(None)
         self.clear_error()
         simple = self.simple.isChecked()
+        level = self.risk_level()
+        if level:
+            self.clear_budget()  # A level sizes its own orders.
         self.limits_page = simple and limits
         self.heading.setText("Limits" if self.limits_page else "Strategy" if simple else "Settings")
         title = "Goal" if simple else "Strategy"
@@ -1049,6 +1120,20 @@ class TradeSetup(QFrame):
             )
             self._show_field(name, visible)
         paired = mode == "Two-sided range"
+        offered = simple and paired and self.venue in MAX_SIDE_USDT and not self.limits_page
+        for widget in (self.level_label, self.level):
+            widget.setVisible(offered)
+        self._show_field("depth_usdt", offered and bool(level))
+        if offered and level:
+            self.labels["depth_usdt"].setText(
+                f"Keep on each side (USDT, up to {MAX_SIDE_USDT[self.venue]})"
+            )
+            self.fields["depth_usdt"].setPlaceholderText(
+                f"{LEVELS[level].share_pct}% of your smaller balance"
+            )
+        self.level_limits.setVisible(bool(level))
+        for name in LIMITS:
+            self.fields[name].setReadOnly(bool(level))
         self.fixed_size.setVisible(paired and not self.limits_page)
         self.refresh_heading.setVisible(not simple and paired)
         self.inventory_heading.setVisible(not simple and paired)
@@ -1163,6 +1248,8 @@ class TradeSetup(QFrame):
             return "Maximum spend is the total FIRO at your limit price plus the fee reserve."
         if mode == "Limit sell":
             return "Sale value assumes the full amount fills at your limit price, before fees."
+        if level := self.risk_level():
+            return f"{level} risk level. Preview shows its limits for today and what you risk."
         data = self.values()
         for name in field_names(mode):
             if name in _ADVANCED:

@@ -5,6 +5,7 @@ from decimal import Decimal as D
 
 from .execution import (
     DAY_MS,
+    OPERATOR_SETTLED,
     Ledger,
     TradingError,
     _activity_fills,
@@ -101,16 +102,21 @@ def _limits(row):
     return Limits(*(D(row[k]) for k in ("floor", "cap", "daily", "loss")))
 
 
-def saved(profile, venue="MEXC"):
+def saved_day(profile, venue="MEXC"):
+    """The newest saved limits and the exchange day they belong to. They bind on that day only."""
     ledger = Ledger(venue)
     with _journal(profile) as db:
         if not _has_table(db, ledger.days):
-            return None
+            return None, None
         # A manual closure may have stopped a day before any limits were set.
         row = db.execute(
             f"SELECT * FROM {ledger.days} WHERE floor IS NOT NULL ORDER BY day DESC LIMIT 1"
         ).fetchone()
-        return _limits(row) if row else None
+        return (_limits(row), row["day"]) if row else (None, None)
+
+
+def saved(profile, venue="MEXC"):
+    return saved_day(profile, venue)[0]
 
 
 def legacy_nonkyc_fills(profile):
@@ -154,7 +160,7 @@ class BalanceMismatch(TradingError):
         reason = "Only confirm if you independently verified the difference as a transfer."
         if closed_ids:
             reason = (
-                f"Check manually closed tickets {', '.join(closed_ids)} at {venue}. "
+                f"Check manually closed or settled tickets {', '.join(closed_ids)} at {venue}. "
                 "Only confirm fills if their executions and fees explain the change. "
                 "Confirm a transfer only if you verified it independently."
             )
@@ -186,13 +192,14 @@ def _manual_closures(db, ledger, since, day):
     # Earlier journals cannot link a manual closure to the exchange's UTC day.
     if not _has_column(db, "orders", "closed_day") or not _has_table(db, ledger.days):
         return ()
+    # A hand-settled order lacks trades as well, so its fills can explain the difference too.
     return tuple(
         row["client_id"]
         for row in db.execute(
             f"""SELECT o.client_id FROM orders o JOIN {ledger.days} d ON d.day=o.closed_day
-                WHERE o.venue=? AND o.terminal=1 AND o.status='Operator verified closed'
+                WHERE o.venue=? AND o.terminal=1 AND o.status IN ('Operator verified closed',?)
                 AND d.stopped=2 AND o.closed_day>=? AND o.closed_day<? ORDER BY o.rowid""",
-            (ledger.venue, since, day),
+            (ledger.venue, OPERATOR_SETTLED, since, day),
         )
     )
 
@@ -226,7 +233,7 @@ def _rollover(db, ledger, day, totals):
 
 @accounting_precision
 def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_ids=()):
-    """Record verified totals and any manually closed tickets the operator matched to fills."""
+    """Record verified totals and the manually closed or settled tickets matched to fills."""
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
     totals = _totals(market, ledger)
@@ -248,7 +255,7 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_id
             _rollover(db, ledger, day, totals)
         except BalanceMismatch as mismatch:
             if external_ids and external_ids != mismatch.closed_ids:
-                raise TradingError("Manually closed tickets changed. Preview again.")
+                raise TradingError("Manually closed or settled tickets changed. Preview again.")
             db.execute(f"""CREATE TABLE IF NOT EXISTS {ledger.balances} (
                 day INTEGER PRIMARY KEY, base TEXT NOT NULL, cash TEXT NOT NULL,
                 after_fill INTEGER NOT NULL, external_ids TEXT
@@ -270,6 +277,25 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_id
 
 
 _STOP = "Daily loss stop. Check {venue} orders and wait until the next UTC day."
+# A setup check or a preview met the stop. It saves nothing, so the day stays open.
+_AT_STOP = (
+    "Daily loss stop: at a bid of {bid:f} USDT the account is worth no more than today's loss "
+    "stop allows, so no order can be placed now. Check again if the price recovers. Only a "
+    "running session blocks trading until midnight UTC."
+)
+# The same at a bid that a session saved before its orders were settled. Only a session
+# clears that bid, and none can start, so these checks refuse until the next UTC day.
+_AT_SAVED_BID = (
+    "Daily loss stop: a session saved a bid of {bid:f} USDT before its orders were settled. "
+    "At that bid the account is worth no more than today's loss stop allows, so no order can "
+    "be placed until the next UTC day."
+)
+# A preview met only the tighter stop entered for it. The stop saved today is not met.
+_AT_OWN_STOP = (
+    "Daily loss stop: at a bid of {bid:f} USDT the account is worth no more than the loss stop "
+    "entered for this preview allows. It is tighter than the one saved today. No order can "
+    "be placed with it now."
+)
 
 
 class WorkingOrderRisk(TradingError):
@@ -374,14 +400,17 @@ class Exposure:
         )
 
 
-def _saved_day(db, ledger, row, bid, *, consume_pending=False):
+def _saved_day(db, ledger, row, bid, *, consume_pending=False, latch=True):
     """Value settled holdings before accepting any new policy or order.
 
-    A diagnostic may trip the saved stop. It cannot consume a deferred mark,
-    reset the opening balance or change the operator's limits.
+    Only a session saves the stop. A setup check or a preview refuses at it with
+    latch=False and writes nothing. Neither can consume a deferred mark, reset the
+    opening balance or change the operator's limits.
     """
     if row["stopped"] == 2:
-        raise TradingError(f"Manual closure. Verify {ledger.venue} activity before the next UTC day.")
+        raise TradingError(
+            f"Manual closure or settlement. Verify {ledger.venue} activity before the next UTC day."
+        )
     if row["stopped"] != 0:
         raise TradingError(_STOP.format(venue=ledger.venue))
     day = row["day"]
@@ -391,6 +420,7 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
     firo, usdt = D(row["base"]) + base, D(row["cash"]) + cash
     # Check a missed mark after settlement, even across a restart.
     columns = row.keys()
+    prior_bid = None
     if "pending_bid" in columns and row["pending_bid"] is not None:
         if _unresolved(db):
             raise TradingError(f"Resolve pending {ledger.venue} orders before checking the loss stop.")
@@ -402,6 +432,11 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
             db.execute(f"UPDATE {ledger.days} SET pending_bid=NULL WHERE day=?", (day,))
     # Missing or lagging account totals must not hide a loss on settled holdings.
     if usdt + firo * bid <= opening - prior.loss_usdt:
+        if not latch:
+            # The saved bid stays for the day, so it is named whenever the stop is met there too.
+            if prior_bid is not None and usdt + firo * prior_bid <= opening - prior.loss_usdt:
+                raise TradingError(_AT_SAVED_BID.format(bid=prior_bid))
+            raise TradingError(_AT_STOP.format(bid=bid))
         db.execute(f"UPDATE {ledger.days} SET stopped=1 WHERE day=?", (day,))
         # Persist the stop before raising. No proposed limit has been written.
         db.commit()
@@ -410,8 +445,8 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False):
 
 
 @accounting_precision
-def check_saved_stop(profile, market, *, venue):
-    """Apply an authenticated setup check to an existing UTC day only."""
+def check_saved_stop(profile, market, *, venue, latch=True):
+    """Apply an authenticated check to an existing UTC day only. A setup check never latches."""
     ledger = Ledger(venue)
     day = exchange_day(market.server_ms)
     with _journal(profile) as db:
@@ -421,12 +456,12 @@ def check_saved_stop(profile, market, *, venue):
         _check_day(db, ledger, day)
         row = _last(db, ledger)
         if row and row["day"] == day:
-            _saved_day(db, ledger, row, market.bid)
+            _saved_day(db, ledger, row, market.bid, latch=latch)
 
 
 @accounting_precision
-def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC"):
-    """Only confirmed sessions may set a daily baseline or change limits."""
+def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC", latch=True):
+    """Only confirmed sessions may set a daily baseline, change limits or latch the stop."""
     if any(ticket.venue != venue for ticket in orders):
         raise TradingError("Unexpected venue for the daily limits.")
     if not isinstance(limits, Limits):
@@ -447,7 +482,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
             opening = usdt + firo * market.bid
         else:
             prior, opening, firo, usdt, used = _saved_day(
-                db, ledger, row, market.bid, consume_pending=True
+                db, ledger, row, market.bid, consume_pending=latch, latch=latch
             )
             after = row["after_fill"]
             if _totals(market, ledger) != (firo, usdt):
@@ -457,6 +492,9 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC")
             if not limits.tighter_than(prior):
                 raise TradingError(f"{ledger.venue} limits can only be tightened until midnight UTC.")
         exposure = Exposure(day, limits, opening, firo, usdt, used, orders, rate, venue)
+        if not latch and exposure.equity(market.bid) <= opening - limits.loss_usdt:
+            # A preview meets its own tighter stop. The check below would tell it to wait a day.
+            raise TradingError(_AT_OWN_STOP.format(bid=market.bid))
         # Never lock in a proposed policy which the order cannot satisfy.
         exposure.check(market.bid)
         if commit:

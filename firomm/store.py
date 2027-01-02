@@ -83,15 +83,50 @@ def _connect(path, **options):
     return sqlite3.connect(path, **options)
 
 
+_NOT_WRITABLE = (
+    "Profile not writable. Free disk space or check the folder's permissions, then restart FiroMM."
+)
+
+
+def writer_lock(profile: Path):
+    """Take the profile's single-writer lock. Closing the connection releases it."""
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = profile / "writer.lock"
+    lock = _connect(path, timeout=0)
+    if not os.access(path, os.W_OK):
+        # SQLite opens a file it may not write read-only, and BEGIN IMMEDIATE then locks
+        # nothing: every desk would take the profile at once.
+        lock.close()
+        raise RuntimeError(_NOT_WRITABLE)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        if not path.stat().st_size:
+            # Locking an empty database writes a rollback journal, which fails on a full
+            # disk. Give the file one page, once. From then on the lock needs no space.
+            try:
+                lock.execute("PRAGMA user_version=1")
+                lock.commit()
+            except sqlite3.OperationalError:
+                # No room for the page, or another desk is reading the file this instant.
+                # The lock itself was taken, so hold it as before. The next start retries.
+                lock.rollback()
+            # Either way the lock was released. Another desk that took it meanwhile keeps it.
+            lock.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        lock.close()
+        # The code is SQLite's extended one. Its low byte says what kind of failure it was.
+        if exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+            raise RuntimeError("Profile busy. Close the other desk first.") from exc
+        raise RuntimeError(_NOT_WRITABLE) from exc
+    return lock
+
+
 class Store:
-    def __init__(self, profile: Path):
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.lock = _connect(profile / "writer.lock", timeout=0)
-        try:
-            self.lock.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            self.lock.close()
-            raise RuntimeError("Profile busy or unwritable. Close the other desk first.") from exc
+    def __init__(self, profile: Path, lock=None):
+        # The order journal and the key vault rely on the same lock but not on this
+        # database. A caller that passes its own lock keeps it when the database fails.
+        self.owns_lock = lock is None
+        self.lock = writer_lock(profile) if lock is None else lock
         try:
             self.pending_backup = None
             path = profile / "desk.sqlite"
@@ -250,7 +285,8 @@ class Store:
     def close(self):
         if hasattr(self, "db"):
             self.db.close()
-        self.lock.close()
+        if self.owns_lock:
+            self.lock.close()
         if self.pending_backup:
             with suppress(OSError):
                 self.pending_backup[0].unlink(missing_ok=True)

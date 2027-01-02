@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
+from itertools import chain, repeat
 from threading import Event
 from unittest.mock import patch
 
@@ -11,15 +12,14 @@ from firomm.execution import Report, Ticket, new_id, outstanding, reconcile, res
 from firomm.model import EPOCH
 from firomm.reads import ReadError
 from firomm.trading import SessionUpdate
+from tests import borrow
 from tests import test_trade_dialog as fixtures
 from tests.test_trading import BOOK, RANGE, price_book, report
 
 
 class TradingStatusTests(unittest.TestCase):
     def setUp(self):
-        self.harness = fixtures.TradeDialogTests()
-        self.addCleanup(self.harness.doCleanups)
-        self.harness.setUp()
+        self.harness = borrow(self, fixtures.TradeDialogTests)
 
     def dialog(self, venue="NonKYC"):
         return self.harness.dialog(venue)
@@ -35,6 +35,40 @@ class TradingStatusTests(unittest.TestCase):
     def assert_no_requests(self):
         for client in self.harness.clients.values():
             client.assert_not_called()
+
+    def test_long_detail_is_cut_at_a_sentence_end_and_kept_whole_in_the_tooltip(self):
+        panel = self.dialog().operation_status
+        warning = (
+            "Unresolved buy on MEXC may still be live. Check the exchange directly. "
+            "No cancellation request was sent for the buy. "
+            "Reason: MEXC read failed. Check the connection and response format. "
+            "MEXC answered the buy order with HTTP 400, exchange code 30004. "
+            "Check the order settings, balances and exchange status, then preview again."
+        )
+        panel.display("Recovery required", warning)
+        shown = panel.detail.text()
+        self.assertLessEqual(len(shown), 261)
+        self.assertTrue(
+            shown.endswith("MEXC answered the buy order with HTTP 400, exchange code 30004. …"), shown
+        )
+        self.assertEqual(panel.detail.toolTip(), warning)
+        # The usual warning during an exchange pause still fits, with its last sentence.
+        paused = (
+            "Unresolved buy on MEXC may still be live. Check the exchange directly. "
+            "No cancellation request was sent for the buy or sell. "
+            "MEXC is refusing requests for about 60 more min. "
+            "Cancel pending cannot work until then; cancel on the exchange website if you can."
+        )
+        panel.display("Recovery required", paused)
+        self.assertEqual(panel.detail.text(), paused)
+        # A text with no sentence end in reach is cut hard, and so is one whose only
+        # sentence end comes too early to say anything.
+        panel.display("Recovery required", "x" * 300)
+        self.assertEqual(panel.detail.text(), "x" * 257 + "…")
+        panel.display("Recovery required", "Short. " + "x" * 300)
+        self.assertEqual(panel.detail.text(), ("Short. " + "x" * 300)[:257] + "…")
+        panel.display("Recovery required", "Short text.")
+        self.assertEqual(panel.detail.text(), "Short text.")
 
     def test_panel_stays_outside_both_scrolling_panes(self):
         d = self.dialog()
@@ -80,6 +114,21 @@ class TradingStatusTests(unittest.TestCase):
         bar = d.scroll.verticalScrollBar()
         self.assertEqual(bar.value(), min(d.response.y(), bar.maximum()))
 
+    def test_order_details_hint_shows_a_risk_levels_sentences_before_the_order_review(self):
+        d = self.dialog()
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Balanced")
+        self.harness.unlock(d, d.preview)
+        self.harness.wait(d.start.isVisible)
+        self.assertEqual(d.operation_status.action.text(), "View order details")
+        d.operation_status.action.click()
+        # The sentences stand above the order review card. The page stops at their first line.
+        terms, view = d.dashboard.terms, d.scroll.viewport()
+        self.assertEqual(terms.mapTo(view, terms.rect().topLeft()).y(), 0)
+        self.assertGreater(d.response.mapTo(view, d.response.rect().topLeft()).y(), 0)
+        self.assertFalse(d.control.confirm.is_set())
+        self.harness.clients[d.venue].return_value.submit.assert_not_called()
+
     def test_balance_review_hint_never_records_totals(self):
         d, client, transfer = self.harness.balance_transfer("NonKYC")
         client.preflight.return_value = transfer
@@ -113,6 +162,40 @@ class TradingStatusTests(unittest.TestCase):
         self.assertEqual(d.operation_status.action.text(), "View details")
         d.fields["limit"].setText("1.00")
         self.assertIn("Ready to preview", d.operation_status.heading.text())
+        client.submit.assert_not_called()
+
+    def test_a_paused_session_says_so_and_stop_still_ends_it(self):
+        d = self.dialog("MEXC")
+        client = self.harness.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        # A one-shot order is never placed twice, so its review promises no pause.
+        self.harness.preview(d)
+        self.assertNotIn("no usable answer", d.consent.text())
+        d.stop.click()
+        self.harness.wait(lambda: d.control is None)
+        # After the review no account check of the confirmed session gets an answer.
+        unanswered = ReadError("MEXC read timed out.", transient=True)
+        client.preflight.side_effect = chain([market], repeat(unanswered))
+        self.harness.preview(d, "Two-sided range")
+        # An outage can outlast every cancellation attempt, so the line promises no cancellation.
+        self.assertIn(
+            "If MEXC gives no usable answer, FiroMM waits and quotes again inside these limits, but only "
+            "once its open orders are verified closed. Waiting does not extend the session.",
+            d.consent.text(),
+        )
+        self.assertNotIn("cancels its open orders", d.consent.text())
+        d.start.click()
+        self.harness.wait(lambda: d.stage.text() == "Paused")
+        self.assertEqual(d.operation_status.heading.text(), "MEXC · Paused")
+        self.assertIn(
+            "MEXC gave no usable answer. Next planned check in", d.operation_status.detail.text()
+        )
+        self.assertIn(
+            "Paused. MEXC gave no usable answer. FiroMM has no orders on the exchange. Next check in 12 s.",
+            d.activity.toPlainText(),
+        )
+        d.stop.click()
+        self.harness.wait(lambda: d.control is None)
         client.submit.assert_not_called()
 
     def test_wait_stop_and_cleanup_have_distinct_states_without_new_requests(self):
@@ -230,26 +313,33 @@ class TradingStatusTests(unittest.TestCase):
 
         client.cancel.side_effect = cancel
         client.query.side_effect = interrupted
-        trade_dialog._run(
-            self.harness.profile, self.harness.entries[d.venue], d.venue, RANGE, "preview", control
-        )
+        with patch("firomm.trading._pause"):
+            trade_dialog._run(
+                self.harness.profile, self.harness.entries[d.venue], d.venue, RANGE, "preview", control
+            )
         self.assertTrue(control.interrupted)
-        self.assertEqual(client.cancel.call_count, 2)
+        # Cleanup asks eight more times for the buy whose cancellation could not be sent.
+        self.assertEqual(client.cancel.call_count, 10 if fail_cancel else 2)
         stage, result = list(control.events.queue)[-1]
         self.assertEqual(stage, "done")
         self.assertIn("Desktop interrupted", result)
         self.assertIn("Check open orders", result)
         d.control = control
+        for stage, update in list(control.events.queue):
+            if stage == "snapshot":
+                d.dashboard.running(RANGE, update)
         d.reset(result)
         return d
 
     def test_interrupted_session_keeps_the_warning_above_the_receipt(self):
         d = self.interrupted_query()
         self.assertFalse(outstanding(self.harness.profile))
+        # The monitor valued the session while it ran. After an interruption the receipt does not.
+        self.assertEqual([t.value.text() for t in d.dashboard.results], ["0", "—", "—"])
         self.assertIn("Session needs review", d.operation_status.heading.text())
         self.assertIn("Desktop interrupted", d.operation_status.detail.text())
         self.assertIn("Check open orders", d.operation_status.detail.text())
-        self.assertIn("NonKYC request stopped.", d.operation_status.detail.text())
+        self.assertIn("Session ended. Bought 0 FIRO", d.operation_status.detail.text())
 
     def test_interrupted_session_keeps_failed_cancellation_in_recovery(self):
         d = self.interrupted_query(fail_cancel=True)

@@ -36,6 +36,7 @@ from firomm.live_limits import (
     check_saved_stop,
     confirm_balances,
     saved,
+    saved_day,
 )
 from firomm.model import EPOCH, TRADING_VENUES, Book
 from firomm.trading import Session, preview, resolve
@@ -339,7 +340,12 @@ class JournalTests(unittest.TestCase):
         self.assess(replace(BOOK, server_ms=EPOCH + DAY_MS))
         self.assertEqual(saved(self.profile), LIMITS)
 
-    def test_loss_latches_on_preview_only_against_confirmed_threshold(self):
+    def test_saved_limits_come_with_the_exchange_day_they_belong_to(self):
+        self.assertEqual(saved_day(self.profile), (None, None))
+        self.assess(replace(BOOK, server_ms=EPOCH + DAY_MS + 5))
+        self.assertEqual(saved_day(self.profile), (LIMITS, EPOCH // DAY_MS + 1))
+
+    def test_loss_latches_without_commit_only_against_confirmed_threshold(self):
         self.assess()
         down = replace(BOOK, bid=BOOK.bid - D(".01"))
         with self.assertRaises(TradingError):
@@ -364,11 +370,10 @@ class JournalTests(unittest.TestCase):
                         preview(plan, missing, profile)
                     preview(plan, BOOK, profile)
                     low = replace(missing, bid=D(".4"), ask=D(".41"))
-                    with self.assertRaisesRegex(TradingError, "Daily loss"):
+                    with self.assertRaisesRegex(TradingError, "Daily loss stop: at a bid of 0.4 USDT"):
                         preview(plan, low, profile)
-                    with self.assertRaisesRegex(TradingError, "Daily loss"):
-                        preview(plan, BOOK, profile)
-                    preview(plan, replace(BOOK, server_ms=EPOCH + DAY_MS), profile)
+                    # A preview saves nothing, so the day is open once the bid is back.
+                    preview(plan, BOOK, profile)
 
     def test_both_sides_reserve_independent_inventory_and_daily_limit(self):
         pair = replace(RANGE, venue="MEXC")
@@ -437,19 +442,80 @@ class JournalTests(unittest.TestCase):
                     self.assertIsNone(row[0])
                 preview(MANUAL, transfer, profile)
 
-    def test_preview_latches_saved_loss_before_limit_edit_or_range_rejection(self):
-        for plan in (
-            replace(MANUAL, limits=replace(LIMITS, loss_usdt=D(11))),
-            replace(RANGE, venue="MEXC", limits=LIMITS),
+    def test_preview_at_the_stop_refuses_without_locking_the_day_and_a_session_then_locks_it(self):
+        dip = replace(BOOK, bid=D(".44"), ask=D(".45"))
+        saved = (
+            "today's loss stop allows, so no order can be placed now. Check again if the price "
+            "recovers. Only a running session blocks trading until midnight UTC."
+        )
+        own = (
+            "the loss stop entered for this preview allows. It is tighter than the one saved today. "
+            "No order can be placed with it now."
+        )
+        for plan, book, stop in (
+            # The saved stop comes before the refusal of a looser limit or of the range.
+            (replace(MANUAL, limits=replace(LIMITS, loss_usdt=D(11))), dip, saved),
+            (replace(RANGE, venue="MEXC", limits=LIMITS), dip, saved),
+            # Only the tighter stop of this preview is met, and that one was never saved.
+            (
+                replace(MANUAL, limits=replace(LIMITS, loss_usdt=D(9))),
+                replace(BOOK, bid=D(".455"), ask=D(".46")),
+                own,
+            ),
         ):
             with self.subTest(plan=plan), TemporaryDirectory() as temp:
-                profile = Path(temp)
-                assess(profile, LIMITS, BOOK, (), D(".002"), commit=True)
-                with self.assertRaisesRegex(TradingError, "Daily loss"):
-                    preview(plan, replace(BOOK, bid=D(".44"), ask=D(".45")), profile)
-                self.assertEqual(saved(profile), LIMITS)
-                with self.assertRaisesRegex(TradingError, "Daily loss"):
-                    preview(MANUAL, BOOK, profile)
+                self.profile = Path(temp)
+                journal = self.profile / self.path.name
+                self.assess()
+                before = journal.read_bytes()
+                with self.assertRaises(TradingError) as refused:
+                    preview(plan, book, self.profile)
+                self.assertEqual(
+                    str(refused.exception),
+                    f"Daily loss stop: at a bid of {book.bid} USDT the account is worth no more than "
+                    + stop,
+                )
+                self.assertEqual(journal.read_bytes(), before)
+                preview(MANUAL, BOOK, self.profile)
+                # The first account check of a confirmed session locks the day before any order.
+                self.client.preflight.return_value = dip
+                with self.assertRaisesRegex(TradingError, "wait until the next UTC day"):
+                    self.session().run()
+                self.client.submit.assert_not_called()
+                with self.assertRaisesRegex(TradingError, "wait until the next UTC day"):
+                    preview(MANUAL, BOOK, self.profile)
+
+    def test_preview_leaves_a_deferred_bid_for_the_next_session_to_latch(self):
+        def day():
+            with closing(sqlite3.connect(self.path)) as db:
+                return db.execute("SELECT pending_bid, stopped FROM mexc_days").fetchone()
+
+        risk = self.assess()
+        # A bid that is no loss at settled holdings. Only a session may clear it.
+        risk.defer_mark(self.profile, D(".5"))
+        preview(MANUAL, BOOK, self.profile)
+        self.assertEqual(day(), ("0.5", 0))
+        # A session's own check passes at that bid and clears it.
+        self.assess(commit=False)
+        self.assertEqual(day(), (None, 0))
+        # The totals seen with this bid hid a loss that the settled holdings show.
+        risk.defer_mark(self.profile, D(".44"), (D(100), D(110)))
+        # The saved bid stays for the day. Below it, at it and above it the refusal names it.
+        lower = replace(BOOK, bid=D(".43"), ask=D(".44"))
+        for book in (lower, replace(BOOK, bid=D(".44"), ask=D(".45")), BOOK):
+            with self.assertRaisesRegex(
+                TradingError,
+                "a session saved a bid of 0.44 USDT before its orders were settled. "
+                "At that bid .* no order can be placed until the next UTC day",
+            ):
+                preview(MANUAL, book, self.profile)
+        self.assertEqual(day(), ("0.44", 0))
+        # The bid is back, yet the next session still meets the saved one before any order.
+        self.client.preflight.return_value = BOOK
+        with self.assertRaisesRegex(TradingError, "wait until the next UTC day"):
+            self.session().run()
+        self.client.submit.assert_not_called()
+        self.assertEqual(day()[1], 1)
 
     def session(self, plan=MANUAL, **kw):
         return Session(self.profile, self.entry, plan, Event(), Mock(), **kw)
@@ -1075,6 +1141,7 @@ class JournalTests(unittest.TestCase):
         self.client.fills.side_effect = TimeoutError
         with (
             patch.object(Session, "_wait", return_value=False),
+            patch.object(trading, "_pause"),
             self.assertRaisesRegex(TradingError, "may still be live.*fills"),
         ):
             self.session(plan).run()
@@ -1082,7 +1149,8 @@ class JournalTests(unittest.TestCase):
         self.client.cancel.side_effect = lambda t: report(t, terminal=True)
         self.client.fills.side_effect = fills
         resolve(self.profile, self.entry, "MEXC", cancel=True)
-        self.assertEqual(self.client.cancel.call_count, 3)
+        # Both sides once, eight retries of the ask in cleanup, then the manual cancellation.
+        self.assertEqual(self.client.cancel.call_count, 11)
         self.assertEqual(self.client.cancel.call_args.args[0].side, "sell")
         self.client.query.assert_not_called()
         self.assertIsNone(pending(self.profile))

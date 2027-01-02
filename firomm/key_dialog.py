@@ -21,12 +21,43 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .execution import TradingError, outstanding, pending
+from .execution import (
+    TradingError,
+    bound,
+    can_verify,
+    foreign,
+    outstanding,
+    pending,
+    rebind_all,
+)
 from .reads import ReadError
 from .trading import check_key
 from .vault import MIN_PHRASE, TRADING_SLOTS, Entry, Vault, VaultError, trading_slot
 
 BICONOMY_ACCESS = "Use an approved Biconomy V3 account with only asset.read, spot.read and spot.write."
+# Ends the status line when the checked key is not the one an unresolved order is bound to.
+_OTHER_KEY = (
+    " An order is unresolved under another key. Use Check status in Real trading: "
+    "this key is accepted once it finds that order. It must belong to the same exchange account."
+)
+# The key check looked for the orders the saved key is bound to, and the new key missed one.
+_UNFOUND = (
+    "This key has not found the unresolved order on {venue}, or {venue} described it in a way "
+    "FiroMM cannot read. Use a key of the same {venue} account. If the order is already closed, "
+    "resolve it in Real trading with the saved key first."
+)
+_TAKEN_OVER = " The unresolved order is now handled with this key."
+# The vault write failed after the hand-over, and the orders could not be handed back either.
+_STRANDED = (
+    "Nothing was saved, and the unresolved order is now tied to the key you entered. "
+    "Check and save this same key again."
+)
+# Biconomy has no lookup by our order ID, so Real trading never accepts another key there.
+_OTHER_BICONOMY_KEY = (
+    " An order is unresolved under another key. Biconomy orders can only be checked or "
+    "cancelled with the key that placed them. With this key, Verify manually in Real trading "
+    "can only close an order that Biconomy never acknowledged."
+)
 
 
 _SCOPES = {
@@ -38,11 +69,16 @@ _SCOPES = {
 }
 
 
-def _verify(slot, entry, cancelled, results):
+def _verify(slot, entry, cancelled, results, find=()):
     venue = slot.removesuffix(" trading")
     error = ""
+    found = {}
     try:
-        check_key(venue, entry, cancelled, trading=slot in TRADING_SLOTS)
+        # Orders to look up are passed only when the new key has to find some.
+        extra = {"find": find} if find else {}
+        found = check_key(venue, entry, cancelled, trading=slot in TRADING_SLOTS, **extra) or {}
+        if any(found.get(ticket.client_id) is None for ticket in find):
+            error = _UNFOUND.format(venue=venue)
     except ReadError as exc:
         if exc.retry_after or exc.status == 429:
             error = f"{venue} rate limit reached. Wait before retrying."
@@ -51,7 +87,7 @@ def _verify(slot, entry, cancelled, results):
     except Exception:  # noqa: BLE001 - never display request details or credentials
         error = "Key check failed. Check the connection and try again."
     if not cancelled.is_set():
-        results.put((slot, entry, error))
+        results.put((slot, entry, error, found))
 
 
 def _field(name):
@@ -344,7 +380,7 @@ class KeyDialog(QDialog):
             same = saved and saved.key == self.key.text() and saved.secret == self.secret.text()
             self.save.setText("Check saved key" if same else "Check and save")
 
-    def commit(self, delete, *, checked=None):
+    def commit(self, delete, *, checked=None, found=None):
         if not self.vault.unlocked or self._check or self.timeout.expired():
             return
         slot = self.venue.currentData()
@@ -354,13 +390,35 @@ class KeyDialog(QDialog):
             if saved and saved != entry and not self.authorize.isChecked():
                 raise VaultError("Confirm replacement or deletion first.")
             order = pending(self.profile) if slot in TRADING_SLOTS else None
-            # Allow restoring a missing entry or correcting the matching key's secret.
-            if (
-                order
-                and trading_slot(order.venue) == slot
-                and (delete or order not in outstanding(self.profile, entry.key))
-            ):
+            held = bool(order) and trading_slot(order.venue) == slot
+            if held and delete:
                 raise VaultError("Resolve the order in Real trading before changing this key.")
+            # A key other than the one the order is bound to may be saved. Real trading
+            # accepts it for that order only after a signed lookup with it has found the order.
+            # Unresolved orders always share one exchange, so any such order is this slot's.
+            others = foreign(self.profile, entry.key) if held else ()
+            if (
+                others
+                and slot.startswith("Biconomy")
+                and not all(
+                    can_verify(self.profile, ticket)
+                    for ticket in outstanding(self.profile)
+                    if ticket.client_id in others
+                )
+            ):
+                # Biconomy has no such lookup. Another key could only close by hand an order
+                # that Biconomy never acknowledged, so the key of a known order must stay.
+                # This call refuses the key with the journal's own text.
+                outstanding(self.profile, entry.key)
+            # An order the exchange acknowledged stays with its key, and the typed phrases of
+            # Real trading need that key. A key that is to replace it must therefore find
+            # every such order first. The key check looks them up, and the save hands them over.
+            moving = (
+                bound(self.profile, saved.key)
+                if others and saved and saved.key != entry.key and not slot.startswith("Biconomy")
+                else ()
+            )
+            other = bool(set(others) - {ticket.client_id for ticket in moving})
             # The journal may have blocked while checking outstanding orders.
             if self.timeout.expired():
                 return
@@ -375,16 +433,50 @@ class KeyDialog(QDialog):
                 if not self.permission.isHidden() and not self.permission.isChecked():
                     raise VaultError("Confirm the key permissions on the exchange first.")
                 if checked is None:
-                    self.start_check(slot, entry)
+                    self.start_check(slot, entry, moving)
                     return
                 if checked != (slot, entry):
                     raise VaultError("API fields changed. Check the key again.")
+                ids = found or {}
+                if any(not ids.get(ticket.client_id) for ticket in moving):
+                    raise VaultError("Unresolved orders changed. Check the key again.")
+                # Hand the orders over before the saved key is replaced. If the save then
+                # fails, the vault still holds the saved key, so the orders go back to it:
+                # a key that is in no vault must not be the only one that can close them.
+                handed = [(t, ids[t.client_id]) for t in moving]
+                if handed:
+                    rebind_all(self.profile, entry.key, handed)
                 if saved != entry:
-                    self.vault.save(slot, entry)
+                    try:
+                        self.vault.save(slot, entry)
+                    except (VaultError, OSError, ValueError):
+                        if handed:
+                            try:
+                                rebind_all(self.profile, saved.key, handed)
+                            except TradingError:
+                                # Neither file could be written. The orders stay with the
+                                # entered key, so say that exactly this key has to be saved.
+                                raise VaultError(_STRANDED) from None
+                        elif held and saved and saved.key != entry.key:
+                            # An earlier attempt may have left the orders with this key.
+                            # The instruction must not get lost when the write fails again.
+                            # It belongs to the trading entry of the order's exchange alone.
+                            # In the read-only entry, saving this key would repair nothing.
+                            try:
+                                stranded = bound(self.profile, entry.key)
+                            except TradingError:
+                                stranded = ()
+                            if stranded:
+                                raise VaultError(_STRANDED) from None
+                        raise
                 self.last_saved = slot
                 scope = "Key and permissions" if slot.startswith("MEXC") else "Read access"
                 action = "Saved encrypted." if saved != entry else "Saved key unchanged."
                 message = f"{scope} verified. {action} Vault locked."
+                if moving:
+                    message += _TAKEN_OVER
+                if other:
+                    message += _OTHER_BICONOMY_KEY if slot.startswith("Biconomy") else _OTHER_KEY
         except (VaultError, TradingError) as exc:
             if not self.vault.unlocked:
                 self.lock()
@@ -397,13 +489,13 @@ class KeyDialog(QDialog):
         self.lock()
         self.status.setText(message)
 
-    def start_check(self, slot, entry):
+    def start_check(self, slot, entry, find=()):
         self.mask()
         self.pages.setEnabled(False)
         self.status.setText(f"Checking {self.venue.currentText()}… Lock to cancel.")
         self._check = (Event(), Queue())
         try:
-            Thread(target=_verify, args=(slot, entry, *self._check), name="check-api-key").start()
+            Thread(target=_verify, args=(slot, entry, *self._check, find), name="check-api-key").start()
         except RuntimeError:
             self.cancel_check()
             self.status.setText("Could not start the key check. Nothing was saved.")
@@ -414,7 +506,7 @@ class KeyDialog(QDialog):
         if not self._check or self.timeout.expired():
             return
         try:
-            slot, entry, error = self._check[1].get_nowait()
+            slot, entry, error, found = self._check[1].get_nowait()
         except Empty:
             return
         self.cancel_check()
@@ -422,7 +514,7 @@ class KeyDialog(QDialog):
             self.status.setText(error + " Nothing was saved.")
             return
         # Recheck replacement consent and any pending order after the network round trip.
-        self.commit(False, checked=(slot, entry))
+        self.commit(False, checked=(slot, entry), found=found)
 
     def event(self, event):
         if event.type() == QEvent.WindowDeactivate and hasattr(self, "timeout"):

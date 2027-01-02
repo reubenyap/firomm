@@ -44,7 +44,7 @@ def mexc_rules(defaults, info) -> Rules:
     if not (
         type(defaults["code"]) is int
         and defaults["code"] in (0, 200)
-        and defaults.get("msg", "success") in ("success", "Success")
+        and defaults.get("msg") in (None, "success", "Success")
         and isinstance(defaults["data"], list)
         and "FIROUSDT" in defaults["data"]
         and item

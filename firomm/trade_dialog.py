@@ -6,7 +6,8 @@ from math import ceil
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -26,12 +27,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import trade_drafts
+from . import awake, trade_drafts, trade_levels
 from .execution import (
+    DAY_MS,
     TradingError,
     can_verify,
     confirm_fee,
     dashboard_records,
+    exchange_day,
     history,
     last_report,
     order_cursor,
@@ -40,9 +43,10 @@ from .execution import (
     pending_fee,
     recovery_rows,
     verify_closed,
+    verify_settled,
 )
 from .key_dialog import BICONOMY_ACCESS, KeyDialog, _field, _IdleTimer
-from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved
+from .live_limits import BalanceMismatch, check_saved_stop, confirm_balances, saved_day
 from .model import TRADING_VENUES
 from .reads import ReadError
 from .theme import DeskHeader, restyle
@@ -64,7 +68,9 @@ from .trade_setup import _QUOTE_OPTIONS, TradeSetup, label, number
 from .trade_setup import button as action_button
 from .trade_status import TradingStatus
 from .trading import (
+    CANCEL_PAUSED,
     CLIENTS,
+    FILLS_UNVERIFIED,
     INTERVAL,
     MODES,
     OPEN_WARNING,
@@ -82,9 +88,37 @@ from .trading import (
 from .vault import Vault, VaultError, trading_slot
 
 KEY_IDLE = 300
+# The confirm buttons appear where another control was a moment ago. Hold them this
+# long, so a click already on its way to that control cannot authorize anything.
+CONFIRM_DELAY_MS = 1000
+_AWAKE_NOTE = (
+    " FiroMM asks this computer to stay awake while the session runs."
+    " Closing the lid, sleep or power loss still leaves orders live on the exchange."
+)
+_RECOVERY_ONLY = (
+    "Paper desk unavailable. Only recovery works now. "
+    "To trade again, repair the paper profile and restart FiroMM."
+)
 _DEPTH_HINT = "Too little depth. Review the order sizes on the dashboard."
 _BALANCE_FIELDS = {"total", "clip", "target_firo", "skew_bp", *_LIMITS}
 _INPUT = (QEvent.KeyPress, QEvent.MouseButtonPress, QEvent.Wheel)
+
+
+class _FirstFrame(QObject):
+    """Call back once, after the event-loop pass that first paints one of these buttons."""
+
+    def __init__(self, parent, buttons, callback):
+        super().__init__(parent)
+        self._callback = callback
+        for button in buttons:
+            button.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Paint and self._callback:
+            callback, self._callback = self._callback, None
+            QTimer.singleShot(0, self.parent(), callback)
+            self.deleteLater()
+        return False
 
 
 class _Keys:
@@ -160,8 +194,11 @@ class _Control:
         self.deadline = None
         self.session_cursor = None
         self.session_error = False
+        self.ended_at = None
         self.problem = False
         self.interrupted = False
+        # The receipt shows no valuation: the session ended interrupted, or the computer slept.
+        self.unvalued = False
         self.external_ids = ()
         self.confirm_fills = False
         self.events = Queue()
@@ -170,17 +207,17 @@ class _Control:
 
     def is_set(self, *, heartbeat=False):
         with self._clock_lock:
-            now = time.monotonic()
-            if (
-                self.worker_failed.is_set()
-                or not 0 <= now - self.beat < 3
-                or abs(time.time() - now - self.offset) > 3
-            ):
+            now, wall = time.monotonic(), time.time()
+            slept = abs(wall - now - self.offset) > 3
+            if self.worker_failed.is_set() or not 0 <= now - self.beat < 3 or slept:
                 if not self.abort.is_set():
                     self.interrupted = True
+                # Time asleep is missing from the age of the last bid, also after a stop request.
+                self.unvalued = self.unvalued or slept
                 self.abort.set()
             elif heartbeat:
-                self.beat = now
+                # Renew both marks, as the key lock does, or slow clock drift adds up over hours.
+                self.beat, self.offset = now, wall - now
             return self.abort.is_set()
 
     def set(self):
@@ -209,26 +246,46 @@ class _Suggestions:
     fields: dict
     warning: str
     refresh: bool
+    # Setup checkboxes the draft turns on, by name. The form applies them and never stores them.
+    switches: tuple = ()
+    # The newest saved limits and their UTC day, once that day has passed. They no longer bind.
+    previous: tuple | None = None
 
 
-def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None):
-    result = "Stopped. Check the exchange for any outstanding orders."
+def _day_limits(profile, venue, market):
+    """The saved limits that bind at this check, or else those of an earlier day with that day."""
+    policy, day = saved_day(profile, venue=venue)
+    if policy and day != exchange_day(market.server_ms):
+        # Saved limits bind on their own UTC day. Later they only show what changes.
+        return None, (policy, day)
+    return policy, None
+
+
+def _as_tight(name, text, saved):
+    """Whether a typed limit is at least as tight as the saved one. Only such a limit stays."""
+    try:
+        own = parse_field(name, text, "")
+    except FieldError:
+        return False
+    return own >= saved if name == "min_firo" else own <= saved
+
+
+def _run(profile, entry, venue, plan, action, control, verification=None, *, entered=None, level=None):
+    cautious = result = "Stopped. Check the exchange for any outstanding orders."
     try:
         if action == "fee" and venue == "Biconomy":
             if not control.is_set():
                 confirm_fee(profile, entry.key, *verification)
                 result = "Recorded the verified Biconomy fee currency."
             return
-        if action == "verify":
+        if action in ("verify", "settle"):
             sampled_at = time.monotonic()
             server_ms = CLIENTS[venue](None, control).server_ms()
             if not control.is_set():
-                verify_closed(
-                    profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at
-                )
-                result = (
-                    f"Recorded external verification. {venue} orders are blocked until midnight UTC."
-                )
+                record = verify_settled if action == "settle" else verify_closed
+                record(profile, entry.key, *verification, server_ms=server_ms, sampled_at=sampled_at)
+                recorded = "the fills you verified" if action == "settle" else "external verification"
+                result = f"Recorded {recorded}. {venue} orders are blocked until midnight UTC."
             return
         if action in ("query", "cancel"):
             resolve(profile, entry, venue, cancel=action == "cancel")
@@ -236,54 +293,83 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
             return
         if pending(profile) or control.is_set():
             raise TradingError("Check outstanding orders before starting.")
+        # No tracked order is open. Until a session is armed, only reads and MEXC's
+        # test route are used, and that route places nothing.
+        result = "Stopped. No orders were sent."
         diagnostic = venue == "MEXC" and action in ("test", "test_order")
         if not diagnostic and action not in ("balances_read", "suggest", "preview"):
             raise TradingError("Unsupported trading action.")
         client = CLIENTS[venue](entry, control)
         market = setup_preflight(venue, client, control)
-        # Only a successful preflight reaches here. A stop racing that return
-        # must not erase a measured loss. An ongoing preview checks it in assess.
-        if action != "preview" or control.is_set():
+        # Only a successful preflight reaches here. These checks refuse at the daily loss
+        # stop without saving it: only a session blocks the day. A preview checks in assess.
+        if action != "preview" or level or control.is_set():
             if control.worker_failed.is_set():
                 return
-            check_saved_stop(profile, market, venue=venue)
+            check_saved_stop(profile, market, venue=venue, latch=False)
             if control.is_set():
                 return
+        lookup = action in ("balances_read", "suggest")
+        saved = None
+        if level and not lookup:
+            # A level is sized again from the prices of this signed check. The plan reviewed
+            # is then centred on them, and it is the object the session trades.
+            saved, _ = _day_limits(profile, venue, market)
+            plan = suggest(venue, plan, market, saved, entered=entered, level=level)
         if diagnostic:
             result = diagnose(client, market, control, plan)
             return
-        if action in ("balances_read", "suggest"):
+        if lookup:
             if plan is None or balance_warning(market):
                 result = (None, market)
                 return
-            policy = saved(profile, venue=venue)
-            fields, warning = {}, ""
+            policy, previous = _day_limits(profile, venue, market)
+            fields, warning, switches = {}, "", ()
             try:
                 draft = suggest(
-                    venue, plan, market, policy, entered=entered, include_target=action == "suggest"
+                    venue,
+                    plan,
+                    market,
+                    policy,
+                    entered=entered,
+                    include_target=action == "suggest",
+                    level=level,
                 )
                 preview_details(draft, market)  # No journal writes or authorization.
                 fields = {
                     k: getattr(draft, k)
                     for k in field_names(plan)
-                    if (action == "suggest" or k not in _QUOTE_OPTIONS)
+                    # A level sets every field. Otherwise only Suggest fills the quote options,
+                    # and a fixed size leaves the target to the member.
+                    if level
+                    or (action == "suggest" or k not in _QUOTE_OPTIONS)
                     and not (draft.fixed_size and k in ("target_firo", "skew_bp"))
                 }
                 fields.update(vars(draft.limits))
+                switches = tuple(k for k in ("fixed_size", "one_sided") if getattr(draft, k))
             except (TradingError, ReadError) as exc:
                 if isinstance(exc, IncompleteSuggestion):
                     fields = exc.fields
                 control.depth_limited = isinstance(exc, OrderSizeError) and exc.depth_limited
                 warning = str(exc)
+            # A level's check replaces what its last one left in the form, as Suggest does.
+            refresh = action == "suggest" or bool(level)
             result = (
-                _Suggestions(venue, plan, fields, warning, action == "suggest"),
+                _Suggestions(venue, plan, fields, warning, refresh, switches, previous),
                 market,
             )
             control.problem = bool(warning)
             return
         try:
-            summary, tickets, risk = preview_details(plan, market, profile, dashboard=True)
-            detail = (summary, plan, market, tickets, risk)
+            summary, tickets, risk = preview_details(
+                plan, market, profile, dashboard=True, level=bool(level)
+            )
+            terms = ()
+            if level:
+                terms = trade_levels.explain(
+                    plan, market, level, used=risk.used, saved=saved is not None
+                )
+            detail = (summary, plan, market, tickets, risk, terms)
             stage = "preview"
         except BalanceMismatch as exc:
             detail = str(exc)
@@ -317,16 +403,24 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
                     return
                 control.session_cursor = order_cursor(profile)
                 control.session_error = True
-                result = Session(
-                    profile,
-                    entry,
-                    plan,
-                    control,
-                    control.notify,
-                    preview_ms=market.server_ms,
-                    preview_depth=client.last_depth if venue in ("MEXC", "NonKYC") else None,
-                    on_update=control.update,
-                ).run()
+                result = cautious
+                # Idle sleep would leave the orders live with no checks running. Hold only
+                # for a confirmed session, until its own cancellation pass has ended.
+                release = awake.hold()
+                try:
+                    result = Session(
+                        profile,
+                        entry,
+                        plan,
+                        control,
+                        control.notify,
+                        preview_ms=market.server_ms,
+                        preview_depth=client.last_depth if venue in ("MEXC", "NonKYC") else None,
+                        on_update=control.update,
+                    ).run()
+                finally:
+                    control.ended_at = time.monotonic()
+                    release()
                 control.session_error = False
                 return
     except (TradingError, ReadError) as exc:
@@ -340,11 +434,13 @@ def _run(profile, entry, venue, plan, action, control, verification=None, *, ent
         # A request interrupted by sleep can raise even after successful cancellation.
         if control.session_cursor is not None and control.interrupted:
             # Preserve OPEN_WARNING at the start so recovery can name the affected side.
-            warning = "Desktop interrupted. Check open orders on the exchange."
+            cause = "Paper desk stopped" if control.worker_failed.is_set() else "Desktop interrupted"
+            warning = f"{cause}. Check open orders on the exchange."
             result = (
                 f"{result}\n{warning}" if result.startswith(OPEN_WARNING) else f"{warning}\n{result}"
             )
             control.session_error = True
+            control.unvalued = True
         control.events.put(("done", result))
 
 
@@ -352,11 +448,14 @@ class TradeDialog(QDialog):
     recovery_finished = Signal()
     setup_locked = Signal()
 
-    def __init__(self, parent, profile, venue, worker_failed):
+    def __init__(self, parent, profile, venue, worker_failed, *, recovery_only=False):
         super().__init__(parent)
         self.worker_failed = worker_failed
         self.profile, self.venue = profile, venue
         self.invalidated = False
+        # The paper desk failed while this process still holds the profile. Tracked
+        # orders can be checked and cancelled. A new session cannot start.
+        self.recovery_only = recovery_only
         self.setup_visited = False
         self._showing_result = False
         self._status_problem = ""
@@ -365,12 +464,16 @@ class TradeDialog(QDialog):
         self._status_target = None
         self._recovery_status = ""
         self._suggested = {}
+        # Limits shown from the order journal that the member did not type.
+        self._restored = {}
         self.held = _Keys()
         self.needs_setup = False
         # Text for the form only. Preview parses every value again before any request.
         self.drafts = trade_drafts.load(profile)
         self._limits_loaded = False
         self._draft_mode = None
+        # The risk level whose settings the form holds. They are the level's, never the draft's.
+        self._draft_level = ""
         self.control = None
         self.order = None
         self.session_cursor = None
@@ -580,14 +683,15 @@ class TradeDialog(QDialog):
         self.balances = action_button("Check balances", lambda: self.begin("balances_read"))
         self.balances.setToolTip(
             "Read free funds and size rules. In Simple, fill blank Provide liquidity settings "
-            "using your chosen cap or 5% of free funds by default. Review before previewing."
+            "using your risk level, or else your chosen cap or 5% of free funds by default. "
+            "Review before previewing."
         )
         guide.addWidget(self.balances)
         self.suggest = QPushButton("Suggest from balances")
         self.suggest.setAutoDefault(False)
         self.suggest.setToolTip(
-            "Use your entered session cap for a range, or start with 5% of free funds. "
-            "The default share of the best level is 5%. Keeps your edits and saved limits. No orders are sent."
+            "Use your risk level or your entered session cap for a range, or start with 5% of free funds. "
+            "The default share of the best level is 5%. Keeps your edits and the limits saved today. No orders are sent."
         )
         self.suggest.clicked.connect(lambda: self.begin("suggest"))
         guide.addWidget(self.suggest)
@@ -617,6 +721,8 @@ class TradeDialog(QDialog):
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         self.consent = label(style="subhead", wrap=True)
+        # A typed phrase holds a 26-character ticket ID. Let the operator copy it from here.
+        self.consent.setTextInteractionFlags(Qt.TextSelectableByMouse)
         buttons.addWidget(self.consent, 1)
 
         def button(title, slot):
@@ -636,7 +742,8 @@ class TradeDialog(QDialog):
         )
         for check in (self.balances, self.suggest, self.test_mexc, self.test_order):
             check.setToolTip(
-                check.toolTip() + "\nThis check can trigger a saved daily loss stop until midnight UTC."
+                check.toolTip() + "\nThis check tells you when the account is at or below a saved "
+                "daily loss stop. Only a running session blocks trading until midnight UTC."
             )
         self.query = button("Check status", lambda: self.begin("query"))
         self.cancel = button("Cancel pending", lambda: self.begin("cancel"))
@@ -661,7 +768,8 @@ class TradeDialog(QDialog):
         )
         self.confirm_transfer.setToolTip("Record the new balances after verifying a transfer.")
         self.confirm_fills.setToolTip(
-            "Record the new balances against the manually closed tickets you checked on the exchange."
+            "Record the new balances against the manually closed or settled tickets you checked "
+            "on the exchange."
         )
         self.query.setToolTip("Check the tracked order and reconcile its fills with the exchange.")
         self.cancel.setToolTip("Request cancellation of tracked orders and check for fills.")
@@ -682,6 +790,8 @@ class TradeDialog(QDialog):
         self.setup.budget_changed.connect(self._refresh_draft)
         self.setup.draft_edited.connect(self._draft_edited)
         self.setup.fixed_size.toggled.connect(self._fixed_changed)
+        self.setup.level.currentIndexChanged.connect(self._level_changed)
+        self.setup.simple.toggled.connect(self._level_changed)
         self.setup.budget.apply.clicked.connect(self._fit_suggestions)
         for name, field in self.fields.items():
             field.textEdited.connect(lambda _, key=name: self._manual_entry(key))
@@ -788,6 +898,7 @@ class TradeDialog(QDialog):
                     "cancel": "Cancelling",
                     "fee": "Recording fee verification",
                     "verify": "Recording external verification",
+                    "settle": "Recording verified fills",
                 }.get(self._status_operation, "Checking")
                 detail = self.status.text() or "Waiting for the exchange check."
                 if not self.stop.isHidden():
@@ -805,7 +916,11 @@ class TradeDialog(QDialog):
             detail = self._recovery_status or "Verify outstanding orders on the exchange."
         elif self.session_cursor is not None:
             state = "Session needs review" if self._status_problem else "Session stopped"
-            detail = self._status_problem or "Review the receipt before preparing another session."
+            detail = self._status_problem or (
+                _RECOVERY_ONLY
+                if self.recovery_only
+                else "Review the receipt before preparing another session."
+            )
             target, action = self.return_button, "Return to setup"
         elif self.setup.isHidden():
             state, detail = "Check orders", self.status.text() or "Check the exchange directly."
@@ -863,7 +978,10 @@ class TradeDialog(QDialog):
         if target is self.dashboard:
             self.scroll.verticalScrollBar().setValue(0)
         elif target is self.response:
-            self.scroll.verticalScrollBar().setValue(self.response.y())
+            # A risk level's sentences sit above the order review. Show them first.
+            top = self.dashboard.terms if self.dashboard.terms.isVisible() else self.response
+            y = top.mapTo(self.scroll.widget(), QPoint(0, 0)).y()
+            self.scroll.verticalScrollBar().setValue(y)
         elif isinstance(target, QPushButton):
             target.click()
         else:
@@ -914,6 +1032,11 @@ class TradeDialog(QDialog):
             blocked = self.mode.blockSignals(True)
             self.mode.select(remembered)
             self.mode.blockSignals(blocked)
+        saved = self.drafts.get(venue, {})
+        blocked = self.setup.level.blockSignals(True)
+        self.setup.level.setCurrentIndex(max(0, self.setup.level.findText(saved.get("level", ""))))
+        self.setup.level.blockSignals(blocked)
+        self.fields["depth_usdt"].setText(saved.get("depth_usdt", ""))
         self._limits_loaded = False
         self.session_cursor = None
         self.session_settings = None
@@ -930,17 +1053,25 @@ class TradeDialog(QDialog):
             field.setText("")
 
     def _restore_limits(self):
-        """The order journal takes precedence over edits and remembered drafts."""
+        """The order journal takes precedence over remembered drafts, except a tighter typed limit."""
+        self._restored, self.setup.limits_day = {}, None
         try:
-            policy = saved(self.profile, venue=self.venue)
+            policy, day = saved_day(self.profile, venue=self.venue)
         except TradingError as exc:
             self._message(str(exc))
             return
-        limits = self.drafts.get(self.venue, {}).get("limits", {})
-        if policy:
-            limits = {name: format(getattr(policy, name), "f") for name in _LIMITS}
+        # A level sets the day's limits itself, so limits typed for Custom stay in the draft.
+        # Its own check fills the four fields. Until then no day is known, so none is shown.
+        typed = {} if self._draft_level else self.drafts.get(self.venue, {}).get("limits", {})
         for name in _LIMITS:
-            self.fields[name].setText(limits.get(name, ""))
+            text = typed.get(name, "")
+            if policy and not self._draft_level and not _as_tight(name, text, getattr(policy, name)):
+                # The member typed none, or a looser one that the saved limit overrides. The
+                # saved one counts as a suggestion: the draft does not keep it, and Suggest
+                # from balances may replace it on a later day.
+                text = self._restored[name] = self._suggested[name] = number(getattr(policy, name))
+                self.setup.limits_day = day
+            self.fields[name].setText(text)
         self._limits_loaded = True
 
     def _remember(self):
@@ -961,11 +1092,23 @@ class TradeDialog(QDialog):
         entries = typed(field_names(mode))
         if self.setup.budget_pending():
             entries.pop("total", None)
+        if "target_firo" not in entries and self.fields["target_firo"].text().strip():
+            # The target in the form is a suggestion and is not kept. Its skew cannot stay alone.
+            entries.pop("skew_bp", None)
         draft = {
             "mode": mode,
             "modes": {**prior["modes"], mode: entries},
             "limits": typed(_LIMITS) if self._limits_loaded else prior["limits"],
         }
+        if self._draft_level:
+            # The form holds the level's settings. What was entered for Custom stays as it was.
+            draft.update(modes=prior["modes"], limits=prior["limits"])
+        for name, text in (
+            ("level", self.setup.level.currentText() if self.setup.level.currentIndex() else ""),
+            ("depth_usdt", self.fields["depth_usdt"].text().strip()),
+        ):
+            if text:
+                draft[name] = text
         # A previous write failure needs a retry even if the form hasn't changed.
         if draft != prior or not self.draft_warning.isHidden():
             self.drafts[self.venue] = draft
@@ -985,6 +1128,7 @@ class TradeDialog(QDialog):
             or self.setup.isHidden()
             or not self.market.isVisible()
             or self.market.venue != self.venue
+            or self.setup.risk_level()
         ):
             return
         allowed = {"lower", "upper"} if self.mode.currentData() == "Two-sided range" else {"limit"}
@@ -1004,6 +1148,12 @@ class TradeDialog(QDialog):
     def _fixed_changed(self, enabled):
         if enabled:
             self._clear_suggestions({"target_firo", "skew_bp"})
+
+    def _level_changed(self):
+        # A level's settings are its own. Entering or leaving one swaps the draft in the form,
+        # as a change of strategy does.
+        if self.setup.risk_level() != self._draft_level:
+            self._select()
 
     def _draft_edited(self):
         # Applying a quantity is an explicit edit even if the numeric amount
@@ -1052,6 +1202,14 @@ class TradeDialog(QDialog):
                 problems["Strategy"] = exc
         if depth_gap and not problems:
             problems["Strategy"] = FieldError("clip", _DEPTH_HINT)
+        if self.setup.risk_level():
+            # Preview sizes a level from the account itself. Only the amount is entered.
+            problems = {}
+            try:
+                if values["depth_usdt"]:
+                    parse_field("depth_usdt", values["depth_usdt"], mode)
+            except FieldError as exc:
+                problems["Strategy"] = exc
         self.problems = problems
         for index, name in enumerate(("Strategy", "Limits"), 1):
             issue = problems.get(name)
@@ -1074,7 +1232,9 @@ class TradeDialog(QDialog):
         elif hint := self.setup.advice(name):
             self.setup.focus_field(hint.field)
         else:
-            self.setup.focus_field("daily_usdt" if name == "Limits" else "total")
+            # A level hides the session cap. Its amount is the one entry of the Strategy page.
+            entry = "depth_usdt" if self.setup.risk_level() else "total"
+            self.setup.focus_field("daily_usdt" if name == "Limits" else entry)
 
     def show_history(self):
         if self.control or self.invalidated:
@@ -1113,6 +1273,8 @@ class TradeDialog(QDialog):
         if self.control or self.order or self.invalidated or self.setup.isHidden():
             return
         self._clear_result()
+        # Saved settings are entries of your own, so they load into Custom.
+        self.setup.level.setCurrentIndex(0)
         self.setup.clear_budget()
         self._clear_suggestions()
         self.setup.one_sided.setChecked(False)
@@ -1124,7 +1286,7 @@ class TradeDialog(QDialog):
             self._restore_limits()
             self.draft_warning.setVisible(not trade_drafts.save(self.profile, self.drafts))
             self.setup.show_step(False)
-            message = "Cleared this exchange’s drafts. Saved daily limits still apply."
+            message = "Cleared this exchange’s drafts. Saved daily limits stay in place."
         else:
             self.mode.select(item["mode"])
             for key, value in item["fields"].items():
@@ -1163,10 +1325,15 @@ class TradeDialog(QDialog):
         for name in tuple(self._suggested):
             if names is not None and name not in names:
                 continue
+            if name in self._restored and self._suggested[name] == self._restored[name]:
+                continue  # The journal's limits come from no balance check. They stay.
             value = self._suggested.pop(name)
             field = self.fields[name]
             # Preserve edits without leaving the retired value recoverable by Undo.
             field.setText("" if field.text() == value else field.text())
+            if name == "target_firo" and not field.text():
+                # One side alone is refused without a target, and Simple hides the box.
+                self.setup.one_sided.setChecked(False)
 
     def _fit_suggestions(self):
         """Only reduce generated values. A manually entered cap always needs review."""
@@ -1257,6 +1424,9 @@ class TradeDialog(QDialog):
             if qty
         ]
         summary = []
+        if draft and "fixed_size" in draft.switches:
+            # Before the fields: ticking it retires a target suggested for another size.
+            self.setup.fixed_size.setChecked(True)
         # Update each generated field in place. Clearing the price and fee
         # transiently would invalidate even an unchanged applied budget.
         filled = 0
@@ -1277,6 +1447,9 @@ class TradeDialog(QDialog):
                 field.setText(text)
                 filled += 1
             self._suggested[name] = text
+            if name == "target_firo" and "one_sided" in draft.switches:
+                # The tick needs this target. _clear_suggestions retires the two together.
+                self.setup.one_sided.setChecked(True)
         if draft and draft.mode == "Two-sided range" and self.setup.by_budget.isChecked():
             self.setup.budget.seed_range(fields.get("total"), refresh=refresh)
         if fields:
@@ -1296,8 +1469,31 @@ class TradeDialog(QDialog):
         if not self.control.depth_limited:
             minimum = f"Minimum order {' and '.join(minimums)}   ·   " if minimums else ""
             summary.append(f"{minimum}Size step {number(market.rules.step)} FIRO")
-        if filled:
+        level = self.setup.risk_level()
+        if level and "clip" in fields:
+            each = trade_levels.each_side(fields["clip"], market.bid, market.ask)
+            summary.append(
+                f"{level}: one buy and one sell order of up to {number(fields['clip'])} FIRO "
+                f"each, about {each} USDT. Preview shows today's limits and what you risk."
+            )
+        elif filled:
             summary.append(f"Filled {filled} fields. Review Strategy and Limits.")
+        if draft and draft.previous:
+            old, day = draft.previous
+            changes = []
+            for name, title in _LIMITS.items():
+                was, now = getattr(old, name), fields.get(name)
+                # Only a value this check left in the form replaces one. Typed limits stay.
+                if now is None or now == was or self._suggested.get(name) != number(now):
+                    continue
+                looser = now < was if name == "min_firo" else now > was
+                mark = " (looser)" if looser else ""
+                changes.append(f"{title} {number(was)} -> {number(now)}{mark}")
+            if changes:
+                # The form no longer shows that day's limits, so Limits stops saying it does.
+                self.setup.limits_day = None
+                when = time.strftime("%d %b", time.gmtime(day * DAY_MS // 1000))
+                summary.append(f"Limits for today replace those of {when}: {', '.join(changes)}.")
         if conflict := self.setup.limits_issue():
             summary.append(str(conflict))
         if self.setup.by_budget.isChecked() and self.setup.budget.apply.isEnabledTo(self.setup):
@@ -1322,14 +1518,20 @@ class TradeDialog(QDialog):
         self._clear_result()
         self._clear_suggestions()
         self._remember()
+        level = self._draft_level
         self._show_mode()
+        if level != self._draft_level:
+            # Limits entered for Custom do not apply to a level, and return after it.
+            self._restore_limits()
 
     def _show_mode(self):
         """Show the chosen strategy with this exchange's last entries for it."""
         self.private_updates.setChecked(False)
         self.setup.fixed_size.setChecked(False)
         mode = self._draft_mode = self.mode.currentData()
-        remembered = self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
+        level = self._draft_level = self.setup.risk_level()
+        # A level starts from a blank form. Its own check fills in every setting.
+        remembered = {} if level else self.drafts.get(self.venue, {}).get("modes", {}).get(mode)
         if remembered is not None:
             for name in field_names(mode):
                 self.fields[name].setText(remembered.get(name, ""))
@@ -1346,6 +1548,8 @@ class TradeDialog(QDialog):
         hint = (
             "One limit order. A marketable price can fill immediately."
             if mode.startswith("Limit")
+            else trade_levels.describe(level)
+            if level
             else "Both sides can fill. Check balances fills blanks in Simple. "
             "0 removes the session cap per side. Order and daily limits still apply."
             if paired
@@ -1366,7 +1570,7 @@ class TradeDialog(QDialog):
         self.refresh_checks()
 
     def return_to_setup(self):
-        if self.control or self.order or self.invalidated:
+        if self.control or self.order or self.invalidated or self.recovery_only:
             return
         self.change_venue(self.venue)
 
@@ -1406,8 +1610,16 @@ class TradeDialog(QDialog):
             message if self.control and (self.control.problem or self.control.session_error) else ""
         )
         self._status_update = None
+        # Only a Check status run from this page, which found every order closed and could
+        # not verify the trades of one, opens the typed settlement below.
+        unverified = self._status_operation == "query" and message.startswith(
+            FILLS_UNVERIFIED.format(venue=self.venue)
+        )
+        # A settlement that recorded nothing leaves that order as it was, so its offer stays.
+        offered = self.order if self._status_operation == "settle" and self.settle_detail else None
         self._status_operation = ""
         recovery = self.order is not None
+        ended = self.control is not None
         depth_limited = (
             self.control is not None
             and self.control.depth_limited
@@ -1415,6 +1627,10 @@ class TradeDialog(QDialog):
             and self.held.unlocked
         )
         session_error = self.control is not None and self.control.session_error
+        # Sleep, a stalled window or a paper desk failure withholds the valuation. An error does
+        # not, and neither does a window that stalls once the session thread has ended.
+        interrupted = self.control is not None and self.control.unvalued
+        ended_at = self.control.ended_at if self.control else None
         if self.control and self.control.session_cursor is not None:
             self.session_cursor = self.control.session_cursor
             self._remember()
@@ -1452,8 +1668,23 @@ class TradeDialog(QDialog):
         self.readiness.hide()
         self.market.hide()
         self.fee_detail = ""
+        # Set again below only when this reset ends such a Check status, or a settlement of
+        # the same order that recorded nothing. Any other reset, so also every change of
+        # order or exchange, withdraws the offer.
+        self.settle_detail = ""
         try:
             self.order = pending(self.profile)
+            if (
+                self.recovery_only
+                and ended
+                and not recovery
+                and not self.order
+                and self.session_cursor is None
+            ):
+                # The paper desk failed during a check. No session ran and no tracked
+                # order is left to resolve. Leave Real trading, as before.
+                self.reject()
+                return
             self.show_keys()
             if self.order and self.order.venue != self.venue:
                 raise TradingError(f"Reopen Real trading to resolve the {self.order.venue} order.")
@@ -1490,6 +1721,20 @@ class TradeDialog(QDialog):
                 self.stage.setText("Recovery")
                 if not recovery:
                     self.alert_operator()
+                # The journal decides what may be settled: the exchange's own final report
+                # with a fill. A Biconomy fee that awaits its currency is another status.
+                if (
+                    (unverified or self.order == offered)
+                    and awaiting
+                    and any(
+                        row.client_id == self.order.client_id and row.status == "Awaiting fills"
+                        for row in rows
+                    )
+                ):
+                    self.settle_detail = (
+                        f"{self.venue} order {report.order_id}, local ticket "
+                        f"{self.order.client_id}, reported fill {number(report.filled)} FIRO"
+                    )
             elif recovery or self.session_cursor is not None:
                 records = (
                     dashboard_records(self.profile, self.venue, since=self.session_cursor)
@@ -1500,7 +1745,8 @@ class TradeDialog(QDialog):
                     tuple(record.order for record in records),
                     session=self.session_cursor is not None,
                     records=records,
-                    interrupted=session_error,
+                    interrupted=interrupted,
+                    ended=ended_at,
                 )
                 if self.session_settings and self.session_cursor is not None:
                     try:
@@ -1513,7 +1759,11 @@ class TradeDialog(QDialog):
                         )
                     self.session_settings = None
                 self.stage.setText("Stopped")
-                self.return_button.show()
+                if self.recovery_only:
+                    # There is no setup to return to until FiroMM has been restarted.
+                    message += "\n" + _RECOVERY_ONLY
+                else:
+                    self.return_button.show()
                 if session_error:
                     self.alert_operator()
                 elif not recovery and self.setup.notify_end.isChecked():
@@ -1556,7 +1806,7 @@ class TradeDialog(QDialog):
         self.update_steps()
         self.show_access()
         self.external.setText("Confirm fee currency" if self.fee_detail else "Verify manually")
-        self.external.setVisible(manual or bool(self.fee_detail))
+        self.external.setVisible(manual or bool(self.fee_detail or self.settle_detail))
         self.query.setVisible(lookup)
         self.cancel.setVisible(lookup and not awaiting)
         for widget in (self.permission, self.phrase, self.unlock_button):
@@ -1571,11 +1821,28 @@ class TradeDialog(QDialog):
                 self.confirm.setPlaceholderText("After verification, type FEE FIRO or FEE USDT")
                 self.confirm.show()
             elif awaiting:
+                # The journal holds the exchange's final report. A check that could not even
+                # start, such as a key that has not found the order, changes nothing about that.
                 message = (
-                    f"Use Check status to reconcile the closed {self.venue} order's fills.\n" + message
+                    f"Use Check status to reconcile the closed {self.venue} order's fills.\n"
+                    + message.removeprefix(OPEN_WARNING).strip()
                 )
+                if self.settle_detail:
+                    # Kept short: the status strip shows 260 characters of this message.
+                    message += (
+                        "\nIf Check status keeps failing, check the order's fills and fees on "
+                        f"{self.venue}, then type the phrase below and choose Verify manually."
+                    )
+                    self.confirm.setAccessibleName("Confirm verified fills")
+                    self.confirm.setPlaceholderText(
+                        f"Fills verified on the exchange: SETTLED {self.order.client_id}"
+                    )
+                    self.confirm.show()
             else:
                 action = "Use Cancel pending or check the exchange directly."
+                if CANCEL_PAUSED in message:
+                    # The exchange is refusing requests. Cancel pending cannot work yet.
+                    action = "Check the exchange directly."
                 if lost_ack:
                     action = (
                         f"Biconomy cannot look up local ticket {self.order.client_id}. "
@@ -1850,6 +2117,23 @@ class TradeDialog(QDialog):
                 f"{self.fee_detail} {value}. I verified this total on Biconomy and confirmed that "
                 f"all fees for this order were paid in {value}."
             )
+        elif self.settle_detail:
+            if value != "SETTLED " + self.order.client_id:
+                self._message(
+                    f"First check on {self.venue} that this order is closed, and check its fills "
+                    "and fees there. Then type SETTLED and the local ticket ID shown below, "
+                    "separated by a space."
+                )
+                return
+            action = "settle"
+            warning = (
+                f"{self.settle_detail}. Nothing about this order is sent to {self.venue}. "
+                f"I checked directly on {self.venue} that this order is closed, and I checked "
+                "its fills and fees there. FiroMM will keep the reported quantity without trade "
+                f"details, read {self.venue}'s public clock and block further {self.venue} orders "
+                "until midnight UTC. On a later UTC day any balance difference has to be "
+                "confirmed before trading."
+            )
         else:
             if value != "CLOSED " + self.order.client_id:
                 self._message(
@@ -1871,7 +2155,7 @@ class TradeDialog(QDialog):
             self.begin(action, verification=(self.order, value))
 
     def begin(self, action, *, verification=None):
-        recovery = action in ("query", "cancel", "verify", "fee")
+        recovery = action in ("query", "cancel", "verify", "fee", "settle")
         if (
             self.invalidated
             or self.control
@@ -1883,7 +2167,16 @@ class TradeDialog(QDialog):
         testing = action in ("test", "test_order")
         if testing and self.venue != "MEXC":
             return
+        if self.recovery_only and not recovery:
+            # No account read and no preview: neither may lead to a new session.
+            self.phrase.clear()
+            self._key_message(_RECOVERY_ONLY, problem=True)
+            return
         self._clear_result()
+        # A risk level sizes its plan inside the signed check, from the prices that check reads.
+        derived = ("balances_read", "suggest", "preview", "test_order")
+        level = self.setup.risk_level() if action in derived else ""
+        entered = None
         try:
             plan = None
             if action == "suggest":
@@ -1900,7 +2193,10 @@ class TradeDialog(QDialog):
                 and self.mode.currentData() == "Two-sided range"
             ):
                 plan = self.mode.currentData()
-            if action in ("preview", "test_order"):
+            if level:
+                plan, amount = self.mode.currentData(), self.fields["depth_usdt"].text().strip()
+                entered = {"depth_usdt": parse_field("depth_usdt", amount, plan)} if amount else {}
+            elif action in ("preview", "test_order"):
                 plan = self.read_plan(test_order=testing)
             entry = self.unlock()
         except (TradingError, VaultError) as exc:
@@ -1910,14 +2206,14 @@ class TradeDialog(QDialog):
             self._key_message(str(exc), problem=True)
             return
         lookup = action in ("balances_read", "suggest")
-        entered = (
-            self._suggestion_inputs(refresh=action == "suggest")
-            if lookup and plan is not None
-            else None
-        )
+        if lookup and plan is not None and not level:
+            entered = self._suggestion_inputs(refresh=action == "suggest")
         self._showing_result = testing or lookup or action == "preview"
         self._set_balances()
-        self.control = _Control(self.worker_failed)
+        # In recovery-only mode this process still holds the profile, so the paper
+        # failure that led here must not abort the check or cancellation of an order.
+        exempt = self.recovery_only and recovery
+        self.control = _Control(Event() if exempt else self.worker_failed)
         self._status_operation = action
         self._status_update = None
         self.market.disconnect_feed()
@@ -1951,7 +2247,7 @@ class TradeDialog(QDialog):
             Thread(
                 target=_run,
                 args=(self.profile, entry, self.venue, plan, action, self.control, verification),
-                kwargs={"entered": entered},
+                kwargs={"entered": entered, "level": level},
                 name="real-spot",
             ).start()
         except RuntimeError:
@@ -1960,10 +2256,44 @@ class TradeDialog(QDialog):
             return
         self.timer.start()
 
+    def _delay_confirm(self):
+        """Show the confirm buttons disabled for a moment. _can_confirm refuses a disabled button."""
+        control = self.control
+        buttons = (self.start, self.confirm_transfer, self.confirm_fills)
+        for button in buttons:
+            button.setEnabled(not CONFIRM_DELAY_MS)
+        if not CONFIRM_DELAY_MS:
+            return  # Zero is for tests that click as soon as the review appears.
+
+        def enable():
+            # Only the review that started this wait may enable its buttons. A discarded,
+            # locked, expired or replaced check leaves them disabled for the next review.
+            if (
+                control is self.control
+                and not control.is_set()
+                and not control.confirm.is_set()
+                and time.monotonic() < control.deadline
+            ):
+                for button in buttons:
+                    button.setEnabled(True)
+
+        def wait(steps=10):
+            # Ten short waits, each started by the one before. Time in which the event loop
+            # stood still then does not count, and a click made meanwhile meets a disabled button.
+            if steps:
+                QTimer.singleShot(CONFIRM_DELAY_MS // 10, self, lambda: wait(steps - 1))
+            else:
+                enable()
+
+        # Count from the first frame that shows a confirm button, not from now. A busy
+        # desktop would otherwise use up the wait before the button is drawn.
+        _FirstFrame(self, buttons, wait)
+
     def _can_confirm(self, button):
         control = self.control
         if (
             self.invalidated
+            or self.recovery_only
             or not control
             or not button.isVisible()
             or not button.isEnabled()
@@ -2072,6 +2402,7 @@ class TradeDialog(QDialog):
                 if stage == "done":
                     self._finish_check(message)
                 elif stage in ("preview", "balances") and not self.control.is_set():
+                    self._delay_confirm()
                     self.setup.hide()
                     self.access.hide()
                     self.log.hide()
@@ -2089,25 +2420,51 @@ class TradeDialog(QDialog):
                         self.confirm_fills.setVisible(bool(self.control.external_ids))
                         self.stop.setText("Stop balance check")
                     else:
-                        summary, self.plan, market, tickets, risk = message
+                        summary, self.plan, market, tickets, risk, terms = message
                         self.stage.setText(
                             "3 / 3   Review" if self.setup.simple.isChecked() else "Review"
                         )
-                        self.whole_session.display(self.plan)
+                        # The most one order can be worth: its full size at the range ceiling.
+                        each = terms and trade_levels.money(self.plan.clip * self.plan.upper)
+                        self.whole_session.display(self.plan, each)
                         self.whole_session.show()
                         self.clock.hide()
                         self.dashboard.review(
-                            self.plan, market, tickets, risk, checked_at=self.control.checked_at
+                            self.plan,
+                            market,
+                            tickets,
+                            risk,
+                            checked_at=self.control.checked_at,
+                            terms=terms,
                         )
                         book = market.display_book(self.plan.venue, time.monotonic())
                         self.checked_market.show_orders(self.plan, book, tickets, review=risk)
                         self._message(summary, title="Order review")
                         consent = f"Starting authorizes real orders on {self.plan.venue} for the whole session."
-                        if self.plan.fixed_size:
+                        if terms:
+                            # Fixed size and no session cap, in the terms that bound a level.
+                            consent += (
+                                f" Each order is worth up to {each} USDT, however few "
+                                "other orders the market has. After a fill it can be placed "
+                                "again, as far as today's limits allow, until the session ends."
+                            )
+                        if self.plan.fixed_size and not terms:
                             consent += " Fixed size ignores market depth."
-                        if self.plan.unlimited:
+                        if self.plan.unlimited and not terms:
                             consent += " Unlimited session volume."
-                        self.consent.setText(consent)
+                        left = (DAY_MS - market.server_ms % DAY_MS) // 60_000
+                        if left <= self.plan.minutes:
+                            # A session starts 12 s or more after this check, so the boundary counts.
+                            consent += f" Midnight UTC ends it in about {max(left, 1)} min."
+                        if not self.plan.manual:
+                            # Quoting again after a failed request is part of what Start confirms.
+                            # In an outage no cancellation gets through, so none is promised.
+                            consent += (
+                                f" If {self.plan.venue} gives no usable answer, FiroMM waits and"
+                                " quotes again inside these limits, but only once its open orders"
+                                " are verified closed. Waiting does not extend the session."
+                            )
+                        self.consent.setText(consent + _AWAKE_NOTE)
                         self.start.show()
                         self.stop.setText("Discard preview")
                     self.consent.show()
@@ -2116,9 +2473,13 @@ class TradeDialog(QDialog):
                 elif stage == "snapshot" and self.monitoring:
                     # Only Session.run emits snapshots. A start click can still be cancelled.
                     # Save on reset or hide, keeping disk writes out of the monitoring loop.
-                    self._suggested.clear()
+                    # The draft adopts what the session uses, except two kinds of suggestion:
+                    # limits, which the journal holds for their day, and the target with its
+                    # skew, whose one-sided switch is never stored.
+                    kept = ("target_firo", "skew_bp", *_LIMITS)
+                    self._suggested = {k: v for k, v in self._suggested.items() if k in kept}
                     if not self.control.abort.is_set():
-                        self.stage.setText("Running")
+                        self.stage.setText("Paused" if message.phase == "Paused" else "Running")
                     self._status_update = message
                     self.dashboard.running(self.plan, message)
                     self.checked_market.show_orders(self.plan, message.book, message.verified_orders)
@@ -2156,6 +2517,31 @@ class TradeDialog(QDialog):
         self.lock_keys()
         self.reject()
 
+    def limit_to_recovery(self):
+        """The paper desk failed, but this process still holds the profile.
+
+        Stop whatever is running, as a stop request would. Stay open while a tracked
+        order needs resolving or a session has its receipt to show. reset() decides
+        that once a running check or session has ended.
+        """
+        self.recovery_only = True
+        if self.control:
+            # Let the control note that this stop was not requested here, whichever
+            # thread sees the failure first. The session's final message says so.
+            self.control.is_set()
+            self.halt()
+        elif not self.order and self.session_cursor is None:
+            self.invalidate()
+        else:
+            # The receipt or the recovery stays. There is no setup to return to.
+            self.return_button.hide()
+            if self._status_problem and not self.order and _RECOVERY_ONLY not in self.status.text():
+                # The session ended with its own message before this page heard of the
+                # failure. Say why there is no way back to setup, as reset() does in the
+                # other order of events. A clean receipt gets the sentence from the status.
+                self.status.setText(f"{self.status.text()}\n{_RECOVERY_ONLY}")
+            self._refresh_status()
+
     def halt(self, *, pause_prices=True):
         self.phrase.clear()
         self.confirm.setText("")
@@ -2177,6 +2563,13 @@ class TradeDialog(QDialog):
                 if self.monitoring or self.order
                 else "Stopping this check. No orders sent."
             )
+
+    def keyPressEvent(self, event):
+        # Esc, like any Cancel key, would stop a confirmed session through reject().
+        # Stop and cancel or F12 ends it.
+        if event.matches(QKeySequence.Cancel) and self.monitoring:
+            return
+        super().keyPressEvent(event)
 
     def reject(self):
         if self.control:

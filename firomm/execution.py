@@ -229,6 +229,77 @@ def outstanding(profile, key=None):
         return tuple(_ticket(row) for row in rows)
 
 
+def foreign(profile, key):
+    """Client IDs of the unresolved orders that a key other than this one placed."""
+    with _journal(profile) as db:
+        if db is None:
+            return ()
+        mine = _fingerprint(key)
+        return tuple(row["client_id"] for row in _unresolved(db) if row["key_hash"] != mine)
+
+
+def bound(profile, key):
+    """The unresolved orders an exchange acknowledged that are bound to this key."""
+    with _journal(profile) as db:
+        if db is None:
+            return ()
+        mine = _fingerprint(key)
+        return tuple(
+            _ticket(row) for row in _unresolved(db) if row["order_id"] and row["key_hash"] == mine
+        )
+
+
+def rebind(profile, ticket, key, order_id):
+    """Bind an unresolved order to a key whose signed lookup has just returned that order.
+
+    The caller passes the exchange ID from that lookup. Where the journal already holds
+    an ID, it must be the same one. Nothing but the key fingerprint changes.
+    """
+    rebind_all(profile, key, ((ticket, order_id),))
+
+
+def rebind_all(profile, key, found):
+    """Bind each order to the key that found it under this exchange ID, or bind none."""
+    found = tuple(found)
+    # Only these two exchanges can look an order up by our client ID.
+    if (
+        not isinstance(key, str)
+        or not key
+        or any(
+            ticket.venue not in ("MEXC", "NonKYC") or not _valid_id(order_id)
+            for ticket, order_id in found
+        )
+    ):
+        raise TradingError("Invalid exchange order identity.")
+    with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        db.execute("BEGIN IMMEDIATE")
+        for ticket, order_id in found:
+            row = db.execute(
+                "SELECT * FROM orders WHERE client_id=? AND terminal=0", (ticket.client_id,)
+            ).fetchone()
+            if not row or _ticket(row) != ticket or row["order_id"] not in ("", order_id):
+                raise TradingError("Order changed. Check the exchange.")
+            _check_identity(db, ticket, order_id)
+            db.execute(
+                "UPDATE orders SET key_hash=? WHERE client_id=?",
+                (_fingerprint(key), ticket.client_id),
+            )
+
+
+def _check_bound(row, key):
+    """An order the exchange acknowledged stays with the key it is bound to."""
+    if row["key_hash"] != _fingerprint(key):
+        # Only MEXC and NonKYC can look an order up by our ID and so accept another key.
+        raise TradingError(
+            "Use the key this order is tied to, "
+            "or let a key of the same account find it with Check status first."
+            if row["venue"] in ("MEXC", "NonKYC")
+            else "Use the original trading key to reconcile pending orders."
+        )
+
+
 UNVERIFIED_STATUSES = ("Unknown", "Disputed fill", "Check status")
 _SETTLING = ("Awaiting fills", "Awaiting fee")
 _FILL_STATUSES = (
@@ -241,6 +312,15 @@ _FILL_STATUSES = (
     "Partly Filled",
 )
 _SETTLEMENT_COLUMNS = ("quote", "quote_filled", "fee", "fee_filled")
+# A closed order the operator settled by hand. It keeps the quantity the exchange reported,
+# and the journal may hold trades for only part of that quantity, or none.
+OPERATOR_SETTLED = "Operator verified fills"
+# NonKYC keeps eight decimals, and a FIRO/USDT price times a quantity can have nine. Its
+# total and its fee can each be off by less than one unit of the eighth decimal, so the
+# gross they leave differs from the product by less than two.
+NONKYC_ROUNDING = D("0.00000002")
+# One unit of that eighth decimal. A fee that NonKYC rounded exceeds the exact fee by no more.
+NONKYC_FEE_ROUNDING = D("0.00000001")
 
 
 def pending(profile):
@@ -382,7 +462,12 @@ def _validate_fill(ticket, fill, seen):
         and fill.qty <= ticket.qty
         and positive(fill.price)
         and positive(fill.quote)
-        and fill.quote == fill.price * fill.qty
+        # NonKYC's own gross is booked. Only its rounding may separate it from the product.
+        and (
+            abs(fill.quote - fill.price * fill.qty) < NONKYC_ROUNDING
+            if ticket.venue == "NonKYC"
+            else fill.quote == fill.price * fill.qty
+        )
         and (fill.price <= ticket.price if ticket.side == "buy" else fill.price >= ticket.price)
         and isinstance(fill.fee, D)
         and fill.fee.is_finite()
@@ -520,7 +605,7 @@ def _closure_day(server_ms, sampled_at):
 
 def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled_at=None):
     """Manual recovery for lost acknowledgements the venue cannot resolve by client ID."""
-    if confirmation != "CLOSED " + ticket.client_id or ticket not in outstanding(profile, key):
+    if confirmation != "CLOSED " + ticket.client_id or ticket not in outstanding(profile):
         raise TradingError("Verify closure at the exchange and enter CLOSED followed by the client ID.")
     with _journal(profile) as db:
         if db is None:
@@ -529,6 +614,11 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled
         # COMMIT could otherwise wait until after the exchange day changed.
         db.execute("BEGIN EXCLUSIVE")
         row = _manual_closure_row(db, ticket)
+        # The journal never saw an exchange accept an unacknowledged order, so the key
+        # that sent it proves nothing about it and any key may close it. An acknowledged
+        # order stays with the key it is bound to.
+        if row["order_id"]:
+            _check_bound(row, key)
         # Lost acknowledgement recovery can precede the first session of the day.
         day = _closure_day(server_ms, sampled_at)
         ledger = Ledger(ticket.venue)
@@ -545,7 +635,7 @@ def verify_closed(profile, key, ticket, confirmation, *, server_ms=None, sampled
         if (
             db.execute(
                 """UPDATE orders SET status='Operator verified closed', terminal=1, closed_day=?
-               WHERE client_id=? AND key_hash=? AND terminal=0""",
+               WHERE client_id=? AND (order_id='' OR key_hash=?) AND terminal=0""",
                 (day, ticket.client_id, _fingerprint(key)),
             ).rowcount
             != 1
@@ -603,6 +693,22 @@ def mark_rejected(profile, ticket, code):
     if ticket.venue != "Biconomy" or type(code) is not int or code not in BICONOMY_CREATE_REFUSALS:
         raise TradingError("Unconfirmed order rejection.")
     _close_unacknowledged(profile, ticket, f"Rejected {code}")
+
+
+# The transport marks a create refused for the same client errors. This copy decides what may
+# close a reservation. A timeout, 408, 409, 425, 429 or a server error never does.
+REFUSED_CREATE_STATUSES = frozenset({400, 401, 403, 404, 405, 406, 410, 411, 413, 414, 415, 422})
+
+
+def mark_refused(profile, ticket, status):
+    """Record a create that MEXC or NonKYC answered with a client error instead of an order."""
+    if (
+        ticket.venue not in ("MEXC", "NonKYC")
+        or type(status) is not int
+        or status not in REFUSED_CREATE_STATUSES
+    ):
+        raise TradingError("Unconfirmed order rejection.")
+    _close_unacknowledged(profile, ticket, f"Rejected HTTP {status}")
 
 
 def _close_unacknowledged(profile, ticket, status):
@@ -1170,6 +1276,65 @@ def confirm_fee(profile, key, ticket, asset):
         )
 
 
+@accounting_precision
+def verify_settled(profile, key, ticket, confirmation, *, server_ms=None, sampled_at=None):
+    """Manual recovery for an order the exchange closed whose trade list never verifies."""
+    if confirmation != "SETTLED " + ticket.client_id or ticket not in outstanding(profile):
+        raise TradingError(
+            "Verify the fills at the exchange and enter SETTLED followed by the client ID."
+        )
+    with _journal(profile) as db:
+        if db is None:
+            raise TradingError("Missing real order journal.")
+        # Wait for readers before checking freshness, as for a manual closure.
+        db.execute("BEGIN EXCLUSIVE")
+        row = db.execute(
+            "SELECT * FROM orders WHERE client_id=? AND terminal=0", (ticket.client_id,)
+        ).fetchone()
+        if not row or _ticket(row) != ticket:
+            raise TradingError("Order changed. Check the exchange.")
+        # Only the exchange's own final report with a fill qualifies. An order that may
+        # still be live needs Check status, and a Biconomy fee has its own confirmation.
+        if (
+            row["status"] != "Awaiting fills"
+            or not _valid_id(row["order_id"])
+            or not 0 < D(row["filled"]) <= ticket.qty
+        ):
+            raise TradingError(
+                f"Only a closed {ticket.venue} order that awaits its fills can be settled manually."
+            )
+        _check_identity(db, ticket, row["order_id"])
+        _check_bound(row, key)
+        # This can be a later UTC day than the order's own, before any session of that day.
+        day = _closure_day(server_ms, sampled_at)
+        ledger = Ledger(ticket.venue)
+        _ensure_days(db, ledger)
+        _check_day(db, ledger, day)
+        db.execute(
+            f"""INSERT INTO {ledger.days}(day,stopped) VALUES(?,2)
+               ON CONFLICT(day) DO UPDATE SET stopped=2""",
+            (day,),
+        )
+        columns = row.keys()
+        if "closed_day" not in columns:
+            db.execute("ALTER TABLE orders ADD COLUMN closed_day INTEGER")
+        if (
+            db.execute(
+                """UPDATE orders SET status=?, terminal=1, closed_day=?
+               WHERE client_id=? AND key_hash=? AND terminal=0""",
+                (OPERATOR_SETTLED, day, ticket.client_id, _fingerprint(key)),
+            ).rowcount
+            != 1
+        ):
+            raise TradingError("Order changed. Check the exchange.")
+        # Read the row as every later reader will. If its recorded trades contradict it,
+        # nothing is kept and the order stays unresolved.
+        saved = db.execute("SELECT * FROM orders WHERE client_id=?", (ticket.client_id,)).fetchone()
+        _fill_totals(saved, _fills(db, ledger, ticket) if _has_table(db, ledger.fills) else {})
+        # Roll back every write if the UTC day became ambiguous during recovery.
+        _closure_day(server_ms, sampled_at)
+
+
 def _has_table(db, name):
     return (
         db is not None
@@ -1212,7 +1377,9 @@ def _fill_totals(row, fills):
         quote += fill.quote
         fees[fill.fee_asset] = fees.get(fill.fee_asset, D(0)) + fill.fee
     filled = D(row["filled"])
-    if row["terminal"] and qty != filled and (fills or not _legacy_closure(row)):
+    # The operator vouched for the trades of a hand-settled order that the journal lacks.
+    settled = row["status"] == OPERATOR_SETTLED and qty < filled
+    if row["terminal"] and qty != filled and not settled and (fills or not _legacy_closure(row)):
         raise TradingError("Incomplete settled order. Check the real order journal.")
     # A pending list may precede a later status report. Compare cumulative
     # amounts at their own quantity basis, never as if both reports were final.
@@ -1238,6 +1405,9 @@ def _settlement(db, row):
     if not fills:
         return ""
     if qty < D(row["filled"]):
+        if row["status"] == OPERATOR_SETTLED:
+            # Nothing is left to verify here. The operator checked the fills on the exchange.
+            return f"\n    Trade records cover {qty:f} of {row['filled']} FIRO."
         return (
             f"\n    Partial records cover {qty:f} of {row['filled']} FIRO. Verify the remaining fills."
         )

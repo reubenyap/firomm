@@ -161,6 +161,7 @@ QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 QToolTip { background: $button; color: $text; border: 1px solid $border; }
 QAbstractButton:focus, QPushButton#primary:focus, QPushButton#danger:focus, QComboBox:focus,
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QTabBar::tab:focus { border: 1px solid $focus; }
+QLineEdit:read-only { background: $disabled; color: $disabled_text; border-color: $line; }
 """)
 
 

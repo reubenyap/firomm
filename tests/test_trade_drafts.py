@@ -78,6 +78,21 @@ class TradeDraftTests(unittest.TestCase):
             },
         )
 
+    def test_a_risk_level_and_its_amount_are_kept_only_where_levels_exist(self):
+        blank = trade_drafts.blank()
+        chosen = {"NonKYC": {**blank, "mode": MODES[-1], "level": "Balanced", "depth_usdt": "25"}}
+        self.assertTrue(trade_drafts.save(self.profile, chosen))
+        self.assertEqual(trade_drafts.load(self.profile), chosen)
+        self.write(
+            {
+                "NonKYC": {"level": "Reckless", "depth_usdt": "1e3"},
+                "MEXC": {"level": ["Balanced"], "depth_usdt": "300"},
+                "Biconomy": {"level": "Balanced", "depth_usdt": "25"},
+            }
+        )
+        expected = {"NonKYC": blank, "MEXC": {**blank, "depth_usdt": "300"}, "Biconomy": blank}
+        self.assertEqual(trade_drafts.load(self.profile), expected)
+
     def test_an_unusable_file_is_ignored(self):
         for content in (b"", b"{not json", b"[]", b"null", b"\xff\xfe", b"[" * 100_000):
             with self.subTest(content=content[:8]):

@@ -14,7 +14,7 @@ from firomm.theme import stylesheet
 from firomm.trade_form import FieldError, plan_values
 from firomm.trade_setup import TradeSetup
 from firomm.trading import MODES, Plan
-from tests import delete_widgets, test_trade_dialog
+from tests import borrow, delete_widgets, test_trade_dialog
 from tests.test_trading import BOOK
 
 
@@ -281,9 +281,7 @@ class SimpleSizingTests(unittest.TestCase):
 
 class RememberedCapTests(unittest.TestCase):
     def test_replacing_the_leading_digit_saves_a_finite_cap(self):
-        harness = test_trade_dialog.TradeDialogTests()
-        self.addCleanup(harness.doCleanups)
-        harness.setUp()
+        harness = borrow(self, test_trade_dialog.TradeDialogTests)
         dialog = harness.dialog("NonKYC")
         harness.configure(dialog, "Two-sided range")
         dialog.setup.simple.click()

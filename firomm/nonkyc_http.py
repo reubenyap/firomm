@@ -87,6 +87,8 @@ def _budget(*, cancellation=False):
                 "NonKYC requests paused. Wait before retrying.",
                 status=429,
                 retry_after=ceil(earliest - now),
+                # FiroMM's own budget. The exchange asked for no wait.
+                transient=now >= _retry_at,
             )
         _recent.append(now)
 
@@ -130,9 +132,13 @@ def _get(name, *, entry=None, timestamp=None, account_time=None, cancellation=Fa
     headers = {"Accept": "application/json", "Connection": "close"}
     if entry is not None:
         headers.update(_signed_headers(entry, path, timestamp))
-    return read_json(
-        _open, path, headers, error=NonKycError, defer_reads=defer_reads, account_time=account_time
-    )
+    try:
+        return read_json(
+            _open, path, headers, error=NonKycError, defer_reads=defer_reads, account_time=account_time
+        )
+    except NonKycError as exc:
+        exc.signed = entry is not None
+        raise
 
 
 def public_get(name):

@@ -11,6 +11,7 @@ from . import nonkyc_http as api
 from . import venues
 from .execution import (
     DAY_MS,
+    NONKYC_ROUNDING,
     BookRejected,
     Fill,
     Market,
@@ -92,14 +93,18 @@ class Client:
         self.on_partial = None
         self.last_depth = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         self.cancel_attempted = False
+        self.cancel_refused = None
+        self.lookup_refused = None
+        self.lookup_read = False
 
     def _remaining(self):
         left = self._deadline - _ms()
         if self._cancelled.is_set():
             raise OperationCanceled("NonKYC request stopped.")
         if not 0 < left <= 25_000:
-            raise NonKycError("NonKYC request timed out.")
+            raise NonKycError("NonKYC request timed out.", transient=True)
         return left / 1000
 
     def _day_left(self):
@@ -112,7 +117,7 @@ class Client:
     def send_time(self):
         left = self._depth_deadline - _ms()
         if not 0 < left <= MAX_FEED_AGE:
-            raise NonKycError("NonKYC order book expired.")
+            raise NonKycError("NonKYC order book expired.", transient=True)
         api.check_cooldown()
         return min(self._remaining(), self._day_left(), left / 1000)
 
@@ -157,11 +162,13 @@ class Client:
         self._remaining()
         if self._entry is None:
             raise NonKycError("Use a dedicated NonKYC trading key.")
-        data = None
+        data = lookup = None
         if action == "triggers":
             path = "/api/v2/account/orders?market=FIRO%2FUSDT&status=active&type=trigger&limit=1"
         elif action == "lookup":
             path = "/api/v2/getorder/" + ticket.client_id
+            # Only the reply to this exact lookup can show that NonKYC holds no such order.
+            lookup, self.lookup_refused, self.lookup_read = self, None, False
         elif action == "fills":
             path = "/api/v2/getorderwithtrades/" + ticket.client_id
         elif action == "create":
@@ -190,7 +197,7 @@ class Client:
             "account_time": self._remaining,
         }
         if data is None:
-            return read_json(api._open, path, headers, **options)
+            return read_json(api._open, path, headers, lookup=lookup, **options)
         headers["Content-Type"] = "application/json"
         return order_json(
             api._open,
@@ -228,7 +235,11 @@ class Client:
                     and (book.bids, book.asks) != (previous.bids, previous.asks)
                 )
             ):
-                raise NonKycError("NonKYC depth changed inconsistently. Stop and preview again.")
+                raise NonKycError(
+                    "NonKYC depth changed inconsistently. Stop and preview again.",
+                    # An older book of the same market. A session waits for a newer one.
+                    transient=market_id == info["id"] and book.seq < previous.seq,
+                )
         self.last_depth = info["id"], book
         return book
 
@@ -244,6 +255,7 @@ class Client:
                 raise NonKycError(
                     f"NonKYC {exc} Check stopped. Wait for request capacity and preview again.",
                     retry_after=int(delay) + 1,
+                    transient=True,
                 ) from None
             if notify := getattr(self._cancelled, "notify", None):
                 notify(f"NonKYC {exc} Retrying the public clock once.")
@@ -254,7 +266,8 @@ class Client:
             return clock_sample(self._clock, self._start, _ms())
         except SlowClockSample as exc:
             raise NonKycError(
-                f"NonKYC {exc} Check stopped after one retry. Wait a moment and preview again."
+                f"NonKYC {exc} Check stopped after one retry. Wait a moment and preview again.",
+                transient=True,
             ) from None
 
     def _market_rules(self, *, retry_requests=PRICE_REQUESTS):
@@ -288,7 +301,7 @@ class Client:
             raise NonKycError("Missing NonKYC open orders.")
         expected = {t.client_id: t for t in active}
         matched = {}
-        partial = False
+        partial = unread = False
         conflict = None
         for row in rows:
             try:
@@ -322,6 +335,7 @@ class Client:
                     and (row["status"] == "Partly Filled") == bool(filled)
                     and filled < ticket.qty
                 ):
+                    unread = True  # Our own order, in a state that is not a known open one.
                     continue
                 matched[ticket.client_id] = order_id
                 partial |= bool(filled)
@@ -331,6 +345,10 @@ class Client:
                 continue
         if conflict:
             raise conflict
+        if unread:
+            raise NonKycError(
+                "NonKYC lists a FiroMM order in a state FiroMM cannot read. Check the exchange."
+            )
         if len(rows) != len(matched) or len(set(matched.values())) != len(rows):
             raise NonKycError("Resolve all other NonKYC FIRO/USDT orders first.")
         missing = tuple(t for t in active if t.client_id not in matched)
@@ -344,6 +362,7 @@ class Client:
     def preflight(self, allow=None, bounds=None, *, resting=()):
         self._market = None
         self.post_attempted = False
+        self.post_refused = self.post_refused_code = None
         if allow is not None:
             self._check(allow)
             if allow.side != "buy":
@@ -589,9 +608,16 @@ class Client:
             or qty > ticket.qty
             or trade["alternateFeeAsset"] is not None
             or trade["alternateFee"] is not None
-            or _amount(trade["totalWithFee"]) != (gross + fee if buy else gross - fee)
         ):
             raise ValueError
+        net = _amount(trade["totalWithFee"])
+        if net != (gross + fee if buy else gross - fee):
+            # NonKYC keeps eight decimals, and a price times a quantity can have nine. Book
+            # what it paid or received before its fee, if only its rounding explains the gap.
+            booked = net - fee if buy else net + fee
+            if abs(booked - gross) >= NONKYC_ROUNDING:
+                raise ValueError
+            gross = booked
         return Fill(
             trade_id,
             _when(trade["createdAt"]),
@@ -603,6 +629,14 @@ class Client:
             taker != ticket.side,
         )
 
+    def _send_cancel(self, order_id):
+        """One cancellation request. Only a pause or a stop replaces what the caller reports."""
+        try:
+            self._signed("cancel", order_id=order_id, cancellation=True)
+        except NonKycError as exc:
+            if exc.retry_after or self._cancelled.is_set():
+                raise
+
     def cancel(self, ticket):
         self._check(ticket)
         with self._session(cancellation=True):
@@ -613,13 +647,12 @@ class Client:
                 raise NonKycError("NonKYC cancellation conflicts with the recorded order.")
             try:
                 before = self._execution(ticket, row, order_id)
-            except ValueError:
-                # A disputed status can still identify an active remainder.
-                # Only cancel an acknowledged ID with consistent quantities.
-                if prior and row.get("isActive") is True and row.get("status") in _OPEN_STATUSES:
-                    remainder = ticket.qty - _amount(row["executedQuantity"])
-                    if remainder > 0 and remainder == _amount(row["remainQuantity"]):
-                        self._signed("cancel", order_id=order_id, cancellation=True)
+            except (KeyError, TypeError, ArithmeticError, ValueError):
+                # The journal holds this exact ID and the reply matches the ticket. Cancel
+                # unless a known status shows the order closed. Another wording of an open
+                # order, or a status that contradicts its quantities, must not leave it live.
+                if prior and row.get("status") not in ("Filled", "Cancelled"):
+                    self._send_cancel(order_id)
                 raise
             if before.terminal:
                 return before
@@ -628,16 +661,13 @@ class Client:
                     # A failed POST or final lookup must never erase a verified fill.
                     self._save_active(ticket, before)
                 except TradingError:
-                    # Matching identity permits cleanup even on a regressing fill.
-                    # Keep the hold until the exchange supplies a consistent report.
-                    if prior and before.filled < prior.filled:
-                        self._signed("cancel", order_id=before.order_id, cancellation=True)
+                    # The journal already holds this exact order ID. Cancel it even when
+                    # the new report cannot be saved, for example on a full disk or after
+                    # a regressing fill. Keep the hold until a consistent report is saved.
+                    if prior:
+                        self._send_cancel(before.order_id)
                     raise
-            try:
-                self._signed("cancel", order_id=before.order_id, cancellation=True)
-            except NonKycError as exc:
-                if exc.retry_after or self._cancelled.is_set():
-                    raise
+            self._send_cancel(before.order_id)
             # Only a fresh lookup can confirm a fill racing a failed or lost cancel.
             after = self._lookup(ticket, cancellation=True)
             if after.order_id != before.order_id or after.filled < before.filled:

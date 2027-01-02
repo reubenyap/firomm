@@ -474,7 +474,8 @@ class MaintenanceTests(unittest.TestCase):
                     with self.assertRaisesRegex(TradingError, "may still be live"):
                         session.run()
                 self.client.submit.assert_called_once()
-                self.client.cancel.assert_called_once()
+                # An unconfirmed cancellation is asked again eight times, never a create.
+                self.assertEqual(self.client.cancel.call_count, 1 if confirmed else 9)
                 self.assertEqual(pending(self.profile) is None, confirmed)
 
     def test_early_request_interruption_is_not_normal_expiry(self):
@@ -482,6 +483,56 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(trading.mexc_trade.OperationCanceled, "Interrupted"):
             self.session().run()
         self.client.submit.assert_not_called()
+
+    def test_a_stop_during_a_request_ends_normally_unless_cleanup_finds_a_problem(self):
+        def interrupted(ticket):
+            self.stop.set()
+            raise trading.mexc_trade.OperationCanceled("MEXC order operation canceled.")
+
+        self.client.query.side_effect = interrupted
+        self.assertIn("Session ended.", self.session().run())
+        self.assertEqual(self.client.cancel.call_count, 2)
+        self.assertIsNone(pending(self.profile))
+        # An order that closed without our cancellation is still reported.
+        self.stop.clear()
+        self.client.cancel_attempted = False
+        with self.assertRaisesRegex(TradingError, "closed early"):
+            self.session().run()
+
+    def test_only_a_stop_or_the_sessions_end_explains_an_interrupted_settled_price_check(self):
+        self.client.query.side_effect = lambda t: report(t, t.qty, terminal=True)
+        for cause in ("stop", "end", None):
+            with self.subTest(cause=cause), TemporaryDirectory() as folder:
+                self.profile, self.now = Path(folder), 0
+                self.stop.clear()
+
+                def interrupted(*, rules, cause=cause):
+                    if cause == "stop":
+                        self.stop.set()
+                    elif cause == "end":
+                        self.now = 121
+                    raise trading.mexc_trade.OperationCanceled("MEXC order operation canceled.")
+
+                self.client.prices.side_effect = interrupted
+                session = self.session(replace(PAIR, total=D(8)))
+                if cause:
+                    self.assertEqual(session.run(), "Session ended. Bought 4 FIRO, sold 0 FIRO.")
+                else:
+                    with self.assertRaises(trading.mexc_trade.OperationCanceled):
+                        session.run()
+                self.assertIsNone(pending(self.profile))
+
+    def test_a_stop_during_cleanup_does_not_explain_an_earlier_interruption(self):
+        self.client.query.side_effect = trading.mexc_trade.OperationCanceled("Interrupted")
+
+        def cancel(ticket):
+            self.stop.set()
+            return report(ticket, terminal=True)
+
+        self.client.cancel.side_effect = cancel
+        with self.assertRaisesRegex(trading.mexc_trade.OperationCanceled, "Interrupted"):
+            self.session().run()
+        self.assertIsNone(pending(self.profile))
 
     def test_age_during_status_check_cleans_up_and_requotes(self):
         session = self.session(replace(PAIR, max_age=24, minutes=1))
@@ -503,8 +554,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.client.cancel.call_count, 4)
         self.assertIsNone(pending(self.profile))
 
-    def test_timeout_at_quote_expiry_still_halts(self):
-        session = self.session(replace(PAIR, max_age=24))
+    def test_timeout_at_quote_expiry_pauses_and_is_no_scheduled_refresh(self):
+        session = self.session(replace(PAIR, max_age=24, minutes=1))
         real = trading.mexc_trade.Client(self.entry, session, self.profile)
 
         def query(ticket):
@@ -513,13 +564,18 @@ class MaintenanceTests(unittest.TestCase):
             real._remaining()
 
         self.client.query.side_effect = query
-        with (
-            patch.object(trading.mexc_trade, "time", trading.time),
-            self.assertRaisesRegex(trading.mexc_trade.MexcError, "timed out"),
-        ):
-            session.run()
-        self.assertEqual(self.client.submit.call_count, 2)
-        self.assertEqual(self.client.cancel.call_count, 2)
+        with patch.object(trading.mexc_trade, "time", trading.time):
+            self.assertIn("Session ended.", session.run())
+        # The operation ran out of time at 38 s, past the quote age. That is a failed request:
+        # both quotes are cancelled and the session pauses before its second pair.
+        self.assertFalse(any(line.startswith("Scheduled refresh") for line in self.events))
+        self.assertIn(
+            "Paused. MEXC gave no usable answer. FiroMM has no orders on the exchange. Next check in 12 s.",
+            self.events,
+        )
+        self.assertEqual(self.now, 60)
+        self.assertEqual(self.client.submit.call_count, 4)
+        self.assertEqual(self.client.cancel.call_count, 4)
         self.assertIsNone(pending(self.profile))
 
     def test_repricing_waits_for_confirmation_of_both_cancellations(self):
@@ -530,7 +586,8 @@ class MaintenanceTests(unittest.TestCase):
             self.session().run()
         self.assertEqual(self.now, 12)
         self.assertEqual(self.client.submit.call_count, 2)
-        self.assertEqual(self.client.cancel.call_count, 2)
+        # Both sides once, then eight more attempts for the unconfirmed ask alone.
+        self.assertEqual(self.client.cancel.call_count, 10)
         self.assertEqual(pending(self.profile).side, "sell")
 
     def test_immediate_bid_fill_requires_a_new_plan_before_selling(self):
@@ -656,7 +713,8 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaises(TradingError):
             self.session().run()
         self.client.submit.assert_called_once()
-        self.client.cancel.assert_called_once()
+        # The bid still reports open, so its cancellation is repeated for the whole window.
+        self.assertEqual(self.client.cancel.call_count, 9)
         self.assertEqual(pending(self.profile).side, "buy")
 
     def test_balance_drift_stops_both_legs(self):
@@ -808,7 +866,11 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(TradingError, "may still be live"):
             self.session(plan).run()
         self.private.return_value.close.assert_called_once()
+        # Cleanup repeats both cancellations for the whole window. Neither create is repeated.
+        self.assertEqual(self.client.cancel.call_count, 18)
+        self.assertEqual(self.client.submit.call_count, 2)
         with self.assertRaisesRegex(TradingError, "Resolve"):
             self.session(plan).run()
         self.private.assert_called_once()
+        self.assertEqual(self.client.submit.call_count, 2)
         self.assertEqual(len(outstanding(self.profile)), 2)
