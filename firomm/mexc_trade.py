@@ -320,7 +320,7 @@ class Client:
             raise MexcError("MEXC UTC day changed. Check daily limits and preview again.")
         window = int(self.send_time() * 1000) if use_depth else 5000
         if window < 1:
-            raise MexcError("MEXC order book expired.")
+            raise MexcError("MEXC order book expired.", transient=True)
         query = urlencode(dict(params, recvWindow=window, timestamp=stamp))
         signature = hmac.digest(self._entry.secret.encode(), query.encode(), "sha256").hex()
         headers = {

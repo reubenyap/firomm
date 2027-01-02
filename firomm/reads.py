@@ -289,7 +289,7 @@ def _request(
                     raise error(
                         f"{error.venue} read refused (HTTP {status}).",
                         status=status,
-                        transient=status >= 500,
+                        transient=status >= 500 and not response.getheader("Retry-After", ""),
                     )
                 if lookup is not None:
                     # An answered lookup counts as a sighting of the order, whatever its

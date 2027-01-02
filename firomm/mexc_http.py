@@ -50,6 +50,8 @@ def _paused(now):
         "MEXC requests paused. Wait before retrying.",
         status=429,
         retry_after=max(1, int(_retry_at - now) + 1),
+        # FiroMM's own budget. The exchange asked for no wait.
+        transient=now >= _retry_at,
     )
 
 

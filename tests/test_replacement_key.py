@@ -68,9 +68,9 @@ NOTICE = (
 )
 # The key editor's answer when a key that is to replace the saved one misses an order.
 MISSED = (
-    "This key has not found the unresolved order on {venue}. Use a key of the same {venue} "
-    "account. If the order is already closed, resolve it in Real trading with the saved key "
-    "first. Nothing was saved."
+    "This key has not found the unresolved order on {venue}, or {venue} described it in a way "
+    "FiroMM cannot read. Use a key of the same {venue} account. If the order is already closed, "
+    "resolve it in Real trading with the saved key first. Nothing was saved."
 )
 TAKEN_OVER = " The unresolved order is now handled with this key."
 VAULT_FAILED = "Local vault update failed. Check the file and available disk space."

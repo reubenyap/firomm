@@ -97,7 +97,8 @@ class NonKycStatusTests(WordingScenarios, NonKycDesk, unittest.TestCase):
     # The cancellation goes out on the first look. Only the next look can show the closure.
     looks = 2
     # The second preflight does not recognise the bid in the list of open orders.
-    error = "Resolve all other NonKYC FIRO/USDT orders first."
+    # The open-orders list words FiroMM's own order in a way the client cannot read.
+    error = "NonKYC lists a FiroMM order in a state FiroMM cannot read. Check the exchange."
     MISMATCH = "NonKYC order does not match the ticket."
     strangers = (
         ("id", "ex9", "NonKYC cancellation conflicts with the recorded order."),

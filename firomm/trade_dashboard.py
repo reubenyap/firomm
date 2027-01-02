@@ -72,14 +72,14 @@ class SessionSummary(QFrame):
 
     @accounting_precision
     def display(self, plan, each=""):
-        """`each` is about what a risk level keeps on each side, in USDT, in place of a cap."""
+        """`each` is the most one order of a risk level is worth, in USDT, in place of a cap."""
         buy = "buy" in plan.sides
         self.venue.setText(f"{plan.venue} · {plan.mode}")
         self.cap_title.setText("Cap per side" if plan.paired else "Buy cap" if buy else "Sell cap")
         self.cap.setText("Unlimited" if plan.unlimited else f"{number(plan.total)} FIRO")
         if each:
             self.cap_title.setText("Each side")
-            self.cap.setText(f"About {each} USDT")
+            self.cap.setText(f"Up to {each} USDT")
         if plan.unlimited:
             self.amount_title.setText("Max per order")
             self.amount.setText(f"{number(plan.clip)} FIRO")
@@ -657,7 +657,7 @@ class TradeDashboard(QWidget):
         if priced:
             heading += f"   ·   Last bid {number(self.bid)} USDT"
             if bid_age is not None and bid_age >= _STALE_BID:
-                heading += f", checked {int(bid_age)}s before the session ended"
+                heading += f", checked {int(bid_age // 60)} min before the session ended"
         elif pending:
             heading += "   ·   Settlement pending"
         self.performance_heading.setText(heading)

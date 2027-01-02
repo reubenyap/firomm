@@ -114,6 +114,21 @@ class TradingStatusTests(unittest.TestCase):
         bar = d.scroll.verticalScrollBar()
         self.assertEqual(bar.value(), min(d.response.y(), bar.maximum()))
 
+    def test_order_details_hint_shows_a_risk_levels_sentences_before_the_order_review(self):
+        d = self.dialog()
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Balanced")
+        self.harness.unlock(d, d.preview)
+        self.harness.wait(d.start.isVisible)
+        self.assertEqual(d.operation_status.action.text(), "View order details")
+        d.operation_status.action.click()
+        # The sentences stand above the order review card. The page stops at their first line.
+        terms, view = d.dashboard.terms, d.scroll.viewport()
+        self.assertEqual(terms.mapTo(view, terms.rect().topLeft()).y(), 0)
+        self.assertGreater(d.response.mapTo(view, d.response.rect().topLeft()).y(), 0)
+        self.assertFalse(d.control.confirm.is_set())
+        self.harness.clients[d.venue].return_value.submit.assert_not_called()
+
     def test_balance_review_hint_never_records_totals(self):
         d, client, transfer = self.harness.balance_transfer("NonKYC")
         client.preflight.return_value = transfer
@@ -155,24 +170,28 @@ class TradingStatusTests(unittest.TestCase):
         market = client.preflight.return_value
         # A one-shot order is never placed twice, so its review promises no pause.
         self.harness.preview(d)
-        self.assertNotIn("does not answer", d.consent.text())
+        self.assertNotIn("no usable answer", d.consent.text())
         d.stop.click()
         self.harness.wait(lambda: d.control is None)
         # After the review no account check of the confirmed session gets an answer.
         unanswered = ReadError("MEXC read timed out.", transient=True)
         client.preflight.side_effect = chain([market], repeat(unanswered))
         self.harness.preview(d, "Two-sided range")
+        # An outage can outlast every cancellation attempt, so the line promises no cancellation.
         self.assertIn(
-            "If MEXC does not answer, FiroMM cancels its open orders, waits and quotes again "
-            "inside these limits. Waiting does not extend the session.",
+            "If MEXC gives no usable answer, FiroMM waits and quotes again inside these limits, but only "
+            "once its open orders are verified closed. Waiting does not extend the session.",
             d.consent.text(),
         )
+        self.assertNotIn("cancels its open orders", d.consent.text())
         d.start.click()
         self.harness.wait(lambda: d.stage.text() == "Paused")
         self.assertEqual(d.operation_status.heading.text(), "MEXC · Paused")
-        self.assertIn("MEXC did not answer. Next planned check in", d.operation_status.detail.text())
         self.assertIn(
-            "Paused. MEXC did not answer. No orders are on the exchange. Next check in 12 s.",
+            "MEXC gave no usable answer. Next planned check in", d.operation_status.detail.text()
+        )
+        self.assertIn(
+            "Paused. MEXC gave no usable answer. FiroMM has no orders on the exchange. Next check in 12 s.",
             d.activity.toPlainText(),
         )
         d.stop.click()

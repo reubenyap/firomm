@@ -18,12 +18,13 @@ from firomm.execution import TradingError, pending
 from firomm.model import TRADING_VENUES
 from firomm.reads import ReadError
 from firomm.vault import Entry
-from tests.test_trading import BOOK, LIMITS, MANUAL
+from tests.test_trading import BOOK, CEILINGS, LIMITS, MANUAL
 
 DIP = replace(BOOK, bid=D("0.44"), ask=D("0.4402"))
 AT_STOP = (
-    "Daily loss stop: at a bid of 0.44 USDT the account value is at or below today's limit, "
-    "so no order can be placed now. Only a running session locks the day."
+    "Daily loss stop: at a bid of 0.44 USDT the account is worth no more than today's loss stop "
+    "allows, so no order can be placed now. Check again if the price recovers. Only a running "
+    "session blocks trading until midnight UTC."
 )
 
 
@@ -32,7 +33,7 @@ class SetupChecks(unittest.TestCase):
         self.enterContext(patch("socket.socket", side_effect=AssertionError))
         self.enterContext(patch("socket.getaddrinfo", side_effect=AssertionError))
 
-    def run_check(self, profile, venue, action, market, *, on_read=None):
+    def run_check(self, profile, venue, action, market, *, on_read=None, **level):
         factory = Mock()
         client = factory.return_value
         control = trade_dialog._Control(Event())
@@ -44,12 +45,16 @@ class SetupChecks(unittest.TestCase):
 
         client.preflight.side_effect = preflight
         plan = None
-        if action == "suggest":
+        if level:
+            plan = "Two-sided range"  # A level sizes its own plan for this goal.
+        elif action == "suggest":
             plan = "Limit buy"
         elif action in ("preview", "test_order"):
             plan = replace(MANUAL, venue=venue)
         with patch.dict(trading.CLIENTS, {venue: factory}, clear=True):
-            trade_dialog._run(profile, Entry("fixture", "fixture"), venue, plan, action, control)
+            trade_dialog._run(
+                profile, Entry("fixture", "fixture"), venue, plan, action, control, **level
+            )
         client.preflight.assert_called_once_with()
         client.submit.assert_not_called()
         client.cancel.assert_not_called()
@@ -145,6 +150,21 @@ class SetupChecks(unittest.TestCase):
                         live_limits.assess(profile, LIMITS, DIP, (), BOOK.fee, commit=True, venue=venue)
                     result, _ = self.run_check(profile, venue, action, BOOK)
                     self.assertEqual(result, str(locked.exception))
+
+    def test_a_level_preview_refused_while_sizing_still_names_the_stop_first_and_saves_nothing(self):
+        for venue, ceiling in CEILINGS.items():
+            with self.subTest(venue=venue), TemporaryDirectory() as folder:
+                profile = Path(folder)
+                live_limits.assess(profile, LIMITS, BOOK, (), BOOK.fee, commit=True, venue=venue)
+                journal = profile / "real-orders.sqlite"
+                before = journal.read_bytes()
+                level = {"entered": {"depth_usdt": ceiling + 1}, "level": "Balanced"}
+                # Sizing refuses this amount, and the stop is checked before a level is sized.
+                result, _ = self.run_check(profile, venue, "preview", BOOK, **level)
+                self.assertIn(f"{ceiling + 1} USDT on each side is above the {ceiling} USDT", result)
+                result, _ = self.run_check(profile, venue, "preview", DIP, **level)
+                self.assertEqual(result, AT_STOP)
+                self.assertEqual(journal.read_bytes(), before)
 
     def test_no_policy_or_new_day_does_not_set_a_baseline_or_confirm_transfers(self):
         with TemporaryDirectory() as folder:

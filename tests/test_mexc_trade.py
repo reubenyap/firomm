@@ -998,7 +998,7 @@ class TradingTests(unittest.TestCase):
                     # ends here as a stop request would end it.
                     with patch.object(self.cancelled, "wait", return_value=True):
                         self.assertIn("Session ended.", session.run())
-                    self.assertTrue(lines[-1].startswith("Paused. MEXC did not answer."))
+                    self.assertTrue(lines[-1].startswith("Paused. MEXC gave no usable answer."))
                 else:
                     with self.assertRaisesRegex(MexcError, "MEXC depth"):
                         session.run()
@@ -1033,7 +1033,7 @@ class TradingTests(unittest.TestCase):
                 session.run()
         else:
             self.assertIn("Session ended.", session.run())
-            self.assertTrue(lines[-1].startswith("Paused. MEXC did not answer."))
+            self.assertTrue(lines[-1].startswith("Paused. MEXC gave no usable answer."))
         self.assertEqual([call.args[0] for call in self.writes()], ["POST", "DELETE"])
         self.assertFalse(self.orders)
         self.assertFalse(outstanding(profile))
@@ -1459,12 +1459,36 @@ class TradingTests(unittest.TestCase):
         self.assertEqual(len(self.orders), 1)
         self.assertEqual(last_report(profile, SELL), Report("MEXC123", D(0), False, "Unknown"))
 
+    def test_a_create_reply_of_another_type_keeps_the_fill_it_reports(self):
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        client = Client(self.entry, self.cancelled, profile)
+        client.preflight()
+        reserve(profile, SELL, self.entry.key)
+        self.orders.append(order(SELL, type="LIMIT", status="PARTIALLY_FILLED", executedQty="2"))
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            client.submit(SELL)
+        # The ID and the fill were saved before the type was refused.
+        self.assertEqual(last_report(profile, SELL), Report("MEXC123", D(2), False, "PARTIALLY_FILLED"))
+
     def test_cancel_accepts_another_type_in_every_reply_for_a_maker_only_order(self):
         # The reply to DELETE can repeat the order, so all three replies echo LIMIT here.
         echo = order(SELL, type="LIMIT")
         self.orders.extend([echo, dict(echo, status="CANCELED"), dict(echo, status="CANCELED")])
         self.assertEqual(self.client.cancel(SELL), Report("MEXC123", D(0), True, "CANCELED"))
         self.assertEqual([call.args[0] for call in self.writes()], ["DELETE"])
+
+    def test_a_status_check_and_the_open_orders_check_still_refuse_another_type(self):
+        # Only a cancellation goes by identity alone. An order of another type is not the
+        # maker-only order that was confirmed.
+        resting = replace(BUY, maker=True)
+        echo = order(resting, type="LIMIT")
+        self.orders.append(echo)
+        with self.assertRaisesRegex(MexcError, "does not match the submitted ticket"):
+            self.client.query(resting)
+        self.data["openOrders"] = [echo]
+        with self.assertRaisesRegex(MexcError, "Resolve all other FIRO/USDT orders on MEXC"):
+            self.client.preflight(allow=resting)
+        self.assertFalse(self.writes())
 
     def test_manual_status_poll_leaves_capacity_for_both_cancellations(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
@@ -1916,13 +1940,18 @@ class TradingTests(unittest.TestCase):
             ({"clientOrderId": "other"}, False),
             ({"orderId": "other"}, False),
             ({"origQty": "9"}, False),
+            # A known closed status sends nothing, although the quantities contradict it.
             ({"status": "FILLED"}, False),
+            ({"status": "CANCELED", "executedQty": "10"}, False),
+            ({"status": "PARTIALLY_CANCELED", "executedQty": "0"}, False),
+            # Nor does an order whose exchange ID the journal does not hold.
             (None, False),
             # Whatever else the reply says about its state, the matched order is cancelled.
             ({"status": "UNKNOWN"}, True),
             ({"executedQty": "10"}, True),
             ({"executedQty": "11"}, True),
             ({"executedQty": "NaN"}, True),
+            ({"executedQty": "bad"}, True),
         ):
             with self.subTest(changes=changes), TemporaryDirectory() as folder:
                 self.http.reset_mock()

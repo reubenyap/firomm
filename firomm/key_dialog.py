@@ -42,8 +42,9 @@ _OTHER_KEY = (
 )
 # The key check looked for the orders the saved key is bound to, and the new key missed one.
 _UNFOUND = (
-    "This key has not found the unresolved order on {venue}. Use a key of the same {venue} "
-    "account. If the order is already closed, resolve it in Real trading with the saved key first."
+    "This key has not found the unresolved order on {venue}, or {venue} described it in a way "
+    "FiroMM cannot read. Use a key of the same {venue} account. If the order is already closed, "
+    "resolve it in Real trading with the saved key first."
 )
 _TAKEN_OVER = " The unresolved order is now handled with this key."
 # The vault write failed after the hand-over, and the orders could not be handed back either.

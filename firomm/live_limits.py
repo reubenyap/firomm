@@ -279,8 +279,22 @@ def confirm_balances(profile, market, fresh_market, *, venue="MEXC", external_id
 _STOP = "Daily loss stop. Check {venue} orders and wait until the next UTC day."
 # A setup check or a preview met the stop. It saves nothing, so the day stays open.
 _AT_STOP = (
-    "Daily loss stop: at a bid of {bid:f} USDT the account value is at or below today's limit, "
-    "so no order can be placed now. Only a running session locks the day."
+    "Daily loss stop: at a bid of {bid:f} USDT the account is worth no more than today's loss "
+    "stop allows, so no order can be placed now. Check again if the price recovers. Only a "
+    "running session blocks trading until midnight UTC."
+)
+# The same at a bid that a session saved before its orders were settled. Only a session
+# clears that bid, and none can start, so these checks refuse until the next UTC day.
+_AT_SAVED_BID = (
+    "Daily loss stop: a session saved a bid of {bid:f} USDT before its orders were settled. "
+    "At that bid the account is worth no more than today's loss stop allows, so no order can "
+    "be placed until the next UTC day."
+)
+# A preview met only the tighter stop entered for it. The stop saved today is not met.
+_AT_OWN_STOP = (
+    "Daily loss stop: at a bid of {bid:f} USDT the account is worth no more than the loss stop "
+    "entered for this preview allows. It is tighter than the one saved today. No order can "
+    "be placed with it now."
 )
 
 
@@ -406,6 +420,7 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False, latch=True):
     firo, usdt = D(row["base"]) + base, D(row["cash"]) + cash
     # Check a missed mark after settlement, even across a restart.
     columns = row.keys()
+    prior_bid = None
     if "pending_bid" in columns and row["pending_bid"] is not None:
         if _unresolved(db):
             raise TradingError(f"Resolve pending {ledger.venue} orders before checking the loss stop.")
@@ -418,6 +433,9 @@ def _saved_day(db, ledger, row, bid, *, consume_pending=False, latch=True):
     # Missing or lagging account totals must not hide a loss on settled holdings.
     if usdt + firo * bid <= opening - prior.loss_usdt:
         if not latch:
+            # The saved bid stays for the day, so it is named whenever the stop is met there too.
+            if prior_bid is not None and usdt + firo * prior_bid <= opening - prior.loss_usdt:
+                raise TradingError(_AT_SAVED_BID.format(bid=prior_bid))
             raise TradingError(_AT_STOP.format(bid=bid))
         db.execute(f"UPDATE {ledger.days} SET stopped=1 WHERE day=?", (day,))
         # Persist the stop before raising. No proposed limit has been written.
@@ -476,7 +494,7 @@ def assess(profile, limits, market, orders, rate, *, commit=False, venue="MEXC",
         exposure = Exposure(day, limits, opening, firo, usdt, used, orders, rate, venue)
         if not latch and exposure.equity(market.bid) <= opening - limits.loss_usdt:
             # A preview meets its own tighter stop. The check below would tell it to wait a day.
-            raise TradingError(_AT_STOP.format(bid=market.bid))
+            raise TradingError(_AT_OWN_STOP.format(bid=market.bid))
         # Never lock in a proposed policy which the order cannot satisfy.
         exposure.check(market.bid)
         if commit:

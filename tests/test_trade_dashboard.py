@@ -151,7 +151,7 @@ class SessionResults(unittest.TestCase):
         return OrderRecord(EPOCH, row, fills)
 
     def finish(self, *records, **kwargs):
-        self.dash.finished([r.order for r in records], session=True, records=records, **kwargs)
+        return self.dash.finished([r.order for r in records], session=True, records=records, **kwargs)
 
     def values(self):
         self.assertTrue(all(not t.isHidden() for t in self.dash.results))
@@ -208,7 +208,7 @@ class SessionResults(unittest.TestCase):
     def test_receipt_values_at_the_session_mark_and_gives_its_age_once_it_is_not_fresh(self):
         # The published book is from the check before. The session last valued at 0.48.
         update = replace(self.update, mark=D(".48"), mark_at=30)
-        for ended, age in ((89, ""), (215, ", checked 185s before the session ended")):
+        for ended, age in ((89, ""), (215, ", checked 3 min before the session ended")):
             self.dash.running(self.plan, update)
             self.finish(self.record("buy", (), 4), ended=ended)
             self.assertEqual(self.values(), ["0", "0", "-2.2"])
@@ -223,7 +223,8 @@ class SessionResults(unittest.TestCase):
             self.assertEqual(self.values(), ["0", "—", "—"])
             self.assertFalse(self.dash.quote_map.orders)
             self.assertNotIn("0 of 4", self.dash.sides["buy"].note.text())
-        self.finish(self.record("buy", (BUY,), 4), interrupted=True)
+        # An interrupted session is not valued, and History gets no bid to value it with.
+        self.assertIsNone(self.finish(self.record("buy", (BUY,), 4), interrupted=True))
         self.assertEqual(self.values(), ["1", "—", "—"])
 
     def test_no_trades_and_unverified_manual_closure_are_distinct(self):

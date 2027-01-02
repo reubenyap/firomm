@@ -33,13 +33,14 @@ LEVELS = {
 # sale is priced more than this below, and no purchase more than this above, the price the
 # session was planned at. A wider range needs a second price source or a pause in the engine.
 SLACK_PCT = D("0.2")
-# The most one order may be worth in Simple, per exchange, in this version.
+# The most one order may be worth in Simple at the prices of its check, per exchange, in
+# this version.
 MAX_SIDE_USDT = {"NonKYC": D(50), "MEXC": D(300)}
 
 
-def money(value, places=2):
-    """Rounded for display only. Never used for an order or a limit."""
-    return f"{D(value).quantize(D(1).scaleb(-places))}"
+def money(value):
+    """Rounded to cents for display only. Never used for an order or a limit."""
+    return f"{D(value).quantize(D('0.01'))}"
 
 
 def _percent(value, places=1):
@@ -59,9 +60,10 @@ def describe(name):
         f"{name} places one buy and one sell order about {distance:f}% from the market price. "
         f"It ends after {level.minutes // 60} h, at midnight UTC, or when the price has moved "
         f"about {distance + SLACK_PCT:f}% either way. For the day it allows one order more or "
-        f"less FIRO than you hold, about {level.round_trips} round trips, and it stops if FIRO "
-        f"falls about {level.day_fall_pct}%. Check balances shows the order size. "
-        "Preview shows the limits in money and what you risk."
+        f"less FIRO than you hold and about {level.round_trips + 1} buy and sell pairs, and it stops "
+        f"if FIRO falls about {level.day_fall_pct}%. Limits already saved today stay in force "
+        "instead. Check balances shows the order size. Preview shows the limits in money and "
+        "what you risk."
     )
 
 
@@ -78,16 +80,21 @@ def explain(plan, market, name, *, used=ZERO, saved=False):
     each = each_side(plan.clip, market.bid, market.ask)
     more, less = limits.max_firo - held, held - limits.min_firo
     # Both orders fit inside the range while the midpoint stays between these two prices.
+    # Other people's best prices must fit it too, so a wide book ends the session sooner and
+    # keeps the orders further out. The sentences give the bounds that hold on any book.
     low, high = plan.lower / (1 - width), plan.upper / (1 + width)
     moved = min(1 - low / mid, high / mid - 1) * 100
-    # The lowest sale and the highest purchase the range allows, against the price now.
-    worse = max(1 - low * (1 + width) / mid, high * (1 - width) / mid - 1, ZERO) + rate
-    trend = [money(max(more, less) * mid * fall / 100) for fall in (5, 10)]
+    # The highest purchase and the lowest sale the range allows, against the price now.
+    buy = high * (1 - width)
+    worse = max(1 - low * (1 + width) / mid, buy / mid - 1, ZERO) + rate
+    # What one full order bought at that price has lost, its fee included, once the price
+    # ends this far below it.
+    trend = [money(plan.clip * buy * (fall + plan.fee_pct) / 100) for fall in (5, 10)]
     fall = limits.loss_usdt / (limits.max_firo * market.bid) * 100
     return [
         (
             f"{name}: one buy and one sell order of up to {plan.clip.normalize():f} FIRO each, "
-            f"about {each} USDT, kept about {_percent(plan.width / 100, 2)}% from the market price."
+            f"about {each} USDT, kept at least {_percent(plan.width / 100, 2)}% from the market price."
         ),
         (
             f"Today's limits: up to {more.normalize():f} FIRO more or {less.normalize():f} FIRO "
@@ -96,7 +103,7 @@ def explain(plan, market, name, *, used=ZERO, saved=False):
             + (f" {money(used)} USDT of that is already used." if used else "")
             + (
                 " They were set with today's first order and can only be tightened until "
-                f"midnight UTC, so {name}'s own limits are not in force today."
+                f"midnight UTC. {name} sets no new limits today."
                 if saved
                 else " They are set with today's first order and can then only be tightened "
                 "until midnight UTC."
@@ -104,19 +111,24 @@ def explain(plan, market, name, *, used=ZERO, saved=False):
         ),
         (
             f"Loss stop: if this account is worth about {money(limits.loss_usdt)} USDT less than "
-            "at today's first order, FiroMM cancels its orders and stays off until midnight UTC. "
-            f"A fall of about {_percent(fall)}% in the FIRO price alone can do that. It does not "
-            "sell your FIRO."
+            "at today's first order, FiroMM cancels its orders and stays off until midnight UTC."
+            # A stop saved earlier today counts from that first order, not from the price now.
+            + (
+                ""
+                if saved
+                else f" A fall of about {_percent(fall)}% in the FIRO price alone can do that."
+            )
+            + " It does not sell your FIRO."
         ),
         (
-            f"It ends after {plan.minutes} min, at midnight UTC, or when the price has moved about "
-            f"{_percent(moved)}% either way, and sooner if other people's orders near the price "
-            "disappear. It does not start again by itself."
+            f"It ends after {plan.minutes} min, at midnight UTC, when today's order value is used, "
+            f"or at the latest when the price has moved about {_percent(moved)}% either way. It "
+            "ends sooner if other people's orders are far from the price or disappear. It does "
+            "not start again by itself."
         ),
         (
-            f"If this computer sleeps or FiroMM stops: up to two orders of about {each} USDT each "
-            f"stay on {plan.venue} until you cancel them there. {plan.venue} does not cancel them "
-            "for you."
+            f"If this computer sleeps or FiroMM crashes: up to two orders of about {each} USDT "
+            f"each stay on {plan.venue} and can still fill until you cancel them there."
         ),
         (
             "Not prevented in this version: (1) An order fills and the price keeps going the same "

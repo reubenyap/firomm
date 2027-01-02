@@ -961,7 +961,10 @@ class TradeSetup(QFrame):
         if not isinstance(held, Decimal) or not held.is_finite() or self.budget.free_balances() is None:
             return None
         mode = self.mode.currentData()
-        review = "Review Limits or use Suggest from balances to refresh generated values."
+        review = (
+            "Review Limits. Suggest from balances replaces only limits you did not type. "
+            "Clear a limit to have it suggested again. Limits saved today can only be tightened."
+        )
         if self.limits_day is not None and self.budget.server_ms:
             # The exchange clock of the last check decides which UTC day it is.
             today = self.budget.server_ms // DAY_MS
@@ -974,7 +977,7 @@ class TradeSetup(QFrame):
             else:
                 review = (
                     "These limits are left from an earlier day. "
-                    "Choose Suggest from balances to replace them."
+                    "Suggest from balances replaces the ones you did not type."
                 )
         try:
             low = parse_field("min_firo", self.fields["min_firo"].text(), mode)

@@ -430,7 +430,12 @@ class SuggestionTests(unittest.TestCase):
     def test_each_level_yields_its_width_range_limits_and_switches(self):
         profile = Path(self.enterContext(TemporaryDirectory()))
         unit = D("1e-12")
-        books = [(venue, book) for venue, book in self.snapshot_markets() if venue != "Biconomy"]
+        books = [
+            # On MEXC 250 FIRO more are held but not free. The day's limits count all of it.
+            (venue, replace(book, total_firo=D(1250)) if venue == "MEXC" else book)
+            for venue, book in self.snapshot_markets()
+            if venue != "Biconomy"
+        ]
         for venue, book in books:
             for rate, name in ((D(fee), n) for fee in ("0.0005", "0.002", "0.005") for n in LEVELS):
                 market = replace(book, fee=rate)
@@ -571,9 +576,9 @@ class SuggestionTests(unittest.TestCase):
         coins = replace(market, firo=D("69.3"), total_firo=D("69.3"))
         dust = replace(market, total_firo=market.total_firo + D("1e-13"))
         for venue, mode, book, amount, message in (
-            ("NonKYC", RANGE.mode, market, "51", "51.00 USDT on each side is above the 50 USDT"),
+            ("NonKYC", RANGE.mode, market, "51", "51 USDT on each side is above the 50 USDT"),
             ("MEXC", RANGE.mode, market, "300.01", "300.01 USDT on each side is above the 300 USDT"),
-            ("NonKYC", RANGE.mode, market, "1", "1.00 USDT on each side is below .* about 1.04 USDT"),
+            ("NonKYC", RANGE.mode, market, "1", "^1 USDT on each side is below .* about 1.04 USDT"),
             (
                 "NonKYC",
                 RANGE.mode,
@@ -581,8 +586,8 @@ class SuggestionTests(unittest.TestCase):
                 None,
                 "0.17 USDT on each side is below .* 10% of your smaller",
             ),
-            ("NonKYC", RANGE.mode, cash, "40", "cannot cover 40.00 USDT .* about 39.9[0-9] USDT"),
-            ("NonKYC", RANGE.mode, coins, "40", "cannot cover 40.00 USDT .* about 39.9[0-9] USDT"),
+            ("NonKYC", RANGE.mode, cash, "40", "cannot cover 40 USDT .* about 39.9[0-9] USDT"),
+            ("NonKYC", RANGE.mode, coins, "40", "cannot cover 40 USDT .* about 39.9[0-9] USDT"),
             ("NonKYC", RANGE.mode, wide, None, "0.61 to sell, are too far apart for Balanced"),
             ("NonKYC", RANGE.mode, dust, None, "12 decimal places. Use Custom"),
             ("Biconomy", RANGE.mode, market, None, "not available on Biconomy"),
@@ -591,6 +596,11 @@ class SuggestionTests(unittest.TestCase):
             entered = {"depth_usdt": D(amount)} if amount else {}
             with self.subTest(message=message), self.assertRaisesRegex(TradingError, message):
                 trading.suggest(venue, mode, book, entered=entered, level="Balanced")
+        # The ceiling itself can be entered. The sale is then worth it, less a part of one step.
+        entered = {"depth_usdt": CEILINGS["NonKYC"]}
+        plan = trading.suggest("NonKYC", RANGE.mode, market, entered=entered, level="Balanced")
+        _, sale = plan.quotes(market, {"buy": D(0), "sell": D(0)}, 0)
+        self.assertEqual(plan.clip, down(CEILINGS["NonKYC"] / sale.price, market.rules.step))
 
     def test_limits_saved_today_bind_a_level_to_the_holdings_its_first_session_began_at(self):
         _, market = next(self.snapshot_markets())
@@ -616,10 +626,102 @@ class SuggestionTests(unittest.TestCase):
             trading.suggest("NonKYC", RANGE.mode, outside, first.limits, level="Active")
         terms = trading.trade_levels.explain(plan, later, "Active", used=D("24.5"), saved=True)
         self.assertIn("24.50 USDT of that is already used.", terms[1])
-        self.assertIn("Active's own limits are not in force today.", terms[1])
-        self.assertNotIn(
-            "not in force", " ".join(trading.trade_levels.explain(first, market, "Balanced"))
+        self.assertIn("midnight UTC. Active sets no new limits today.", terms[1])
+        # The saved stop counts from today's first order, so no fall from the price now is named.
+        self.assertTrue(terms[2].endswith("until midnight UTC. It does not sell your FIRO."))
+        fresh = trading.trade_levels.explain(first, market, "Balanced")
+        self.assertNotIn("sets no new limits", " ".join(fresh))
+        self.assertIn("A fall of about 6% in the FIRO price alone can do that.", fresh[2])
+        # Limits that no level made. A buy and a sale with its fee in FIRO share the room between
+        # them, so the target lies a little above the middle and the order is a whole step.
+        own = Limits(D(990), D(1100), D(80), D(4))
+        plan = trading.suggest("NonKYC", RANGE.mode, market, own, level="Balanced")
+        room = (own.max_firo - own.min_firo) / (2 + plan.fee_pct / 100)
+        self.assertEqual(
+            (plan.target_firo, plan.clip),
+            (down(own.max_firo - room, D("1e-12")), down(room, market.rules.step)),
         )
+        # Limits with less room than the smallest order, and holdings below the minimum, are refused.
+        narrow = replace(own, min_firo=D(999), max_firo=D(1001))
+        with self.assertRaisesRegex(TradingError, r"allow at most 0\.57 USDT .* is about 1\.04 USDT"):
+            trading.suggest("NonKYC", RANGE.mode, market, narrow, level="Balanced")
+        below = replace(market, firo=D(989), total_firo=D(989))
+        with self.assertRaisesRegex(TradingError, "outside today's limits"):
+            trading.suggest("NonKYC", RANGE.mode, below, own, level="Balanced")
+
+    def test_a_levels_hint_and_review_sentences_state_its_own_figures(self):
+        _, market = next(self.snapshot_markets())
+        held, mid = market.total_firo, (market.bid + market.ask) / 2
+        for name, (_, trips, fall, _, minutes) in LEVELS.items():
+            with self.subTest(level=name):
+                hint = trading.trade_levels.describe(name)
+                # The resting pair fills as well, so the day allows one pair more than the round trips.
+                self.assertIn(f"than you hold and about {trips + 1} buy and sell pairs", hint)
+                self.assertIn(f"and it stops if FIRO falls about {fall}%.", hint)
+                plan = trading.suggest("NonKYC", RANGE.mode, market, level=name)
+                limits, rate = plan.limits, plan.fee_pct / 100
+                width, move, lower, upper = self.level_range(market, name, plan.fee_pct)
+                each = f"{plan.clip * mid:.2f}"
+                more, less = limits.max_firo - held, held - limits.min_firo
+                # The buy sits on the range floor at the lowest midpoint that still quotes, and
+                # the sale on its ceiling at the highest. The other order of each pair is the
+                # lowest sale and the highest buy of the session.
+                pair = (1 + width / 10000) / (1 - width / 10000)
+                sale, buy = lower * pair, upper / pair
+                # One full order bought at the highest price, fee included, is worth this
+                # much less after a fall.
+                lost = [f"{plan.clip * buy * (drop + plan.fee_pct) / 100:.2f}" for drop in (5, 10)]
+                worse = max(1 - sale / mid, buy / mid - 1) + rate
+                terms = trading.trade_levels.explain(plan, market, name)
+                for sentence, part in (
+                    (0, f"of up to {plan.clip.normalize():f} FIRO each, about {each} USDT, kept at"),
+                    (0, f"kept at least {width / 100:f}% from the market price."),
+                    (1, f"up to {more.normalize():f} FIRO more or {less.normalize():f} FIRO less"),
+                    (1, f"and orders worth about {limits.daily_usdt:.2f} USDT at most"),
+                    (2, f"worth about {limits.loss_usdt:.2f} USDT less than at today's first order"),
+                    (2, f"A fall of about {fall}% in the FIRO price alone can do that."),
+                    (3, f"It ends after {minutes} min, at midnight UTC, when today's order value"),
+                    (
+                        3,
+                        f"or at the latest when the price has moved about {(move * 100).normalize():f}%",
+                    ),
+                    (3, "It ends sooner if other people's orders are far from the price or disappear."),
+                    (4, f"up to two orders of about {each} USDT each stay on NonKYC and can still"),
+                    (5, f"about {lost[0]} USDT less than you paid if the price ends 5% below"),
+                    (5, f"your buy price, or {lost[1]} USDT less at 10% below."),
+                    (5, f"up to {round(worse * 100, 2).normalize():f}% worse than the price now, fee"),
+                    (5, f"included, about {limits.daily_usdt * worse:.2f} USDT today at most."),
+                ):
+                    self.assertIn(part, terms[sentence])
+
+    def test_on_a_wide_book_the_review_states_bounds_that_the_quotes_keep(self):
+        _, market = next(self.snapshot_markets())
+        price, tick = (market.bid + market.ask) / 2, market.rules.tick
+        # Other people's best prices are 2.7% apart: more than twice Balanced's distance of 1%,
+        # and still inside its range.
+        wide = replace(market, bid=down(price * D("0.9865"), tick), ask=up(price * D("1.0135"), tick))
+        mid, zero = (wide.bid + wide.ask) / 2, {"buy": D(0), "sell": D(0)}
+        plan = trading.suggest("NonKYC", RANGE.mode, wide, level="Balanced")
+        # Both orders join the best prices, which lie further out than the level's distance.
+        self.assertEqual([t.price for t in plan.quotes(wide, zero, 0)], [wide.bid, wide.ask])
+
+        def last(sign):
+            """How many ticks the book can shift this way before the plan stops quoting."""
+            for ticks in range(int((plan.upper - plan.lower) / tick)):
+                shift = sign * (ticks + 1) * tick
+                try:
+                    plan.quotes(replace(wide, bid=wide.bid + shift, ask=wide.ask + shift), zero, 0)
+                except TradingError:
+                    return ticks
+
+        # This book keeps the orders further out and ends the session sooner than the plan alone.
+        kept, moved = (wide.ask - wide.bid) / 2 / mid * 100, min(last(-1), last(1)) * tick / mid * 100
+        self.assertEqual((round(kept, 2), round(moved, 1)), (D("1.35"), D("0.8")))
+        # The sentences give the plan's own figures, which hold on any book: the book can close
+        # up again, and the session then quotes 1% away until the price has moved 1.2%.
+        terms = trading.trade_levels.explain(plan, wide, "Balanced")
+        self.assertIn("kept at least 1% from the market price.", terms[0])
+        self.assertIn("or at the latest when the price has moved about 1.2% either way.", terms[3])
 
     def test_small_one_way_budgets_give_manual_guidance_without_a_retry_loop(self):
         market = replace(self.range_book, usdt=D(10), firo=D(10))

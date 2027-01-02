@@ -301,7 +301,7 @@ class Client:
             raise NonKycError("Missing NonKYC open orders.")
         expected = {t.client_id: t for t in active}
         matched = {}
-        partial = False
+        partial = unread = False
         conflict = None
         for row in rows:
             try:
@@ -335,6 +335,7 @@ class Client:
                     and (row["status"] == "Partly Filled") == bool(filled)
                     and filled < ticket.qty
                 ):
+                    unread = True  # Our own order, in a state that is not a known open one.
                     continue
                 matched[ticket.client_id] = order_id
                 partial |= bool(filled)
@@ -344,6 +345,10 @@ class Client:
                 continue
         if conflict:
             raise conflict
+        if unread:
+            raise NonKycError(
+                "NonKYC lists a FiroMM order in a state FiroMM cannot read. Check the exchange."
+            )
         if len(rows) != len(matched) or len(set(matched.values())) != len(rows):
             raise NonKycError("Resolve all other NonKYC FIRO/USDT orders first.")
         missing = tuple(t for t in active if t.client_id not in matched)
@@ -624,6 +629,14 @@ class Client:
             taker != ticket.side,
         )
 
+    def _send_cancel(self, order_id):
+        """One cancellation request. Only a pause or a stop replaces what the caller reports."""
+        try:
+            self._signed("cancel", order_id=order_id, cancellation=True)
+        except NonKycError as exc:
+            if exc.retry_after or self._cancelled.is_set():
+                raise
+
     def cancel(self, ticket):
         self._check(ticket)
         with self._session(cancellation=True):
@@ -639,7 +652,7 @@ class Client:
                 # unless a known status shows the order closed. Another wording of an open
                 # order, or a status that contradicts its quantities, must not leave it live.
                 if prior and row.get("status") not in ("Filled", "Cancelled"):
-                    self._signed("cancel", order_id=order_id, cancellation=True)
+                    self._send_cancel(order_id)
                 raise
             if before.terminal:
                 return before
@@ -652,13 +665,9 @@ class Client:
                     # the new report cannot be saved, for example on a full disk or after
                     # a regressing fill. Keep the hold until a consistent report is saved.
                     if prior:
-                        self._signed("cancel", order_id=before.order_id, cancellation=True)
+                        self._send_cancel(before.order_id)
                     raise
-            try:
-                self._signed("cancel", order_id=before.order_id, cancellation=True)
-            except NonKycError as exc:
-                if exc.retry_after or self._cancelled.is_set():
-                    raise
+            self._send_cancel(before.order_id)
             # Only a fresh lookup can confirm a fill racing a failed or lost cancel.
             after = self._lookup(ticket, cancellation=True)
             if after.order_id != before.order_id or after.filled < before.filled:

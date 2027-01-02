@@ -570,7 +570,7 @@ class MaintenanceTests(unittest.TestCase):
         # both quotes are cancelled and the session pauses before its second pair.
         self.assertFalse(any(line.startswith("Scheduled refresh") for line in self.events))
         self.assertIn(
-            "Paused. MEXC did not answer. No orders are on the exchange. Next check in 12 s.",
+            "Paused. MEXC gave no usable answer. FiroMM has no orders on the exchange. Next check in 12 s.",
             self.events,
         )
         self.assertEqual(self.now, 60)

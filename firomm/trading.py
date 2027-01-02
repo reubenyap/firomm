@@ -529,15 +529,18 @@ def _level_plan(venue, market, limits, depth, name, held, fee_pct):
     typed = depth is not None
     if not typed:
         depth = min(ceiling, funded * level.share_pct / 100)
-    elif depth > ceiling:
+    # A typed amount as typed. A default in cents, rounded down so that it never reads as
+    # the minimum it is below.
+    shown = f"{depth.normalize():f}" if typed else trade_levels.money(down(depth, D(".01")))
+    if depth > ceiling:
         raise TradingError(
-            f"{trade_levels.money(depth)} USDT on each side is above the {ceiling} USDT that "
+            f"{shown} USDT on each side is above the {ceiling} USDT that "
             f"Simple keeps on {venue} in this version. Enter {ceiling} or less, or use Custom."
         )
     clip = down(depth / ask, rules.step)
     if clip < minimum:
         raise TradingError(
-            f"{trade_levels.money(depth)} USDT on each side is below the smallest order {venue} "
+            f"{shown} USDT on each side is below the smallest order {venue} "
             f"accepts here, about {up(minimum * ask, D('.01')):f} USDT."
             + (
                 ""
@@ -548,8 +551,8 @@ def _level_plan(venue, market, limits, depth, name, held, fee_pct):
         )
     if clip * upper * (1 + rate) > market.usdt or clip * (1 + rate) > market.firo:
         raise TradingError(
-            f"Free funds cannot cover {trade_levels.money(depth)} USDT on each side with fees. "
-            f"The most both sides can fund is about {down(funded, D('.01')):f} USDT."
+            f"Free funds cannot cover {shown} USDT on each side with fees. "
+            f"The most both sides can fund is about {trade_levels.money(down(funded, D('.01')))} USDT."
         )
     unit = D("1e-12")
     if limits is None:
@@ -1494,6 +1497,12 @@ class Session:
         self.reports = []
         self.exposure = None
         self.day = preview_ms // live_limits.DAY_MS if preview_ms is not None else None
+        # Seconds the preview's UTC day still had. Midnight comes no later after the start.
+        self._day_left = (
+            (live_limits.DAY_MS - preview_ms % live_limits.DAY_MS) / 1000
+            if preview_ms is not None
+            else None
+        )
         self.midnight = None
         self.bounds = (plan.lower, plan.upper) if plan.paired else None
         self.started = None
@@ -1669,8 +1678,8 @@ class Session:
         # Each failed cycle in a row doubles the wait, from the usual interval up to 5 minutes.
         wait = min(INTERVAL * 2**self._faults, 300)
         self._faults += 1
-        reason = f"{self.plan.venue} did not answer."
-        message = f"Paused. {reason} No orders are on the exchange."
+        reason = f"{self.plan.venue} gave no usable answer."
+        message = f"Paused. {reason} FiroMM has no orders on the exchange."
         if time.monotonic() + wait < self._session_deadline():
             message += f" Next check in {wait} s."
         self.notify(message)
@@ -1758,7 +1767,7 @@ class Session:
 
     def _cancel_pass(self, attempt, sent):
         """Ask once for each working order, using a fresh client that ignores the session stop."""
-        closed_early = uncertain = False
+        closed_early = uncertain = lasting = False
         pause, cause = 0, None
         if self.active:
             self._publish(phase="Cancelling", reason=_CANCELLING)
@@ -1795,6 +1804,8 @@ class Session:
                 # No later pass looks at a ticket that has already left the working set.
                 uncertain |= ticket.client_id not in self.active
                 pause = max(pause, _requested_pause(exc))
+                # A rate limit, a refusal or a reply that cannot be read, as in a quote cycle.
+                lasting |= not getattr(exc, "transient", False)
                 # Only these two types carry fixed text. Keep the first of this pass.
                 if cause is None and isinstance(exc, (TradingError, ReadError)):
                     cause = exc
@@ -1810,7 +1821,11 @@ class Session:
                     self._publish(phase="Cancelling", reason=_UNSENT.format(side=ticket.side))
                 else:
                     self._publish()
-        return closed_early, uncertain, pause, cause
+            # The venue client goes on to a lookup after a refused cancellation and raises
+            # nothing for it. HTTP 400 is left out: it also answers a second cancellation
+            # of an order that is already closed.
+            lasting |= _cancel_status(client) in (401, 403)
+        return closed_early, uncertain, pause, cause, lasting
 
     def _confirm_refusal(self, client, ticket):
         """Whether this attempt settled, or moved on, the question of a refused create.
@@ -1894,7 +1909,7 @@ class Session:
     def _cleanup(self):
         """Verify that every working order is closed. Only the cancellation is ever repeated."""
         sent = set()  # A cancellation request for these tickets may have reached the exchange.
-        closed_early, uncertain, pause, cause = self._cancel_pass(1, sent)
+        closed_early, uncertain, pause, cause, lasting = self._cancel_pass(1, sent)
         attempt, waited, note = 1, 0, ""
         started = time.monotonic() if self.active else None
         while self._retryable():
@@ -1929,9 +1944,10 @@ class Session:
             self._progress(message)
             _pause(wait)
             waited += wait
-            early, lost, pause, cause = self._cancel_pass(attempt, sent)
+            early, lost, pause, cause, more = self._cancel_pass(attempt, sent)
             closed_early |= early
             uncertain |= lost
+            lasting |= more
         for ticket in self.active.values():
             if ticket.client_id not in sent and ticket.side not in self._skipped_cancels:
                 # Still working, and no cancellation has left this computer for it.
@@ -1945,6 +1961,7 @@ class Session:
         return (
             self._settle_reports(possibly_live=uncertain or bool(self.active), note=note),
             closed_early,
+            lasting,
         )
 
     def _defer_mark(self, bid, totals=None):
@@ -2211,6 +2228,9 @@ class Session:
         if not isinstance(self.plan.limits, live_limits.Limits):
             raise TradingError(f"Set daily and inventory limits for {self.plan.venue}.")
         self.started = time.monotonic()
+        if self._day_left is not None:
+            # Until an account check of the session reads the clock itself.
+            self.midnight = self.started + self._day_left
         self._publish()
         try:
             return self._run_session()
@@ -2247,6 +2267,8 @@ class Session:
         midnight = self.midnight is not None and self.midnight <= min(time.monotonic(), ends)
         if midnight and not (reason or self.stop.is_set()):
             reason = "Stopped at midnight UTC, when the daily limits reset."
+        if self._phase == "Paused" and not reason:
+            reason = f"{self.plan.venue} gave no usable answer to the last check."
         summary = (
             f"Session ended. Bought {self.filled['buy']:f} FIRO, sold {self.filled['sell']:f} FIRO."
         )
@@ -2263,7 +2285,7 @@ class Session:
                     break
             missing = ()
             change = None
-            fault = False
+            fault = None
             try:
                 self._cycle()
             except _BalanceChange as exc:
@@ -2294,7 +2316,7 @@ class Session:
                 if not exc.transient or self.plan.manual:
                     raise
                 # Cleanup decides. Only verified closure of every order allows another cycle.
-                fault = True
+                fault = exc
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -2308,7 +2330,7 @@ class Session:
                 raise
             finally:
                 self.quote_until = None
-                settled, closed_early = self._cleanup()
+                settled, closed_early, lasting = self._cleanup()
                 if self.deferred_bid is not None:
                     self.exposure = self.exposure.after_fills(self.profile)
                     self.exposure.check(self.deferred_bid, profile=self.profile)
@@ -2353,12 +2375,16 @@ class Session:
                     # Nothing rests here. The next cycle values the position before any order.
                     if not exc.transient:
                         raise
-                    fault = True
+                    fault = exc
             if self.plan.manual:
                 break
             if reason := self.plan.exhausted(self.filled, self.rules):
                 self.notify(reason)
                 break
+            if fault and lasting:
+                # Cancelling met a rate limit, a refusal or a reply that cannot be read. With
+                # every order closed, the failed request ends the session as it did before.
+                raise fault
             if not fault:
                 self._faults = 0
             if not (self._stand_aside() if fault else self._wait()):

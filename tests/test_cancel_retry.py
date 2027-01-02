@@ -385,8 +385,8 @@ class Desk:
         self.exchange = self.open_exchange()
 
     def wait(self, seconds):
-        """The session's own waits. Run the scenario once both quotes rest on the exchange."""
-        if self.resting and len(self.exchange.live()) == 2:
+        """The session's own waits. Run the scenario once every order of the plan rests."""
+        if self.resting and len(self.exchange.live()) == len(self.plan.sides):
             scenario, self.resting = self.resting, None
             scenario()
         self.now += seconds
@@ -406,8 +406,8 @@ class Desk:
     def waits(self):
         return [seconds for seconds, _ in self.pauses]
 
-    def run_pair(self, resting):
-        """Place both quotes, run resting() before the first status check and return the outcome."""
+    def run_pair(self, resting, *, preview_ms=None):
+        """Place the plan's orders, run resting() before the first status check, return the outcome."""
         self.resting = resting
         session = Session(
             self.profile,
@@ -415,6 +415,7 @@ class Desk:
             self.plan,
             self.stop,
             self.lines.append,
+            preview_ms=preview_ms,
             on_update=self.updates.append,
         )
         try:
@@ -506,7 +507,7 @@ class RetryScenarios:
         self.assertEqual(outcome, "Session ended. Bought 0 FIRO, sold 0 FIRO.")
         self.assertEqual(self.waits(), [2, 5, 10])
         self.assertIn(
-            f"Paused. {self.venue} did not answer. No orders are on the exchange. Next check in 12 s.",
+            f"Paused. {self.venue} gave no usable answer. FiroMM has no orders on the exchange. Next check in 12 s.",
             self.lines,
         )
         self.assertEqual((self.exchange.count("create"), self.exchange.count("cancel")), (4, 4))

@@ -87,6 +87,8 @@ def _budget(*, cancellation=False):
                 "NonKYC requests paused. Wait before retrying.",
                 status=429,
                 retry_after=ceil(earliest - now),
+                # FiroMM's own budget. The exchange asked for no wait.
+                transient=now >= _retry_at,
             )
         _recent.append(now)
 

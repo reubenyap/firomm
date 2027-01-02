@@ -6,12 +6,14 @@ from decimal import Decimal as D
 from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import MagicMock, Mock
 
 from firomm import nonkyc_http, reads, trading
 from firomm.biconomy_trade import BiconomyError
-from firomm.execution import Ticket, TradingError, new_id, outstanding, pending, reserve
+from firomm.execution import Ticket, TradingError, history, new_id, outstanding, pending, reserve
 from firomm.mexc_http import MexcError
+from firomm.model import EPOCH
 from firomm.reads import ReadError
 from firomm.trading import OPEN_WARNING, Plan, Session
 from firomm.vault import Entry
@@ -24,7 +26,7 @@ from tests.test_trading import RANGE, report
 
 ENDED = "Session ended. Bought 0 FIRO, sold 0 FIRO."
 READ_FAILED = "{venue} read failed. Check the connection and response format."
-PAUSED = "Paused. {venue} did not answer. No orders are on the exchange."
+PAUSED = "Paused. {venue} gave no usable answer. FiroMM has no orders on the exchange."
 # What each create of a pair met: our open sides, then the journal's unresolved sides.
 PAIR = [("buy", [], ["buy"]), ("sell", ["buy"], ["buy", "sell"])]
 
@@ -73,6 +75,8 @@ class Watched:
 
     def wait(self, seconds):
         if self.updates[-1].phase == "Paused":
+            # A pause begins with nothing open on the exchange and nothing unresolved.
+            self.assertEqual((self.exchange.live(), outstanding(self.profile)), ([], ()))
             self.paused.append((seconds, len(self.exchange.requests)))
             if self.stop_when_paused:
                 self.stop.set()
@@ -130,6 +134,7 @@ class PauseScenarios:
             with self.subTest(fault=label):
                 self.setUp()  # Every case gets a desk of its own.
                 outcome = self.run_with(self.failing(kinds, action, **options))
+                # It quoted again after the pause, so the end names no unanswered check.
                 self.assertEqual(outcome, ENDED)
                 # Each bid met no open order of ours and a journal with nothing else
                 # unresolved. So both closures were verified before the second pair.
@@ -185,6 +190,58 @@ class PauseScenarios:
                 self.assertEqual(self.paused, [])
                 self.assertFalse(any(line.startswith("Paused.") for line in self.lines))
 
+    def test_a_rate_limit_or_a_refusal_met_while_cancelling_ends_the_session_too(self):
+        refused = (401, {}, {})
+        for label, unreachable, reply, retries in (
+            ("a rate limit", 1, (429, {"Retry-After": "5"}, {}), [self.reported_pause(5) + 1]),
+            ("a client error", 1, refused, [2]),
+            # Neither lookup of the first attempt can connect. The second attempt is refused.
+            ("a client error on the second attempt", 3, refused, [2, 5]),
+        ):
+            with self.subTest(met=label):
+                self.setUp()  # Every case gets a desk of its own.
+                # The status check cannot connect. A lookup of the cancellation that follows
+                # gets this reply, and the next attempt closes both orders.
+                replies = iter([OSError("unreachable")] * unreachable + [reply])
+                fault = self.failing(("lookup",), replies.__next__, times=unreachable + 1)
+                outcome = self.run_with(fault)
+                # With both closures verified, the failed request ends the session as before.
+                self.assertIsInstance(outcome, ReadError)
+                self.assertEqual(str(outcome), READ_FAILED.format(venue=self.venue))
+                self.assertEqual(self.waits(), retries)
+                self.assertEqual(self.created, PAIR)
+                self.assertEqual(self.exchange.count("cancel"), 2)
+                self.assertEqual(self.exchange.live(), [])
+                self.assertIsNone(pending(self.profile))
+                self.assertEqual(self.paused, [])
+                self.assertFalse(any(line.startswith("Paused.") for line in self.lines))
+
+    def test_a_cancellation_the_exchange_refuses_outright_ends_the_session_too(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                self.setUp()  # Every case gets a desk of its own.
+                met = []
+
+                def fault(kind, side, status=status, met=met):
+                    # The status check cannot connect. The first cancellation request that
+                    # follows is refused, and the next attempt closes both orders.
+                    if kind == "lookup" and not met:
+                        met.append(kind)
+                        return OSError("unreachable")
+                    if kind == "cancel" and met == ["lookup"]:
+                        met.append(kind)
+                        return status, {}, {}
+                    return None
+
+                outcome = self.run_with(fault)
+                # The venue client raises nothing for the refusal. The session still ends.
+                self.assertIsInstance(outcome, ReadError)
+                self.assertEqual(str(outcome), READ_FAILED.format(venue=self.venue))
+                self.assertEqual(self.created, PAIR)
+                self.assertEqual(self.exchange.live(), [])
+                self.assertIsNone(pending(self.profile))
+                self.assertEqual(self.paused, [])
+
     def test_a_failure_between_the_bid_and_the_ask_cancels_the_bid_before_the_pause(self):
         # The first account check reads the balances. The one before the ask cannot.
         lost = self.failing((self.balances,), TimeoutError(), after=1)
@@ -226,7 +283,9 @@ class PauseScenarios:
                 self.setUp()  # Every case gets a desk of its own.
                 self.stop_when_paused = stop
                 fault = self.failing(("lookup",), failure, after=good)
-                self.assertEqual(self.run_with(fault), ENDED)
+                # A session that is still paused at its end says so.
+                unanswered = f" {self.venue} gave no usable answer to the last check."
+                self.assertEqual(self.run_with(fault), ENDED + unanswered)
                 ((seconds, sent),) = self.paused
                 self.assertEqual(len(self.exchange.requests), sent)
                 self.assertEqual(self.created, PAIR)
@@ -239,6 +298,19 @@ class PauseScenarios:
                     # The pause lasted the eight seconds left. The end time did not move.
                     self.assertEqual(seconds, 8)
                     self.assertEqual(self.now - self.updates[0].started, self.plan.minutes * 60)
+
+    def test_a_session_that_never_gets_an_answer_still_ends_at_midnight_utc(self):
+        self.exchange.fault = lambda kind, side: OSError("unreachable")
+        # EPOCH is midnight UTC. The preview read the exchange clock 40 seconds before it.
+        outcome = self.run_pair(None, preview_ms=EPOCH - 40_000)
+        self.assertEqual(outcome, ENDED + " Stopped at midnight UTC, when the daily limits reset.")
+        # The third pause lasted the four seconds left of the day, not of the session.
+        self.assertEqual(self.waited(), [12, 24, 4])
+        started = self.updates[0].started
+        self.assertEqual(self.now - started, 40)
+        # The monitor counted down to midnight from the start.
+        self.assertEqual({update.deadline for update in self.updates}, {started + 40})
+        self.assertEqual(self.created, [])
 
     def test_a_failed_request_that_comes_with_a_stop_request_ends_without_a_pause(self):
         def stopped():
@@ -265,6 +337,52 @@ class PauseScenarios:
         self.assertEqual(self.exchange.requests[self.paused[0][1] - 1][0], self.depth)
         self.assertEqual(self.waited(), [12])
         self.assertEqual(self.created, PAIR * 2)
+        self.assertEqual(self.exchange.live(), [])
+        self.assertIsNone(pending(self.profile))
+
+    def test_a_rate_limit_or_a_refusal_at_the_price_check_after_a_fill_ends_the_session(self):
+        for label, reply, text in (
+            ("a rate limit", (429, {"Retry-After": "1"}, {}), f"{self.venue} rate limit."),
+            ("a client error", (401, {}, {}), f"{self.venue} read refused (HTTP 401)."),
+        ):
+            with self.subTest(met=label):
+                self.setUp()  # Every case gets a desk of its own.
+                RefusalScenarios.settle_on_the_fake_clock(self)
+
+                def filled(reply=reply):
+                    # One FIRO of the bid trades. Both quotes are cancelled and the fill is
+                    # settled. The price check that follows gets this reply.
+                    self.exchange.fill("buy", 1)
+                    self.exchange.fault = self.failing((self.depth,), reply)
+
+                outcome = self.run_pair(filled)
+                self.assertIsInstance(outcome, ReadError)
+                self.assertEqual(str(outcome), text)
+                # That price check was the last request. No pause followed it.
+                self.assertEqual(self.exchange.requests[-1][0], self.depth)
+                self.assertEqual(self.paused, [])
+                self.assertEqual(self.created, PAIR)
+                self.assertEqual(self.exchange.live(), [])
+                self.assertIsNone(pending(self.profile))
+
+    def test_a_failed_price_check_after_a_refusal_met_while_cancelling_ends_the_session(self):
+        RefusalScenarios.settle_on_the_fake_clock(self)
+
+        def filled():
+            # One FIRO of the bid trades and the status check sees it. The first lookup of the
+            # cancellation is refused and the next attempt closes both quotes. The price
+            # check that follows gets a server error.
+            self.exchange.fill("buy", 1)
+            refused = self.failing(("lookup",), (401, {}, {}), after=1)
+            failed = self.failing((self.depth,), (500, {}, {}))
+            self.exchange.fault = lambda kind, side: refused(kind, side) or failed(kind, side)
+
+        outcome = self.run_pair(filled)
+        # A pause would follow the server error alone. After the refusal it ends the session.
+        self.assertIsInstance(outcome, ReadError)
+        self.assertEqual(str(outcome), f"{self.venue} read refused (HTTP 500).")
+        self.assertEqual(self.paused, [])
+        self.assertEqual(self.created, PAIR)
         self.assertEqual(self.exchange.live(), [])
         self.assertIsNone(pending(self.profile))
 
@@ -313,6 +431,60 @@ class PauseScenarios:
         self.assertEqual(self.traded()[0], self.cap)
         self.assertEqual(self.waited(), [12])
         self.assertEqual(self.created, PAIR * 2)
+        self.assertEqual(self.exchange.live(), [])
+        self.assertIsNone(pending(self.profile))
+
+    def test_a_buyback_never_orders_beyond_max_per_order_or_its_cap_across_a_pause(self):
+        RefusalScenarios.settle_on_the_fake_clock(self)
+        # 15 FIRO over three minutes, in orders of at most 5 FIRO.
+        self.plan = Plan(
+            self.venue,
+            "Buyback",
+            D(15),
+            3,
+            self.plan.fee_pct,
+            limit=D("0.55"),
+            clip=D(5),
+            participation=D(10),
+            limits=self.plan.limits,
+        )
+        bids = []
+
+        def taken():
+            # Somebody sells into each bid in full as soon as it rests.
+            bid = next(o for o in self.exchange.orders.values() if o["open"])
+            bids.append(D(bid["qty"]))
+            self.exchange.fill("buy", bid["qty"])
+            self.resting = taken
+
+        # After the first bid, three account checks in a row cannot read the balances.
+        self.exchange.fault = self.failing((self.balances,), TimeoutError(), after=1, times=3)
+        outcome = self.run_pair(taken)
+        self.assertEqual(outcome, "Session ended. Bought 15 FIRO, sold 0 FIRO. Reached the buy cap.")
+        self.assertEqual(self.waited(), [12, 24, 48])
+        # The schedule had released 3 FIRO at the start and 9 more when the pauses ended.
+        # Each bid after them is still at most Max per order, and the last is what the cap left.
+        self.assertEqual(bids, [3, 5, 5, 2])
+        self.assertEqual(self.traded()[0], 15)
+        self.assertEqual(self.created, [("buy", [], ["buy"])] * 4)
+        self.assertEqual(self.exchange.live(), [])
+        self.assertIsNone(pending(self.profile))
+
+    def test_a_risk_level_places_the_same_order_size_before_and_after_a_pause(self):
+        market = trading.CLIENTS[self.venue](self.entry, Event()).preflight()
+        self.now += trading.INTERVAL  # A session starts one interval after its account check.
+        # Five USDT on each side. The level's own share of the NonKYC account is too small.
+        entered = {"depth_usdt": D(5)}
+        plan = trading.suggest(self.venue, "Two-sided range", market, entered=entered, level="Cautious")
+        # The level's own sizes, range and limits, for three minutes instead of its hour.
+        self.plan = replace(plan, minutes=3)
+        self.assertEqual(self.run_with(self.failing(("lookup",), OSError("unreachable"))), ENDED)
+        self.assertEqual(self.waited(), [12])
+        # A pair before the pause and a pair after it, every order of the level's size.
+        # The desk checked that the pause began with nothing open and nothing unresolved.
+        self.assertEqual(self.created, PAIR * 2)
+        sizes = [D(order["qty"]) for order in self.exchange.orders.values()]
+        self.assertEqual(sizes, [self.plan.clip] * 4)
         self.assertEqual(self.exchange.live(), [])
         self.assertIsNone(pending(self.profile))
 
@@ -367,6 +539,27 @@ class NonKycPauseTests(Watched, NonKycDesk, PauseScenarios, unittest.TestCase):
     def dear():
         return 200, {}, {"makerFee": "0.15", "takerFee": "0.3"}
 
+    def test_the_local_request_budget_does_not_end_a_session_after_a_short_outage(self):
+        # The reply to the ask's create is lost and the link stays down for three seconds.
+        # The cancellation attempts that follow share the ten-second request window with
+        # both account checks, so FiroMM's own budget holds one request back. NonKYC itself
+        # sent no rate limit, so the session pauses.
+        down = {}
+
+        def fault(kind, side):
+            if not down:
+                if (kind, side) == ("create", "sell"):
+                    down["until"] = self.now + 3
+                    return LOST
+                return None
+            return OSError("unreachable") if self.now < down["until"] else None
+
+        self.assertEqual(self.run_with(fault, resting=False), ENDED)
+        self.assertEqual(self.waits(), [2, 5, 4])
+        self.assertEqual(self.waited(), [12])
+        self.assertEqual(self.created, PAIR * 2)
+        self.assertEqual(self.exchange.live(), [])
+
     def book(self, bid, ask, sequence, *, age=0):
         stamp = self.exchange.server_ms() - age
         levels = {"bids": [level(bid, "100")], "asks": [level(ask, "10")]}
@@ -399,6 +592,17 @@ class MexcPauseTests(Watched, MexcDesk, PauseScenarios, unittest.TestCase):
 
     def book(self, bid, ask, sequence):
         return 200, {}, {"lastUpdateId": sequence, "bids": [[bid, "100"]], "asks": [[ask, "100"]]}
+
+    def test_a_book_with_under_a_millisecond_left_pauses_the_session_like_an_expired_one(self):
+        # The first depth reply arrives half a millisecond before the book's two seconds end.
+        late = self.failing((self.depth,), self.late(1.9995))
+        self.assertEqual(self.run_with(late, resting=False), ENDED)
+        # The bid was journaled and never sent. The pair after the pause is the first one placed.
+        self.assertIn("/  Not sent  /", history(self.profile))
+        self.assertEqual(self.waited(), [12])
+        self.assertEqual(self.created, PAIR)
+        self.assertEqual(self.exchange.live(), [])
+        self.assertIsNone(pending(self.profile))
 
 
 class LoopTests(unittest.TestCase):
@@ -473,6 +677,7 @@ class TransientTests(unittest.TestCase):
             (True, {"status": 504}),
             # A rate limit, or a pause the exchange asks for, is never resumed over.
             (False, {"status": 503, "headers": later}),
+            (False, {"status": 504, "headers": later}),
             (False, {"status": 429, "headers": later}),
             (False, {"status": 418}),
             (False, {"status": 400}),

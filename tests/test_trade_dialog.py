@@ -711,9 +711,19 @@ class TradeDialogTests(unittest.TestCase):
                 )
                 self.preview(d, "Two-sided range")
                 client.preflight.side_effect = [market, fallen if venue == "MEXC" else refused]
+                control = d.control
+                # The window answers only after the session thread has ended, and late at that.
+                d.timer.stop()
                 d.start.click()
+                events = control.events.queue
+                self.wait(lambda events=events: len(events) and events[-1][0] == "done")
+                control.beat -= 4
+                d.timer.start()
                 self.wait(lambda d=d: d.control is None)
                 self.assertIn(ending, d.status.text())
+                self.assertNotIn("Desktop interrupted", d.status.text())
+                # The end is timed after an error too, so the receipt can give the bid's age.
+                self.assertIsNotNone(control.ended_at)
                 self.assertIsNone(pending(self.profile))
                 client.submit.assert_called_once()
                 results = [tile.value.text() for tile in d.dashboard.results]
@@ -744,10 +754,31 @@ class TradeDialogTests(unittest.TestCase):
         self.assertTrue(0 <= control.ended_at - valued < 5)
         # As if verifying closure had then taken three more minutes.
         control.ended_at = valued + 185.5
+        # The window then stalled as well. A session that ended normally keeps its valuation.
+        control.beat -= 4
         d.timer.start()
         self.wait(lambda: d.control is None)
         heading = d.dashboard.performance_heading.text()
-        self.assertTrue(heading.endswith("Last bid 1 USDT, checked 185s before the session ended"))
+        self.assertTrue(heading.endswith("Last bid 1 USDT, checked 3 min before the session ended"))
+
+    def test_sleep_after_a_stop_request_withholds_the_valuation(self):
+        d = self.dialog()
+        self.preview(d)
+        control = d.control
+        d.start.click()
+        self.wait(lambda: d.dashboard.start is not None)
+        # The member stops the session. While its order is cancelled the computer sleeps: the
+        # wall clock moves on, and the monotonic clock that times the last bid does not.
+        d.timer.stop()
+        d.stop.click()
+        events = control.events.queue
+        self.wait(lambda: len(events) and events[-1][0] == "done")
+        control.offset -= 7200
+        d.timer.start()
+        self.wait(lambda: d.control is None)
+        self.assertIn("Session ended", d.status.text())
+        self.assertFalse(control.interrupted)
+        self.assertEqual([t.value.text() for t in d.dashboard.results], ["0", "—", "—"])
 
     def test_grouping_failure_does_not_obscure_the_journal_or_receipt(self):
         d = self.dialog()
@@ -1228,6 +1259,38 @@ class TradeDialogTests(unittest.TestCase):
         self.assertEqual(target.text(), "49")
         self.clients["NonKYC"].return_value.submit.assert_not_called()
 
+    def test_a_typed_skew_is_not_remembered_without_the_suggested_target_it_ran_with(self):
+        d = self.dialog("NonKYC")
+        client = self.clients["NonKYC"].return_value
+        d.setup.advanced.click()
+        d.mode.select("Two-sided range")
+        skew, target = d.fields["skew_bp"], d.fields["target_firo"]
+        ids = {"buy": "bid1", "sell": "ask1"}
+        client.submit.side_effect = lambda t: Report(ids[t.side], D(0), False, "Open")
+        client.cancel.side_effect = lambda t: Report(ids[t.side], D(0), True, "Canceled")
+
+        def stored():
+            return trade_drafts.load(self.profile)["NonKYC"]["modes"]["Two-sided range"]
+
+        # A skew typed before any target is an unfinished entry and is kept as one.
+        skew.setText("15")
+        d.exchange.setCurrentText("MEXC")
+        d.exchange.setCurrentText("NonKYC")
+        self.assertEqual((skew.text(), stored().get("skew_bp")), ("15", "15"))
+        self.unlock(d, d.suggest)
+        self.wait(lambda: d.control is None)
+        self.assertEqual((target.text(), skew.text(), d.problems), ("50", "15", {}))
+        d.preview.click()
+        self.wait(d.start.isVisible)
+        d.start.click()
+        self.wait(lambda: client.submit.called)
+        d.stop.click()
+        self.wait(lambda: d.control is None)
+        d.return_button.click()
+        # The suggested target is not remembered, so the skew that needs it is not either.
+        self.assertFalse(target.text() or skew.text() or d.problems)
+        self.assertNotIn("skew_bp", stored())
+
     def test_a_risk_level_fills_the_plan_from_one_amount_and_a_lock_clears_it(self):
         d, client = self.nonkyc_range(firo=1000)
         book = json.loads(Path(__file__).with_name("market_snapshots.json").read_text())["nonkyc"][
@@ -1286,6 +1349,9 @@ class TradeDialogTests(unittest.TestCase):
         lower = d.fields["lower"].text()
         d._set_prices({"lower": "0.5"})
         self.assertEqual(d.fields["lower"].text(), lower)
+        # The Strategy step returns to the one entry of its page.
+        d.check_buttons["Strategy"].click()
+        self.assertTrue(amount.hasFocus() and not setup.limits_page)
         d.lock_now.click()
         self.assertFalse(setup.fixed_size.isChecked() or setup.one_sided.isChecked())
         cleared = ("clip", "target_firo", *trade_dialog._LIMITS)
@@ -1301,7 +1367,7 @@ class TradeDialogTests(unittest.TestCase):
         amount.setText("51")
         d.balances.click()
         self.wait(lambda: d.control is None)
-        self.assertIn("51.00 USDT on each side is above the 50 USDT", d.status.text())
+        self.assertIn("51 USDT on each side is above the 50 USDT", d.status.text())
         self.assertFalse(d.fields["clip"].text() or setup.sizing_note.isVisible())
 
     def test_a_level_preview_plans_at_its_own_prices_and_is_reviewed_in_the_days_terms(self):
@@ -1324,7 +1390,11 @@ class TradeDialogTests(unittest.TestCase):
         self.unlock(d, d.test_order)
         self.wait(lambda: d.control is None)
         self.assertIn("Test accepted for buy 19.6 FIRO", d.status.text())
-        market = replace(client.preflight.return_value, bid=D("1.10"), ask=D("1.12"))
+        # The prices have moved, and Active's 720 minutes now reach past midnight UTC.
+        before_midnight = EPOCH + DAY_MS - 700 * 60_000
+        market = replace(
+            client.preflight.return_value, bid=D("1.10"), ask=D("1.12"), server_ms=before_midnight
+        )
         client.preflight.return_value = market
         d.preview.click()
         self.wait(d.start.isVisible)
@@ -1343,18 +1413,29 @@ class TradeDialogTests(unittest.TestCase):
             "Today's limits: up to 17.8 FIRO more or 17.8178 FIRO less than you hold now",
             "They are set with today's first order and can then only be tightened",
             "Loss stop: if this account is worth about 5.97 USDT less",
-            "It ends after 720 min, at midnight UTC, or when the price has moved about",
-            "up to two orders of about 19.76 USDT each stay on MEXC until you cancel them there",
-            "MEXC does not cancel them for you.",
+            "It ends after 720 min, at midnight UTC, when today's order value is used, or at the",
+            "latest when the price has moved about 1.2% either way. It ends sooner if other",
+            "If this computer sleeps or FiroMM crashes: up to two orders of about 19.76 USDT each",
+            "stay on MEXC and can still fill until you cancel them there.",
             "Not prevented in this version: (1) An order fills and the price keeps going",
             "(2) The price jumps away and comes back. Each fill can be up to",
         ):
             self.assertIn(part, terms.text())
-        self.assertIn("Each order is about 19.76 USDT whatever other orders the book shows.", shown[0])
+        # The most one order can be worth is its full size at the range ceiling.
+        most = f"{d.plan.clip * d.plan.upper:.2f}"
+        self.assertEqual(most, "20.11")
+        self.assertIn(
+            f"Each order is worth up to {most} USDT, however few other orders the market has.", shown[0]
+        )
         self.assertIn("placed again, as far as today's limits allow, until the session ends.", shown[0])
+        # With the midnight cut this is the longest line beside Start. An outage can outlast
+        # every cancellation attempt, so the line promises none for a level either.
+        self.assertIn("Midnight UTC ends it in about 700 min.", shown[0])
+        self.assertIn("but only once its open orders are verified closed.", shown[0])
+        self.assertNotIn("cancels its open orders", shown[0])
         summary = d.whole_session
         self.assertEqual(
-            (summary.cap_title.text(), summary.cap.text()), ("Each side", "About 19.76 USDT")
+            (summary.cap_title.text(), summary.cap.text()), ("Each side", f"Up to {most} USDT")
         )
         with patch.object(trade_dialog, "Session") as session:
             session.return_value.run.return_value = "Session ended."
@@ -1376,8 +1457,8 @@ class TradeDialogTests(unittest.TestCase):
         self.wait(d.start.isVisible)
         self.assertEqual(d.plan.limits, policy)
         self.assertIn(
-            "They were set with today's first order and can only be tightened until midnight UTC, "
-            "so Cautious's own limits are not in force today.",
+            "They were set with today's first order and can only be tightened until midnight UTC. "
+            "Cautious sets no new limits today.",
             d.dashboard.terms.text(),
         )
         client.submit.assert_not_called()
@@ -1422,6 +1503,150 @@ class TradeDialogTests(unittest.TestCase):
         self.assertNotIn("NonKYC", trade_drafts.load(self.profile))
         for factory in self.clients.values():
             factory.assert_not_called()
+
+    def test_limits_typed_for_custom_stay_typed_after_a_look_at_a_level(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        # A session used the daily order value and the loss stop that the member typed. A
+        # leading zero is the same limit, so it stays typed as well.
+        used = Limits(D(40), D(60), D(6), D("1.2"))
+        assess(self.profile, used, market, (), market.fee, commit=True, venue="NonKYC")
+        typed = {"daily_usdt": "06", "loss_usdt": "1.2"}
+        draft = {"mode": "Two-sided range", "modes": {}, "limits": typed}
+        self.assertTrue(trade_drafts.save(self.profile, {"NonKYC": draft}))
+        d = self.dialog("NonKYC")
+        level = d.setup.level
+        for leave in (lambda: level.setCurrentIndex(0), d.setup.advanced.click):
+            level.setCurrentText("Balanced")
+            leave()
+            # Away from the level the two are the member's own again. A lock leaves them.
+            self.unlock(d, d.balances)
+            self.wait(lambda: d.control is None)
+            d.lock_now.click()
+            self.assertEqual({k: d.fields[k].text() for k in typed}, typed)
+        d.close()
+        self.assertEqual(trade_drafts.load(self.profile)["NonKYC"]["limits"], typed)
+        client.submit.assert_not_called()
+
+    def test_limits_typed_for_custom_return_after_a_level_while_they_are_as_tight(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        # A level's session saved the day's limits. The member had typed others for Custom.
+        assess(
+            self.profile,
+            Limits(D(38), D(62), D(15), D("3.7")),
+            market,
+            (),
+            market.fee,
+            commit=True,
+            venue="NonKYC",
+        )
+        typed = {"min_firo": "45", "max_firo": "55", "daily_usdt": "20", "loss_usdt": "1"}
+        draft = {"mode": "Two-sided range", "modes": {}, "limits": typed, "level": "Balanced"}
+        self.assertTrue(trade_drafts.save(self.profile, {"NonKYC": draft}))
+        d = self.dialog("NonKYC")
+        # Under the level the four fields stay blank until its own check fills them.
+        self.assertEqual({d.fields[k].text() for k in typed}, {""})
+        d.setup.level.setCurrentIndex(0)
+        # Each typed limit that is at least as tight returns. The looser daily value does not.
+        kept = {k: v for k, v in typed.items() if k != "daily_usdt"}
+        self.assertEqual({k: d.fields[k].text() for k in typed}, kept | {"daily_usdt": "15"})
+        d.close()
+        self.assertEqual(trade_drafts.load(self.profile)["NonKYC"]["limits"], kept)
+        client.submit.assert_not_called()
+
+    def test_leaving_a_level_unticks_its_switches_and_frees_the_limits(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.fields["clip"].setText("3")
+        setup, level = d.setup, d.setup.level
+        level.setCurrentText("Balanced")
+        self.unlock(d, d.balances)
+        self.wait(lambda: d.control is None)
+        for leave in (
+            lambda: level.setCurrentIndex(0),
+            setup.advanced.click,
+            lambda: d.mode.select("Buyback"),
+        ):
+            self.assertTrue(setup.fixed_size.isChecked() and setup.one_sided.isChecked())
+            self.assertTrue(all(d.fields[k].isReadOnly() for k in ("min_firo", "loss_usdt")))
+            leave()
+            # Neither switch, no target and no read-only limit outlives the level.
+            self.assertFalse(setup.risk_level())
+            self.assertFalse(setup.fixed_size.isChecked() or setup.one_sided.isChecked())
+            self.assertFalse(d.fields["target_firo"].text() or d.fields["min_firo"].text())
+            self.assertFalse(any(d.fields[k].isReadOnly() for k in ("min_firo", "loss_usdt")))
+            # Back under the level, and a new check for the next way out.
+            d.mode.select("Two-sided range")
+            setup.simple.click()
+            level.setCurrentText("Balanced")
+            d.balances.click()
+            self.wait(lambda: d.control is None)
+        self.clients["NonKYC"].return_value.submit.assert_not_called()
+
+    def test_a_level_is_not_in_effect_for_another_goal(self):
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Active")
+        d.mode.select("Buyback")
+        self.assertEqual((d.setup.risk_level(), d._draft_level), ("", ""))
+        self.assertTrue(d.fields["total"].isVisible() and not d.fields["depth_usdt"].isVisible())
+        self.assertIn("Total FIRO is required", str(d.problems["Strategy"]))
+        d.mode.select("Two-sided range")
+        self.assertEqual(d.setup.risk_level(), "Active")
+
+    def test_a_level_preview_is_not_bound_by_limits_of_an_earlier_utc_day(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        old = Limits(D(49), D(51), D(3), D("0.5"))
+        assess(self.profile, old, market, (), market.fee, commit=True, venue="NonKYC")
+        later = client.preflight.return_value = replace(market, server_ms=EPOCH + DAY_MS)
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Balanced")
+        self.unlock(d, d.preview)
+        self.wait(d.start.isVisible)
+        self.assertEqual(d.plan, trading.suggest("NonKYC", "Two-sided range", later, level="Balanced"))
+        self.assertNotEqual(d.plan.limits, old)
+        self.assertIn("They are set with today's first order", d.dashboard.terms.text())
+        client.submit.assert_not_called()
+
+    def test_under_a_level_the_limit_fields_stay_blank_until_its_own_check_fills_them(self):
+        client = self.clients["NonKYC"].return_value
+        market = client.preflight.return_value
+        first = Limits(D(40), D(60), D(80), D(4))
+        assess(self.profile, first, market, (), market.fee, commit=True, venue="NonKYC")
+        later = replace(market, server_ms=EPOCH + DAY_MS)
+        own = trading.suggest("NonKYC", "Two-sided range", later, level="Balanced").limits
+        d = self.dialog("NonKYC")
+        d.mode.select("Two-sided range")
+        d.setup.level.setCurrentText("Balanced")
+
+        def shown():
+            return [d.fields[k].text() for k in trade_dialog._LIMITS]
+
+        def discarded_preview():
+            self.unlock(d, d.preview)
+            self.wait(d.start.isVisible)
+            d.stop.click()
+            self.wait(lambda: d.control is None)
+
+        # The day the limits were saved, and the day after.
+        for today, limits in ((market, first), (later, own)):
+            client.preflight.return_value = today
+            # Before a check the form knows no exchange day, so it shows the limits of none.
+            # A preview plans its own and writes nothing into the form.
+            self.assertEqual(shown(), [""] * 4)
+            discarded_preview()
+            self.assertEqual(shown(), [""] * 4)
+            self.unlock(d, d.balances)
+            self.wait(lambda: d.control is None)
+            # Limits saved today bind the level. Those of an earlier day give way to its own.
+            self.assertEqual(d.read_plan().limits, limits)
+            discarded_preview()
+            self.assertEqual(d.read_plan().limits, limits)
+            d.lock_now.click()
+        client.submit.assert_not_called()
 
     def test_edited_spread_updates_the_budget_minimum_without_an_exchange_call(self):
         d, client = self.nonkyc_range()
@@ -2076,7 +2301,7 @@ class TradeDialogTests(unittest.TestCase):
             deposit, usdt=D(60), total_usdt=D(60), server_ms=EPOCH + DAY_MS
         )
         self.assertIn(
-            "left from an earlier day. Choose Suggest from balances to replace them.",
+            "left from an earlier day. Suggest from balances replaces the ones you did not type.",
             check(d.balances),
         )
         self.assertEqual(d.read_plan().limits, first)
@@ -2088,7 +2313,7 @@ class TradeDialogTests(unittest.TestCase):
         )
         self.assertEqual(d.read_plan().limits, Limits(D(70), D("74.9"), D(6), D("1.3")))
         d.fields["total"].setText("6")
-        self.assertIn("refresh generated values", str(d.setup.limits_issue()))
+        self.assertIn("replaces only limits you did not type", str(d.setup.limits_issue()))
         client.submit.assert_called_once()
 
     def test_stopped_or_unavailable_lookup_cannot_populate_or_arm(self):
