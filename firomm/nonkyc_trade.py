@@ -104,7 +104,7 @@ class Client:
         if self._cancelled.is_set():
             raise OperationCanceled("NonKYC request stopped.")
         if not 0 < left <= 25_000:
-            raise NonKycError("NonKYC request timed out.")
+            raise NonKycError("NonKYC request timed out.", transient=True)
         return left / 1000
 
     def _day_left(self):
@@ -117,7 +117,7 @@ class Client:
     def send_time(self):
         left = self._depth_deadline - _ms()
         if not 0 < left <= MAX_FEED_AGE:
-            raise NonKycError("NonKYC order book expired.")
+            raise NonKycError("NonKYC order book expired.", transient=True)
         api.check_cooldown()
         return min(self._remaining(), self._day_left(), left / 1000)
 
@@ -235,7 +235,11 @@ class Client:
                     and (book.bids, book.asks) != (previous.bids, previous.asks)
                 )
             ):
-                raise NonKycError("NonKYC depth changed inconsistently. Stop and preview again.")
+                raise NonKycError(
+                    "NonKYC depth changed inconsistently. Stop and preview again.",
+                    # An older book of the same market. A session waits for a newer one.
+                    transient=market_id == info["id"] and book.seq < previous.seq,
+                )
         self.last_depth = info["id"], book
         return book
 
@@ -251,6 +255,7 @@ class Client:
                 raise NonKycError(
                     f"NonKYC {exc} Check stopped. Wait for request capacity and preview again.",
                     retry_after=int(delay) + 1,
+                    transient=True,
                 ) from None
             if notify := getattr(self._cancelled, "notify", None):
                 notify(f"NonKYC {exc} Retrying the public clock once.")
@@ -261,7 +266,8 @@ class Client:
             return clock_sample(self._clock, self._start, _ms())
         except SlowClockSample as exc:
             raise NonKycError(
-                f"NonKYC {exc} Check stopped after one retry. Wait a moment and preview again."
+                f"NonKYC {exc} Check stopped after one retry. Wait a moment and preview again.",
+                transient=True,
             ) from None
 
     def _market_rules(self, *, retry_requests=PRICE_REQUESTS):

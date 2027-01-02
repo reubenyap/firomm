@@ -982,21 +982,33 @@ class TradingTests(unittest.TestCase):
             api._recent.clear()
             depth["lastUpdateId"] = seq
             depth["bids"][0][1] = "90"
+            lines = []
             session = Session(
                 profile,
                 self.entry,
                 self.range_plan(),
                 self.cancelled,
-                lambda _: None,
+                lines.append,
                 preview_ms=preview.server_ms,
                 preview_depth=self.client.last_depth,
             )
-            with self.subTest(seq=seq), self.assertRaisesRegex(MexcError, "MEXC depth"):
-                session.run()
+            with self.subTest(seq=seq):
+                if seq < 102:
+                    # An older book pauses the session. Nothing is priced from it. The wait
+                    # ends here as a stop request would end it.
+                    with patch.object(self.cancelled, "wait", return_value=True):
+                        self.assertIn("Session ended.", session.run())
+                    self.assertTrue(lines[-1].startswith("Paused. MEXC did not answer."))
+                else:
+                    with self.assertRaisesRegex(MexcError, "MEXC depth"):
+                        session.run()
             self.assertFalse(self.writes() or outstanding(profile))
 
     def test_regressing_second_preflight_cancels_bid_without_posting_ask(self):
-        self.check_second_preflight_rejected(self.data["depth"], "lastUpdateId", 101, "MEXC depth")
+        # An older book before the ask pauses the session once the bid is verified closed.
+        # The wait ends here as a stop request would end it.
+        with patch.object(self.cancelled, "wait", return_value=True):
+            self.check_second_preflight_rejected(self.data["depth"], "lastUpdateId", 101, None)
 
     def test_changed_quote_limit_after_bid_is_rechecked_before_posting_ask(self):
         self.check_second_preflight_rejected(self.row, "maxQuoteAmount", "5.5", "price or value")
@@ -1014,9 +1026,14 @@ class TradingTests(unittest.TestCase):
                 target[field] = value
 
         self.http.request.side_effect = exchange
-        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lambda _: None)
-        with self.assertRaisesRegex(MexcError, error):
-            session.run()
+        lines = []
+        session = Session(profile, self.entry, self.range_plan(), self.cancelled, lines.append)
+        if error:
+            with self.assertRaisesRegex(MexcError, error):
+                session.run()
+        else:
+            self.assertIn("Session ended.", session.run())
+            self.assertTrue(lines[-1].startswith("Paused. MEXC did not answer."))
         self.assertEqual([call.args[0] for call in self.writes()], ["POST", "DELETE"])
         self.assertFalse(self.orders)
         self.assertFalse(outstanding(profile))

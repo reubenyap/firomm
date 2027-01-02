@@ -1373,6 +1373,7 @@ class Session:
         self._refusal_lookups = 0  # None from the moment the exchange shows the order.
         self._refusal_confirmed = False
         self._phase, self._reason, self._next_check = "Checking", "Checking balances and prices.", None
+        self._faults = 0  # Cycles in a row that a failed request ended.
         self.filled = _zero()
         self.active = {}
         self.reports = []
@@ -1501,7 +1502,7 @@ class Session:
         self._publish(phase="Waiting", reason="Waiting for exchange request capacity.")
         return self._wait(delay)
 
-    def _wait(self, seconds=INTERVAL):
+    def _wait(self, seconds=INTERVAL, paused=""):
         if self.is_set():
             return False
         now = time.monotonic()
@@ -1509,9 +1510,11 @@ class Session:
         if self.quote_until is not None:
             until = min(until, self.quote_until)
         self._publish(
-            phase="Quoting" if self.active else "Waiting",
+            phase="Paused" if paused else "Quoting" if self.active else "Waiting",
             reason=(
-                "Working orders last verified by the exchange."
+                paused
+                if paused
+                else "Working orders last verified by the exchange."
                 if self.active
                 else self._reason
                 if self._phase == "Waiting"
@@ -1540,6 +1543,23 @@ class Session:
             self.notify(_QUOTE_EXPIRED)
             return False
         return not self.is_set()
+
+    def _stand_aside(self):
+        """Wait out a failed request with nothing on the exchange. False ends the session."""
+        if self.active or pending(self.profile):
+            # Only a cleanup that verified every order closed may be followed by another cycle.
+            raise TradingError(OPEN_WARNING)
+        if self.is_set():
+            return False
+        # Each failed cycle in a row doubles the wait, from the usual interval up to 5 minutes.
+        wait = min(INTERVAL * 2**self._faults, 300)
+        self._faults += 1
+        reason = f"{self.plan.venue} did not answer."
+        message = f"Paused. {reason} No orders are on the exchange."
+        if time.monotonic() + wait < self._session_deadline():
+            message += f" Next check in {wait} s."
+        self.notify(message)
+        return self._wait(wait, paused=reason)
 
     def _record(self, ticket, report):
         reconcile(self.profile, ticket, report)
@@ -2065,6 +2085,8 @@ class Session:
                 # Cancel remaining size before waiting or fetching history.
                 # A fully filled first bid has no live remainder to cancel.
                 return
+        if self._faults:
+            self.notify("Quoting again.")
         self._rest()
 
     @accounting_precision
@@ -2126,6 +2148,7 @@ class Session:
                     break
             missing = ()
             change = None
+            fault = False
             try:
                 self._cycle()
             except _BalanceChange as exc:
@@ -2150,6 +2173,13 @@ class Session:
                     self.notify(_QUOTE_EXPIRED)
                 elif not self.is_set():
                     raise
+            except ReadError as exc:
+                # A request got no usable answer. A one-shot order still ends here, because
+                # a second cycle would place the whole order again.
+                if not exc.transient or self.plan.manual:
+                    raise
+                # Cleanup decides. Only verified closure of every order allows another cycle.
+                fault = True
             except BookRejected as exc:
                 # Both the second preflight and a resting book can have a
                 # usable external bid even when the range guard refuses them.
@@ -2204,11 +2234,18 @@ class Session:
                     # A stop request or the session's end can interrupt this price check too.
                     if not self.is_set():
                         raise
+                except ReadError as exc:
+                    # Nothing rests here. The next cycle values the position before any order.
+                    if not exc.transient:
+                        raise
+                    fault = True
             if self.plan.manual:
                 break
             if reason := self.plan.exhausted(self.filled, self.rules):
                 self.notify(reason)
                 break
-            if not self._wait():
+            if not fault:
+                self._faults = 0
+            if not (self._stand_aside() if fault else self._wait()):
                 break
         return reason

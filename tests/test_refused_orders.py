@@ -426,12 +426,22 @@ class RefusalScenarios:
                 self.assertEqual(self.waits(), limited if reply == rate_limit else WAITS)
 
     def test_a_create_whose_reply_is_lost_is_found_and_cancelled_not_rejected(self):
-        self.refuse("buy", LOST)
+        lost = iter([LOST])  # Only the reply to the first bid goes missing.
+        self.exchange.fault = lambda kind, side: (
+            next(lost, None) if (kind, side) == ("create", "buy") else None
+        )
         outcome = self.run_pair(None)
-        self.assertIsInstance(outcome, ReadError)
-        self.assertIn("read failed", str(outcome))
-        self.assertEqual(self.exchange.count("create"), 1)
-        self.assertEqual(self.exchange.count("cancel", "buy"), 1)
+        # A lost reply ends the quote cycle, not the session. Cleanup found the bid by its
+        # ID and cancelled it. Only then did the session pause and place another pair.
+        self.assertEqual(outcome, "Session ended. Bought 0 FIRO, sold 0 FIRO.")
+        first = self.exchange.requests.index(("cancel", "buy"))
+        paused = [line for line in self.lines if line.startswith("Paused.")]
+        self.assertEqual(len(paused), 1)
+        creates = [request for request in self.exchange.requests if request[0] == "create"]
+        self.assertEqual(creates, [("create", "buy"), ("create", "buy"), ("create", "sell")])
+        self.assertEqual(self.exchange.requests[:first].count(("create", "buy")), 1)
+        self.assertEqual(len(self.exchange.orders), 3)  # No client ID was used twice.
+        self.assertEqual(self.exchange.count("cancel", "buy"), 2)
         self.assertEqual(self.exchange.live(), [])
         self.assertIsNone(pending(self.profile))
         self.assertNotIn("Rejected", history(self.profile))

@@ -501,11 +501,17 @@ class RetryScenarios:
 
     def test_an_outage_that_ends_inside_the_window_needs_no_manual_step(self):
         outcome = self.run_pair(self.outage(15))
-        # The failed status check still ends the session, with nothing left on the exchange.
-        self.assertIsInstance(outcome, ReadError)
-        self.assertIn("read failed", str(outcome))
+        # The failed status check ends the quote cycle, not the session. With both closures
+        # verified it pauses, places a second pair and ends at its confirmed time.
+        self.assertEqual(outcome, "Session ended. Bought 0 FIRO, sold 0 FIRO.")
         self.assertEqual(self.waits(), [2, 5, 10])
-        self.assert_closed_without_a_second_create()
+        self.assertIn(
+            f"Paused. {self.venue} did not answer. No orders are on the exchange. Next check in 12 s.",
+            self.lines,
+        )
+        self.assertEqual((self.exchange.count("create"), self.exchange.count("cancel")), (4, 4))
+        self.assertEqual(len(self.exchange.orders), 4)  # No client ID was used twice.
+        self.assertEqual(self.exchange.live(), [])
         self.assertFalse(outstanding(self.profile))
         retries = [line for line in self.lines if line.startswith("Could not confirm")]
         self.assertEqual(
@@ -522,7 +528,7 @@ class RetryScenarios:
         waiting = [u for u in self.updates if u.reason in retries]
         self.assertEqual([u.phase for u in waiting], ["Cancelling"] * 3)
         self.assertEqual([len(u.active) for u in waiting], [2, 2, 2])
-        window = self.now - 17  # The three waits are the only time that passed since.
+        window = self.updates[0].started + trading.INTERVAL  # The first pass ran at the status check.
         self.assertEqual([u.next_check - window for u in waiting], [2, 7, 17])
         self.assertEqual(self.updates[-1].active, ())
         self.assertEqual(self.updates[-1].cancel_unsent, ())

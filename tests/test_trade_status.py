@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
+from itertools import chain, repeat
 from threading import Event
 from unittest.mock import patch
 
@@ -146,6 +147,36 @@ class TradingStatusTests(unittest.TestCase):
         self.assertEqual(d.operation_status.action.text(), "View details")
         d.fields["limit"].setText("1.00")
         self.assertIn("Ready to preview", d.operation_status.heading.text())
+        client.submit.assert_not_called()
+
+    def test_a_paused_session_says_so_and_stop_still_ends_it(self):
+        d = self.dialog("MEXC")
+        client = self.harness.clients["MEXC"].return_value
+        market = client.preflight.return_value
+        # A one-shot order is never placed twice, so its review promises no pause.
+        self.harness.preview(d)
+        self.assertNotIn("does not answer", d.consent.text())
+        d.stop.click()
+        self.harness.wait(lambda: d.control is None)
+        # After the review no account check of the confirmed session gets an answer.
+        unanswered = ReadError("MEXC read timed out.", transient=True)
+        client.preflight.side_effect = chain([market], repeat(unanswered))
+        self.harness.preview(d, "Two-sided range")
+        self.assertIn(
+            "If MEXC does not answer, FiroMM cancels its open orders, waits and quotes again "
+            "inside these limits. Waiting does not extend the session.",
+            d.consent.text(),
+        )
+        d.start.click()
+        self.harness.wait(lambda: d.stage.text() == "Paused")
+        self.assertEqual(d.operation_status.heading.text(), "MEXC · Paused")
+        self.assertIn("MEXC did not answer. Next planned check in", d.operation_status.detail.text())
+        self.assertIn(
+            "Paused. MEXC did not answer. No orders are on the exchange. Next check in 12 s.",
+            d.activity.toPlainText(),
+        )
+        d.stop.click()
+        self.harness.wait(lambda: d.control is None)
         client.submit.assert_not_called()
 
     def test_wait_stop_and_cleanup_have_distinct_states_without_new_requests(self):

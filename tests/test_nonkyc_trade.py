@@ -223,15 +223,18 @@ class NonKycTradeTests(unittest.TestCase):
         changed = dict(book, bids=[dict(book["bids"][0], quantity="3"), *book["bids"][1:]])
         regressed = dict(book, sequence=str(int(book["sequence"]) - 1))
         other_info = dict(info, id="different-firo-market")
-        for current_info, current_book in (
-            (info, changed),
-            (info, regressed),
-            (other_info, dict(book, marketid=other_info["id"])),
+        # Only an older book of the same market is a failure that a session may wait out.
+        for current_info, current_book, transient in (
+            (info, changed, False),
+            (info, regressed, True),
+            (other_info, dict(book, marketid=other_info["id"]), False),
+            (other_info, dict(regressed, marketid=other_info["id"]), False),
         ):
             with self.subTest(book=current_book):
                 self.ready(info=current_info, book=current_book)
-                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
+                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently") as caught:
                     self.client.preflight()
+                self.assertIs(caught.exception.transient, transient)
                 with self.assertRaisesRegex(api.NonKycError, "fresh NonKYC preflight"):
                     self.client.submit(BUY)
                 self.assertFalse(self.writes())
@@ -248,7 +251,8 @@ class NonKycTradeTests(unittest.TestCase):
         plan = trading.suggest(
             "NonKYC", RANGE.mode, market, entered={"fixed_size": True, "total": D(3)}
         )
-        for seq in (str(int(book["sequence"]) - 1), book["sequence"]):
+        older = str(int(book["sequence"]) - 1)
+        for seq in (older, book["sequence"]):
             with self.subTest(seq=seq), TemporaryDirectory() as directory:
                 changed = dict(
                     book,
@@ -256,17 +260,25 @@ class NonKycTradeTests(unittest.TestCase):
                     bids=[dict(book["bids"][0], quantity="3"), *book["bids"][1:]],
                 )
                 self.ready(info=info, book=changed)
+                lines = []
                 session = trading.Session(
                     Path(directory),
                     self.entry,
                     plan,
                     self.stop,
-                    lambda _: None,
+                    lines.append,
                     preview_ms=market.server_ms,
                     preview_depth=self.client.last_depth,
                 )
-                with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
-                    session.run()
+                if seq == older:
+                    # An older book pauses the session. Nothing is priced from it. The wait
+                    # ends here as a stop request would end it.
+                    with patch.object(self.stop, "wait", return_value=True):
+                        self.assertIn("Session ended.", session.run())
+                    self.assertTrue(lines[-1].startswith("Paused. NonKYC did not answer."))
+                else:
+                    with self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"):
+                        session.run()
                 self.assertFalse(self.writes() or outstanding(session.profile))
 
     def test_captured_second_preflight_regression_cancels_bid_without_sending_ask(self):
@@ -299,14 +311,18 @@ class NonKycTradeTests(unittest.TestCase):
             ACK,
             closed,
         )
+        lines = []
         session = trading.Session(
-            profile, self.entry, replace(RANGE, clip=D(3), fixed_size=True), self.stop, lambda _: None
+            profile, self.entry, replace(RANGE, clip=D(3), fixed_size=True), self.stop, lines.append
         )
+        # An older book before the ask pauses the session once the bid is verified closed.
+        # The wait ends here as a stop request would end it.
         with (
             patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id]),
-            self.assertRaisesRegex(api.NonKycError, "depth changed inconsistently"),
+            patch.object(self.stop, "wait", return_value=True),
         ):
-            session.run()
+            self.assertIn("Session ended.", session.run())
+        self.assertTrue(lines[-1].startswith("Paused. NonKYC did not answer."))
         self.assertEqual(
             [c.args[1] for c in self.writes()], ["/api/v2/createorder", "/api/v2/cancelorder"]
         )
@@ -557,7 +573,7 @@ class NonKycTradeTests(unittest.TestCase):
         )
         self.assertFalse(outstanding(session.profile))
 
-    def test_second_slow_clock_stops_and_cancels_the_bid_without_an_ask(self):
+    def test_second_slow_clock_pauses_and_cancels_the_bid_without_an_ask(self):
         submission, _, bid, _ = self.captured_pair()
         self.timed_replies(
             *submission[:8],
@@ -569,18 +585,23 @@ class NonKycTradeTests(unittest.TestCase):
             dict(bid, status="Cancelled", isActive=False, remainQuantity="0"),
             delays={9: 1635, 10: 1410},
         )
+        lines = []
         session = trading.Session(
             Path(self.enterContext(TemporaryDirectory())),
             self.entry,
             replace(RANGE, clip=D(3), fixed_size=True),
             self.stop,
-            lambda _: None,
+            lines.append,
         )
+        # The second slow sample ends the check. The bid is cancelled and the session pauses.
+        # The wait ends here as a stop request would end it.
         with (
             patch.object(trading, "new_id", side_effect=[BUY.client_id, SELL.client_id]),
-            self.assertRaisesRegex(api.NonKycError, "clock check too slow.*1410 ms.*stopped.*Wait"),
+            patch.object(self.stop, "wait", return_value=True),
         ):
-            session.run()
+            self.assertIn("Session ended.", session.run())
+        self.assertTrue(any("1635 ms" in line and "Retrying" in line for line in lines))
+        self.assertTrue(lines[-1].startswith("Paused. NonKYC did not answer."))
         self.assertEqual(
             [c.args[1] for c in self.writes()], ["/api/v2/createorder", "/api/v2/cancelorder"]
         )

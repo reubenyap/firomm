@@ -554,8 +554,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.client.cancel.call_count, 4)
         self.assertIsNone(pending(self.profile))
 
-    def test_timeout_at_quote_expiry_still_halts(self):
-        session = self.session(replace(PAIR, max_age=24))
+    def test_timeout_at_quote_expiry_pauses_and_is_no_scheduled_refresh(self):
+        session = self.session(replace(PAIR, max_age=24, minutes=1))
         real = trading.mexc_trade.Client(self.entry, session, self.profile)
 
         def query(ticket):
@@ -564,13 +564,18 @@ class MaintenanceTests(unittest.TestCase):
             real._remaining()
 
         self.client.query.side_effect = query
-        with (
-            patch.object(trading.mexc_trade, "time", trading.time),
-            self.assertRaisesRegex(trading.mexc_trade.MexcError, "timed out"),
-        ):
-            session.run()
-        self.assertEqual(self.client.submit.call_count, 2)
-        self.assertEqual(self.client.cancel.call_count, 2)
+        with patch.object(trading.mexc_trade, "time", trading.time):
+            self.assertIn("Session ended.", session.run())
+        # The operation ran out of time at 38 s, past the quote age. That is a failed request:
+        # both quotes are cancelled and the session pauses before its second pair.
+        self.assertFalse(any(line.startswith("Scheduled refresh") for line in self.events))
+        self.assertIn(
+            "Paused. MEXC did not answer. No orders are on the exchange. Next check in 12 s.",
+            self.events,
+        )
+        self.assertEqual(self.now, 60)
+        self.assertEqual(self.client.submit.call_count, 4)
+        self.assertEqual(self.client.cancel.call_count, 4)
         self.assertIsNone(pending(self.profile))
 
     def test_repricing_waits_for_confirmation_of_both_cancellations(self):

@@ -100,7 +100,9 @@ class _Stream:
         if data["symbol"] != _SYMBOL or age < -250:
             raise ValueError("Delayed or unexpected NonKYC depth.")
         if age > MAX_FEED_AGE:
-            raise NonKycError("NonKYC order book expired. Wait for fresh prices and preview again.")
+            raise NonKycError(
+                "NonKYC order book expired. Wait for fresh prices and preview again.", transient=True
+            )
         book = venues._book(
             "NonKYC", _levels(data["bids"]), _levels(data["asks"]), at, data["sequence"], previous
         )

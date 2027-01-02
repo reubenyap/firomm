@@ -2290,6 +2290,13 @@ class TradeDialog(QDialog):
                         if left <= self.plan.minutes:
                             # A session starts 12 s or more after this check, so the boundary counts.
                             consent += f" Midnight UTC ends it in about {max(left, 1)} min."
+                        if not self.plan.manual:
+                            # Quoting again after a failed request is part of what Start confirms.
+                            consent += (
+                                f" If {self.plan.venue} does not answer, FiroMM cancels its open"
+                                " orders, waits and quotes again inside these limits."
+                                " Waiting does not extend the session."
+                            )
                         self.consent.setText(consent + _AWAKE_NOTE)
                         self.start.show()
                         self.stop.setText("Discard preview")
@@ -2301,7 +2308,7 @@ class TradeDialog(QDialog):
                     # Save on reset or hide, keeping disk writes out of the monitoring loop.
                     self._suggested.clear()
                     if not self.control.abort.is_set():
-                        self.stage.setText("Running")
+                        self.stage.setText("Paused" if message.phase == "Paused" else "Running")
                     self._status_update = message
                     self.dashboard.running(self.plan, message)
                     self.checked_market.show_orders(self.plan, message.book, message.verified_orders)

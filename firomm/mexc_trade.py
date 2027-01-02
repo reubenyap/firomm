@@ -197,7 +197,7 @@ class Client:
     def _remaining(self):
         left = 25 - (time.monotonic() - self._start)
         if not 0 < left <= 25:
-            raise MexcError("MEXC order operation timed out.")
+            raise MexcError("MEXC order operation timed out.", transient=True)
         if self._cancelled.is_set():
             raise OperationCanceled("MEXC order operation canceled.")
         return left
@@ -220,7 +220,9 @@ class Client:
     def _depth_time(self):
         left = MAX_FEED_AGE / 1000 - (time.monotonic() - self._depth_at)
         if not 0 < left <= MAX_FEED_AGE / 1000:
-            raise MexcError("MEXC order book expired. Check the order status before continuing.")
+            raise MexcError(
+                "MEXC order book expired. Check the order status before continuing.", transient=True
+            )
         return min(left, self._remaining())
 
     def _timestamp(self):
@@ -255,7 +257,7 @@ class Client:
 
     def _check_sync(self):
         if not 0 <= self._synced - self._start <= 1:
-            raise MexcError("MEXC server time check was too slow.")
+            raise MexcError("MEXC server time check was too slow.", transient=True)
         self._day_left()
 
     def listen_key(self, method, key=None):
@@ -441,7 +443,11 @@ class Client:
         # The optional response timestamp can change even for the same version.
         prior = self.last_depth
         if prior and (book.seq < prior.seq or (book.seq == prior.seq and book != prior)):
-            raise MexcError("MEXC depth changed inconsistently. Stop and preview again.")
+            raise MexcError(
+                "MEXC depth changed inconsistently. Stop and preview again.",
+                # An older book. A session waits for a newer one.
+                transient=book.seq < prior.seq,
+            )
         self.last_depth = book
         return book
 

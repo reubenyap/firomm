@@ -26,10 +26,14 @@ class ReadError(ValueError):
     # False for the failure of an unsigned read, which says nothing about an API key.
     signed = True
 
-    def __init__(self, message, *, status=0, retry_after=0):
+    def __init__(self, message, *, status=0, retry_after=0, transient=False):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        # Set only where it is raised, for a request that got no answer, a server error or a
+        # reply too late to use. A session may quote again after one. A rate limit or a
+        # refusal never has it.
+        self.transient = transient
 
 
 class _ReadSocket(ssl.SSLSocket):
@@ -228,7 +232,7 @@ def _request(
         elif account_time:
             seconds = min(seconds, account_time())
         if not 0 < seconds <= 5:
-            raise error(f"{error.venue} read timed out.")
+            raise error(f"{error.venue} read timed out.", transient=True)
         return seconds
 
     try:
@@ -282,7 +286,11 @@ def _request(
                         # failed cancellation. Keep its status, so that the warning about
                         # an order that is still open can give the reason.
                         cancellation.cancel_refused = status
-                    raise error(f"{error.venue} read refused (HTTP {status}).", status=status)
+                    raise error(
+                        f"{error.venue} read refused (HTTP {status}).",
+                        status=status,
+                        transient=status >= 500,
+                    )
                 if lookup is not None:
                     # An answered lookup counts as a sighting of the order, whatever its
                     # body turns out to hold. That errs toward keeping the ticket.
@@ -311,9 +319,14 @@ def _request(
                 return result
     except ReadError:
         raise
-    except (OSError, HTTPException, ValueError, ArithmeticError, RecursionError):
-        # Do not expose network errors, signed URLs or response content.
-        raise error(f"{error.venue} read failed. Check the connection and response format.") from None
+    except (OSError, HTTPException, ValueError, ArithmeticError, RecursionError) as exc:
+        # Do not expose network errors, signed URLs or response content. Only a connection
+        # that failed or was cut is transient. A refusal by the network guard and a whole
+        # reply that cannot be used, such as an error object, are not.
+        lost = isinstance(exc, (OSError, HTTPException)) and not isinstance(exc, PermissionError)
+        raise error(
+            f"{error.venue} read failed. Check the connection and response format.", transient=lost
+        ) from None
 
 
 @dataclass(frozen=True, repr=False)
